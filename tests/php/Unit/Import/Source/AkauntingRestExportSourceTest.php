@@ -317,7 +317,7 @@ final class AkauntingRestExportSourceTest extends TestCase {
             // Repeated data member in a reachable collection page: PHP would keep only the last.
             '"accounts":{"pages":[{"cursor":null,"next":null,"total":1,"data":[{"id":1,"company_id":1}],"data":[]}]}',
             // Escaped equivalent of the same member name.
-            '"accounts":{"pages":[{"cursor":null,"next":null,"total":1,"data":[{"id":1,"company_id":1}],"data":[]}]}',
+            '"accounts":{"pages":[{"cursor":null,"next":null,"total":1,"data":[{"id":1,"company_id":1}],"\\u0064ata":[]}]}',
             // Repeated member inside a row.
             '"accounts":{"pages":[{"cursor":null,"next":null,"total":1,"data":[{"id":1,"id":2,"company_id":1}]}]}',
         ];
