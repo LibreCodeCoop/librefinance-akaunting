@@ -1,0 +1,17 @@
+{
+  "name": "librecodecoop/librefinance-akaunting",
+  "description": "Optional Akaunting historical data importer for LibreFinance.",
+  "type": "project",
+  "license": "AGPL-3.0-or-later",
+  "require": {
+    "php": ">=8.3 <8.6"
+  },
+  "autoload": {
+    "psr-4": {
+      "OCA\\LibreFinanceAkaunting\\": "lib/"
+    }
+  },
+  "scripts": {
+    "lint": "find appinfo lib -type f -name '*.php' -print0 | xargs -0 -r -n 1 php -l"
+  }
+}

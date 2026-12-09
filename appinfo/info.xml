@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+<info xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://apps.nextcloud.com/schema/apps/info.xsd">
+  <id>librefinance_akaunting</id>
+  <name>LibreFinance Akaunting Importer</name>
+  <summary>Optional Akaunting historical data importer for LibreFinance.</summary>
+  <description>Development bootstrap of an optional native Nextcloud extension. No operational provider is registered.</description>
+  <version>0.1.0</version>
+  <licence>AGPL-3.0-or-later</licence>
+  <author>LibreCode Coop</author>
+  <namespace>LibreFinanceAkaunting</namespace>
+  <category>office</category>
+  <website>https://github.com/LibreCodeCoop/librefinance-akaunting</website>
+  <bugs>https://github.com/LibreCodeCoop/librefinance-akaunting/issues</bugs>
+  <dependencies><php min-version="8.3" max-version="8.5"/><nextcloud min-version="36" max-version="36"/></dependencies>
+</info>
