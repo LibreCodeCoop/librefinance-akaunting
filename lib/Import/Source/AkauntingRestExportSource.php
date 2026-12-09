@@ -18,7 +18,7 @@ use OCA\LibreFinance\PublicAPI\ImportSourceInterface;
 
 /**
  * Read-only, in-memory adapter for the single observed profile
- * `akaunting-3.3.2-public-rest-json` (see docs/SOURCE-DISCOVERY.md). It never
+ * `akaunting-3.3.2-public-rest-json` (see docs/SOURCE-DISCOVERY.md in the LibreFinance core repository, not in this app). It never
  * opens a network connection and accepts no credential, URL or file path: the
  * caller supplies an already exported bundle (decoded array or bounded JSON).
  *
@@ -117,7 +117,10 @@ final class AkauntingRestExportSource implements DiscoverySource, ImportSourceIn
         }
         try {
             // Objects and lists are indistinguishable once decoded as arrays ({} vs []).
-            if (!self::listFieldsAreArrays(json_decode($json, false, 32, JSON_THROW_ON_ERROR))) {
+            $root = json_decode($json, false, 32, JSON_THROW_ON_ERROR);
+            // Ordinary decoding keeps only the last of repeated member names (also when one is written
+            // with escapes), silently losing data: ambiguous names are rejected on the text itself.
+            if (self::hasRepeatedMember($json) || !self::listFieldsAreArrays($root)) {
                 throw new InvalidArgumentException('Invalid Akaunting export bundle');
             }
             $decoded = json_decode($json, true, 32, JSON_THROW_ON_ERROR);
@@ -165,6 +168,53 @@ final class AkauntingRestExportSource implements DiscoverySource, ImportSourceIn
             throw new InvalidArgumentException('Unsupported Akaunting export profile');
         }
         return self::fromJson($bundleJson);
+    }
+
+    /**
+     * True when any JSON object repeats a member name, comparing names after unescaping
+     * ("a" and "a" are the same name). The text must already be syntactically valid
+     * and depth/size bounded; one linear pass, memory bounded by the input size.
+     */
+    private static function hasRepeatedMember(string $json): bool {
+        $length = strlen($json);
+        /** @var list<?array{keys:array<string,true>,expect:bool}> $stack */
+        $stack = [];
+        for ($i = 0; $i < $length; $i++) {
+            $c = $json[$i];
+            if ($c === '{') {
+                $stack[] = ['keys' => [], 'expect' => true];
+            } elseif ($c === '[') {
+                $stack[] = null;
+            } elseif ($c === '}' || $c === ']') {
+                array_pop($stack);
+            } elseif ($c === ',') {
+                $top = count($stack) - 1;
+                if ($top >= 0 && $stack[$top] !== null) {
+                    $stack[$top]['expect'] = true;
+                }
+            } elseif ($c === '"') {
+                $start = $i;
+                for ($i++; $i < $length && $json[$i] !== '"'; $i++) {
+                    if ($json[$i] === '\\') {
+                        $i++;
+                    }
+                }
+                $top = count($stack) - 1;
+                if ($top >= 0 && $stack[$top] !== null && $stack[$top]['expect']) {
+                    $stack[$top]['expect'] = false;
+                    $name = json_decode(substr($json, $start, $i - $start + 1), false, 2);
+                    if (!is_string($name)) {
+                        return true;
+                    }
+                    // Prefix keeps numeric-looking names from being coerced to integer keys.
+                    if (isset($stack[$top]['keys']['k' . $name])) {
+                        return true;
+                    }
+                    $stack[$top]['keys']['k' . $name] = true;
+                }
+            }
+        }
+        return false;
     }
 
     /**

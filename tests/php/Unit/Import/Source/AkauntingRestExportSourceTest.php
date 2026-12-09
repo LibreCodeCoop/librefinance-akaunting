@@ -306,6 +306,36 @@ final class AkauntingRestExportSourceTest extends TestCase {
             '"accounts":{"pages":[{"cursor":null,"next":null,"total":0,"data":{"id":1}}]}', $json));
     }
 
+    public function testRepeatedJsonMembersAreRejectedBeforeDecoding(): void {
+        $json = json_encode(self::bundle(), JSON_THROW_ON_ERROR);
+        $needle = '"accounts":{"pages":[{"cursor":null,"next":null,"total":1,"data":[{"id":1,"company_id":1}]}]}';
+        $this->assertStringContainsString($needle, $json);
+        // Control: unique member names are accepted.
+        $manifest = (new DiscoveryInventory(2))->collect(AkauntingRestExportSource::fromJson($json));
+        $this->assertSame('complete', self::res($manifest, self::ALPHA, 'accounts')['status']);
+        $repeated = [
+            // Repeated data member in a reachable collection page: PHP would keep only the last.
+            '"accounts":{"pages":[{"cursor":null,"next":null,"total":1,"data":[{"id":1,"company_id":1}],"data":[]}]}',
+            // Escaped equivalent of the same member name.
+            '"accounts":{"pages":[{"cursor":null,"next":null,"total":1,"data":[{"id":1,"company_id":1}],"data":[]}]}',
+            // Repeated member inside a row.
+            '"accounts":{"pages":[{"cursor":null,"next":null,"total":1,"data":[{"id":1,"id":2,"company_id":1}]}]}',
+        ];
+        foreach ($repeated as $replacement) {
+            try {
+                AkauntingRestExportSource::fromJson(str_replace($needle, $replacement, $json));
+                $this->fail('Accepted repeated JSON member');
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+        // Same name in different objects is not a repeat.
+        $same = str_replace($needle, '"accounts":{"pages":[{"cursor":null,"next":null,"total":1,'
+            . '"data":[{"id":1,"company_id":1,"metadata":{"id":1}}]}]}', $json);
+        $this->assertSame('complete', self::res(
+            (new DiscoveryInventory(2))->collect(AkauntingRestExportSource::fromJson($same)), self::ALPHA, 'accounts')['status']);
+    }
+
     public function testCutoffWithControlByteIsRejectedAsInvalidInput(): void {
         $bundle = self::bundle();
         $bundle['cutoff'] = "2026-12-02T23:23:01\0";
