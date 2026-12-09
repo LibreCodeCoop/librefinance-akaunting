@@ -1263,9 +1263,14 @@ final class AkauntingRestBundleConverter {
         if ($value instanceof stdClass) {
             // A genuine JSON object keeps its shape; numeric keys are not representable and are rejected.
             $this->charge(2);
+            $members = get_object_vars($value);
+            // The validator's 64-member limit is checked before anything is copied (as the text scan does).
+            if (count($members) > 64) {
+                $this->fail('akaunting_field_not_representable');
+            }
             $object = new stdClass();
             $first = true;
-            foreach (get_object_vars($value) as $key => $item) {
+            foreach ($members as $key => $item) {
                 $this->fieldKey((string)$key);
                 // Quotes and colon, plus a comma on every member after the first.
                 $this->charge(strlen((string)$key) + 3 + ($first ? 0 : 1));
@@ -1282,6 +1287,10 @@ final class AkauntingRestBundleConverter {
                     $this->fail('akaunting_field_shape_ambiguous');
                 }
                 return [];
+            }
+            // Width is checked before copying: the validator allows at most 64 entries or members.
+            if (count($value) > 64) {
+                $this->fail('akaunting_field_not_representable');
             }
             if (array_is_list($value)) {
                 // Items are converted one at a time so the budget stops the copy as soon as it is exceeded.

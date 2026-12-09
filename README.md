@@ -17,6 +17,15 @@ Optional Akaunting historical data importer for LibreFinance.
 
 While the legacy core adapter is installed, both claim `akaunting`, so core marks every claimant `duplicate` and refuses it (fail closed). Do not activate this app in production, and do not remove the legacy adapter, until equivalence and replay tests pass on an installed instance. Removal of the legacy adapter is a separate core change.
 
+### Intentional differences from the legacy adapter
+
+A passing equivalence check does not mean every bundle the legacy adapter opened will still open:
+
+- **Repeated JSON member names** (including escaped-equivalent names such as `"data"` and `"data"`) are rejected by `AkauntingRestExportSource::fromJson`. The legacy adapter keeps only the last value, so a page repeating `data` with a final `[]` was accepted as empty; core reports such a rejection as `invalid_import_bundle`. The installed check lists this as an expected difference.
+- **Decoded preserved containers** passed to `AkauntingRestBundleConverter::convert()` are limited to 64 entries or members before copying, matching the text scan used by `convertJson()`.
+
+Fiscal facts beyond the observed profile (invoice, tax, transfer and reconciliation layouts with rows) remain unverified and are never reported as empty.
+
 ## Installed check
 
 From `custom_apps/librefinance_akaunting/tests`: `php integration.php enabled`, then, after the coordinator disables the app on a disposable instance, `php integration.php disabled`. It prints `ALL CHECKS PASSED: N` only if all pass and never changes enablement.

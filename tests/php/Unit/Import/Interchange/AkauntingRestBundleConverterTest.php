@@ -1764,4 +1764,29 @@ final class AkauntingRestBundleConverterTest extends TestCase {
         $this->expectCode('akaunting_field_not_representable', fn() => $this->converter->convertJson($withMembers(65),
             self::evidence()));
     }
+
+    public function testDecodedPreservedContainerWidthIsBoundedBeforeCopying(): void {
+        $with = static function (mixed $value): array {
+            $bundle = self::bundle();
+            $bundle['instances'][self::ALPHA]['collections']['contacts']['pages'][0]['data'][0]['x_field'] = $value;
+            return $bundle;
+        };
+        $list = static fn(int $n): array => array_fill(0, $n, 'v');
+        $object = static function (int $n): array {
+            $o = [];
+            for ($i = 0; $i < $n; ++$i) {
+                $o['k' . $i] = 'v';
+            }
+            return $o;
+        };
+        // Controls: exactly 64 entries or members are accepted by the decoded-array entry point.
+        $this->assertSame('complete', $this->converter->convert($with($list(64)), self::evidence())['inspection']['status']);
+        $this->assertSame('complete', $this->converter->convert($with($object(64)), self::evidence())['inspection']['status']);
+        $this->expectCode('akaunting_field_not_representable',
+            fn() => $this->converter->convert($with($list(65)), self::evidence()));
+        $this->expectCode('akaunting_field_not_representable',
+            fn() => $this->converter->convert($with($object(65)), self::evidence()));
+        $this->expectCode('akaunting_field_not_representable',
+            fn() => $this->converter->convert($with((object)$object(65)), self::evidence()));
+    }
 }

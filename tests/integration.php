@@ -193,6 +193,15 @@ try {
                 try { AkauntingRestExportSource::fromJson($bad); } catch (InvalidArgumentException $e) { $y = $e->getMessage(); }
                 $check('equivalent rejection ' . $bad, $x !== null && $x === $y);
             }
+            // Intentional difference: the legacy adapter keeps the last of a repeated member, the extension rejects.
+            $plain = json_encode($bundle(), JSON_THROW_ON_ERROR);
+            $ambiguous = preg_replace('/"next":null,/', '"next":null,"next":null,', $plain, 1, $replaced);
+            $check('ambiguous fixture prepared', $replaced === 1 && is_string($ambiguous));
+            $legacyAccepts = $extensionRejects = false;
+            try { $legacy::fromJson($ambiguous); $legacyAccepts = true; } catch (InvalidArgumentException) {}
+            try { AkauntingRestExportSource::fromJson($ambiguous); } catch (InvalidArgumentException) { $extensionRejects = true; }
+            $check('expected difference: legacy accepts repeated member, extension rejects', $legacyAccepts && $extensionRejects);
+            $check('control: unique members accepted by extension', AkauntingRestExportSource::fromJson($plain) instanceof AkauntingRestExportSource);
         } else {
             $check('single extension provider available', count($akaunting) === 1
                 && $akaunting[0]['entry']['status'] === 'available');
