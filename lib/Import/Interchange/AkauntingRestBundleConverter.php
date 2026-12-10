@@ -521,6 +521,11 @@ final class AkauntingRestBundleConverter {
                     $unavailable[$label][$resource] = 'unavailable';
                 } elseif ($state === 'ok') {
                     $emptyOnly[$label][] = $resource;
+                    if ($resource === 'invoices' && ($status['invoice_lines'] ?? null) === 'ok') {
+                        // A verified-empty parent makes the derived lines verified-empty too, so replay against a
+                        // snapshot that had lines counts them as absent. A missing parent never reaches this branch.
+                        $emptyOnly[$label][] = 'invoice_lines';
+                    }
                 } else {
                     $this->fail('akaunting_collection_' . $state);
                 }

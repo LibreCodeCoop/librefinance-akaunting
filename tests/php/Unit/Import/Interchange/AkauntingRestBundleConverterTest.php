@@ -184,7 +184,8 @@ final class AkauntingRestBundleConverterTest extends TestCase {
         // The other workspace keeps the legacy empty-invoice handling.
         $beta = array_column(array_column($manifest['workspaces'], 'resources', 'id')[self::BETA], 'status', 'resource');
         $this->assertSame('empty', $beta['invoices']);
-        $this->assertArrayNotHasKey('invoice_lines', $beta);
+        // A verified-empty parent declares its derived lines verified-empty (needed for replay accounting).
+        $this->assertSame('empty', $beta['invoice_lines']);
         $invoices = self::records($converted, self::ALPHA, 'invoices');
         $this->assertCount(2, $invoices);
         $this->assertSame('commercial_document', $invoices[0]['kind']);
@@ -203,6 +204,30 @@ final class AkauntingRestBundleConverterTest extends TestCase {
         $this->assertArrayNotHasKey('quantity', $line['fields']['observed']);
         $this->assertArrayNotHasKey('invoices', $converted['unavailable'][self::ALPHA]);
         $this->assertSame($converted, $this->converter->convert(self::withInvoices(), self::salesEvidence()));
+    }
+
+    public function testPopulatedToEmptyInvoiceReplayCountsRemovedLines(): void {
+        $before = $this->converter->convert(self::withInvoices(), self::salesEvidence());
+        $emptied = self::withInvoices();
+        $emptied['instances'][self::ALPHA]['collections']['invoices'] = self::single([]);
+        $after = $this->converter->convert($emptied, self::salesEvidence());
+        $manifest = json_decode($after['manifest'], true, 32, JSON_THROW_ON_ERROR);
+        $status = array_column(array_column($manifest['workspaces'], 'resources', 'id')[self::ALPHA], 'status', 'resource');
+        $this->assertSame('empty', $status['invoices']);
+        $this->assertSame('empty', $status['invoice_lines']);
+        $comparison = (new BundleValidator())->inspect($after['manifest'], $after['chunks'], $after['artifacts'],
+            null, $before['inspection']);
+        $this->assertFalse($comparison['applyAuthorized']);
+        // Two invoices and their two lines are all reported absent, not only the invoices.
+        $this->assertSame(4, $comparison['absentFromSnapshot']);
+        // A missing parent stays unavailable and declares no lines at all.
+        $missing = self::withInvoices();
+        unset($missing['instances'][self::ALPHA]['collections']['invoices']);
+        $converted = $this->converter->convert($missing, self::salesEvidence());
+        $manifest = json_decode($converted['manifest'], true, 32, JSON_THROW_ON_ERROR);
+        $status = array_column(array_column($manifest['workspaces'], 'resources', 'id')[self::ALPHA], 'status', 'resource');
+        $this->assertArrayNotHasKey('invoice_lines', $status);
+        $this->assertSame('unavailable', $converted['unavailable'][self::ALPHA]['invoices']);
     }
 
     public function testSalesInvoiceFailuresAreClosed(): void {
