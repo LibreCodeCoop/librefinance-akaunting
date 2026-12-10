@@ -26,7 +26,19 @@ A passing equivalence check does not mean every bundle the legacy adapter opened
 - **Repeated JSON member names** (including a name repeated in its Unicode-escaped spelling, compared after unescaping) are rejected by `AkauntingRestExportSource::fromJson`. The legacy adapter keeps only the last value, so a page repeating `data` with a final `[]` and no reported total was accepted as an empty page; core reports such a rejection as `invalid_import_bundle`. The installed check lists a repeated-member bundle as an expected difference (legacy accepts, extension rejects), so a passing equivalence check does not imply that ambiguous bundles previously accepted by core will still open.
 - **Decoded preserved containers** passed to `AkauntingRestBundleConverter::convert()` are limited to 64 entries or members before copying, matching the text scan used by `convertJson()`.
 
-Fiscal facts beyond the observed profile (invoice, tax, transfer and reconciliation layouts with rows) remain unverified and are never reported as empty.
+Fiscal facts beyond the observed profile (tax, transfer and reconciliation layouts with rows) remain unverified and are never reported as empty.
+
+## Sales invoices (issue #4)
+
+Qualified against Akaunting tag `3.3.2` (revision `99c9c22799ae637c1ded44139301b23494fd99ab`: `Api/Document/Documents`, `Resources/Document/Document`, `Resources/Document/DocumentItem`, `Models/Document/Document`, `Models/Document/DocumentItem`) plus a schema-only (names and types, no values) read-only observation of two nonempty invoices. The live deployed version is **not** established by that observation.
+
+Supported (profile `akaunting-3.3.2-public-rest-json`, unchanged): invoice rows with `type` = `invoice`, `id`, `company_id`, `contact_id`, `category_id`, `amount` (money), `currency_code`, `currency_rate`, `status`, `issued_at`, `due_at`, `document_number`, and nested `items.data` lines (`id`, `company_id`, `document_id`, `item_id`, `price`, `total`, `name`). Lines are exposed as the derived `invoice_lines` resource with stable identities `<instance>:<company>:invoice_lines:<id>`; an invoice collection is exactly as complete as its page chain (null cursor to explicit null `next`, matching `total`).
+
+Preserved as unmapped evidence, never interpreted: `status`, `item_taxes.data`, `totals.data` (taxes, discounts, subtotals), embedded `transactions.data` (payment-status evidence), and every unknown field. Not in the observed resources and therefore absent, not zero: line `quantity`, `discount_rate`. Invoice-linked income transactions (`document_id` on an `income` row) remain `unsupported`: settlement semantics are unproven and no settlement is invented. No destination write is created.
+
+Money must be an exact decimal string or integer, with caller-supplied currency and scale evidence (`money.<instance>.invoices` / `invoice_lines`); JSON floats are rejected because upstream casts `amount`, `price` and `total` to double, so decimals are not proven exact once parsed. Other invoice layouts (any `type` other than `invoice`) stay `unsupported`; a missing invoice collection stays `unavailable`; an empty one keeps the legacy `empty` result.
+
+**Unresolved:** an operational export still needs the original lossless JSON (decimal lexemes) and complete page evidence; the observation had none, and complete paginated retrieval is not demonstrated. Core acceptance of the neutral `invoices`/`invoice_lines` records by `BundleValidator` at the pinned core is verified only by the installed tests, not here.
 
 ## Installed check
 

@@ -58,6 +58,12 @@ final class AkauntingRestBundleConverter {
     private const MAX_ARTIFACT_TOTAL_BYTES = 16777216;
     private const DATA = ['accounts', 'categories', 'items', 'contacts', 'transactions', 'bills'];
     private const EMPTY_ONLY = ['invoices', 'taxes', 'transfers', 'reconciliations'];
+    /**
+     * Sales documents (akaunting 3.3.2 Document resource, type `invoice`) and their derived lines. Only a nonempty
+     * invoice collection is converted; an empty one keeps the legacy empty-only handling, a missing one stays
+     * `unavailable`. These neutral resources are appended after ORDER so legacy manifests are unchanged.
+     */
+    private const SALES = ['invoices', 'invoice_lines'];
     private const ALWAYS_UNAVAILABLE = ['reports', 'attachments', 'fiscal_artifacts', 'companies', 'currencies'];
     /** Neutral resources in dependency order: parents precede children. */
     private const ORDER = ['accounts', 'categories', 'items', 'contacts', 'bills', 'bill_lines', 'settlements'];
@@ -87,6 +93,16 @@ final class AkauntingRestBundleConverter {
         'bill_lines' => ['kind' => 'commercial_document', 'money' => ['price', 'total'], 'known' => ['name'],
             'refs' => ['document_id' => ['bills', 'bill', 'parent'], 'item_id' => ['items', 'item', 'reference']],
             // Line money has no currency of its own: it must agree with the parent bill's currency_code.
+            'currencyRequired' => true],
+        // Observed 3.3.2 invoice document: same Document resource as bills; status/dates/discounts are preserved
+        // as observed evidence only and are never interpreted as settlement or posting facts.
+        'invoices' => ['kind' => 'commercial_document', 'money' => ['amount'],
+            'known' => ['type', 'document_number', 'status', 'issued_at', 'due_at', 'currency_code', 'currency_rate'],
+            'refs' => ['category_id' => ['categories', 'category', 'reference'],
+                'contact_id' => ['contacts', 'contact', 'reference']], 'currencyRequired' => true],
+        // DocumentItem exposes price and total only: quantity and discount_rate are NOT in the observed resource.
+        'invoice_lines' => ['kind' => 'commercial_document', 'money' => ['price', 'total'], 'known' => ['name'],
+            'refs' => ['document_id' => ['invoices', 'invoice', 'parent'], 'item_id' => ['items', 'item', 'reference']],
             'currencyRequired' => true],
     ];
 
@@ -207,7 +223,7 @@ final class AkauntingRestBundleConverter {
                             } elseif ($depth === 7 && $path[6] === 'data' && is_int($path[5])) {
                                 $listLocation = true;
                                 $limit = AkauntingRestExportSource::MAX_PAGE_ROWS;
-                            } elseif ($depth === 10 && $path[3] === 'bills' && is_int($path[5])
+                            } elseif ($depth === 10 && in_array($path[3], ['bills', 'invoices'], true) && is_int($path[5])
                                 && $path[6] === 'data' && is_int($path[7]) && $path[8] === 'items'
                                 && $path[9] === 'data') {
                                 $listLocation = true;
@@ -384,15 +400,17 @@ final class AkauntingRestBundleConverter {
      */
     private function rowPath(array $p): ?array {
         if (count($p) < 9 || $p[0] !== 'instances' || $p[2] !== 'collections' || $p[4] !== 'pages'
-            || $p[6] !== 'data' || !is_string($p[3]) || $p[3] === 'bill_lines' || !isset(self::CONFIG[$p[3]])
+            || $p[6] !== 'data' || !is_string($p[3]) || in_array($p[3], ['bill_lines', 'invoice_lines'], true)
+            || !isset(self::CONFIG[$p[3]])
             || !is_int($p[5]) || !is_int($p[7]) || !is_string($p[8])) {
             return null;
         }
-        if ($p[3] === 'bills' && $p[8] === 'items') {
+        if (in_array($p[3], ['bills', 'invoices'], true) && $p[8] === 'items') {
             if (count($p) < 12 || $p[9] !== 'data' || !is_int($p[10]) || !is_string($p[11])) {
                 return null;
             }
-            return ['resource' => 'bill_lines', 'field' => $p[11], 'depth' => count($p) - 12];
+            return ['resource' => $p[3] === 'bills' ? 'bill_lines' : 'invoice_lines', 'field' => $p[11],
+                'depth' => count($p) - 12];
         }
         return ['resource' => $p[3], 'field' => $p[8], 'depth' => count($p) - 9];
     }
@@ -456,6 +474,8 @@ final class AkauntingRestBundleConverter {
         $ids = [];
         $unavailable = [];
         $emptyOnly = [];
+        /** @var array<string,bool> Workspaces whose invoice collection is nonempty and converted. */
+        $salesPresent = [];
         foreach ($labels as $label) {
             $status = $diagnostics[$label] ?? [];
             foreach (array_merge(self::DATA, ['bill_lines']) as $resource) {
@@ -475,6 +495,28 @@ final class AkauntingRestBundleConverter {
             }
             foreach (self::EMPTY_ONLY as $resource) {
                 $state = $status[$resource] ?? 'unavailable';
+                if ($resource === 'invoices' && $state === 'ok') {
+                    $invoices = $this->flatten($rowBundle, $label, 'invoices');
+                    if ($invoices !== []) {
+                        // The derived line collection must be as complete as its parent; never defaulted to empty.
+                        $lineState = $status['invoice_lines'] ?? 'unavailable';
+                        if ($lineState !== 'ok') {
+                            $this->fail('akaunting_collection_' . $lineState);
+                        }
+                        $rows[$label]['invoices'] = $invoices;
+                        $rows[$label]['invoice_lines'] = $this->lines($invoices);
+                        foreach (self::SALES as $sales) {
+                            foreach ($rows[$label][$sales] as $raw) {
+                                $ids[$label][$sales][$this->native($raw['id'] ?? null)] = true;
+                            }
+                            if (count($ids[$label][$sales] ?? []) !== count($rows[$label][$sales])) {
+                                $this->fail('akaunting_source_disagreement');
+                            }
+                        }
+                        $salesPresent[$label] = true;
+                        continue;
+                    }
+                }
                 if ($state === 'unavailable') {
                     $unavailable[$label][$resource] = 'unavailable';
                 } elseif ($state === 'ok') {
@@ -506,9 +548,11 @@ final class AkauntingRestBundleConverter {
             $budget += strlen($entry['bytes']);
         }
         foreach ($labels as $label) {
-            $billCurrency = [];
-            foreach ($rows[$label]['bills'] as $bill) {
-                $billCurrency[$this->native($bill['id'])] = $bill['currency_code'] ?? null;
+            $billCurrency = ['bills' => [], 'invoices' => []];
+            foreach (['bills', 'invoices'] as $documents) {
+                foreach ($rows[$label][$documents] ?? [] as $document) {
+                    $billCurrency[$documents][$this->native($document['id'])] = $document['currency_code'] ?? null;
+                }
             }
             $this->assertEmbeddedPaymentsAgree($rows[$label], $ev['money'][$label]['transactions'] ?? null, $label);
             foreach ($rows[$label] as $resource => $list) {
@@ -528,7 +572,7 @@ final class AkauntingRestBundleConverter {
         if ($this->versionsSeen !== $ev['versionCount']) {
             $this->fail('akaunting_invalid_evidence');
         }
-        $this->verifySourceIdentities($source, $bundle['snapshotId'], $labels, $built);
+        $this->verifySourceIdentities($source, $bundle['snapshotId'], $labels, $built, $salesPresent);
 
         $workspaces = [];
         $descriptors = [];
@@ -539,7 +583,7 @@ final class AkauntingRestBundleConverter {
         }
         foreach ($labels as $label) {
             $resources = [];
-            foreach (self::ORDER as $neutral) {
+            foreach (array_merge(self::ORDER, ($salesPresent[$label] ?? false) ? self::SALES : []) as $neutral) {
                 $records = $built[$label][$neutral] ?? [];
                 $resources[] = ['resource' => $neutral, 'status' => $records === [] ? 'empty' : 'complete',
                     'count' => count($records)];
@@ -653,7 +697,8 @@ final class AkauntingRestBundleConverter {
                 $this->fail('akaunting_invalid_evidence');
             }
             foreach ($resources as $resource => $unit) {
-                if (!in_array((string)$resource, ['accounts', 'items', 'transactions', 'bills', 'bill_lines'], true)
+                if (!in_array((string)$resource, ['accounts', 'items', 'transactions', 'bills', 'bill_lines',
+                        'invoices', 'invoice_lines'], true)
                     || !is_array($unit) || count($unit) !== 2 || !isset($unit['currency'], $unit['scale'])
                     || !is_string($unit['currency']) || preg_match('/^[A-Z]{3}$/D', $unit['currency']) !== 1
                     || !is_int($unit['scale']) || $unit['scale'] < 0 || $unit['scale'] > 9) {
@@ -673,7 +718,8 @@ final class AkauntingRestBundleConverter {
                 $this->fail('akaunting_invalid_evidence');
             }
             foreach ($resources as $resource => $byId) {
-                if (!in_array((string)$resource, array_merge(self::DATA, ['bill_lines']), true) || !is_array($byId)) {
+                if (!in_array((string)$resource, array_merge(self::DATA, ['bill_lines'], self::SALES), true)
+                    || !is_array($byId)) {
                     $this->fail('akaunting_invalid_evidence');
                 }
                 foreach ($byId as $native => $version) {
@@ -719,7 +765,7 @@ final class AkauntingRestBundleConverter {
                 || preg_match('/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/D', $artifactId) !== 1
                 || !is_string($entry['role']) || preg_match('/^[a-z][a-z0-9_.-]{0,63}$/D', $entry['role']) !== 1
                 || !is_string($entry['record']) || !is_string($entry['workspaceId'])
-                || preg_match('/^([a-z][a-z0-9-]{0,62}:[1-9][0-9]{0,9}):(accounts|categories|items|contacts|transactions|bills|bill_lines):([1-9][0-9]{0,18})$/D',
+                || preg_match('/^([a-z][a-z0-9-]{0,62}:[1-9][0-9]{0,9}):(accounts|categories|items|contacts|transactions|bills|bill_lines|invoices|invoice_lines):([1-9][0-9]{0,18})$/D',
                     $entry['record'], $m) !== 1) {
                 $this->fail('akaunting_artifact_reference_invalid');
             }
@@ -821,8 +867,10 @@ final class AkauntingRestBundleConverter {
                 'role' => $role, 'type' => $type];
         }
 
-        $currencySource = $resource === 'bill_lines'
-            ? ['currency_code' => $billCurrency[$this->native($raw['document_id'])] ?? null] : null;
+        // Line money has no currency of its own: it must agree with the parent document's currency_code.
+        $parents = ['bill_lines' => 'bills', 'invoice_lines' => 'invoices'];
+        $currencySource = isset($parents[$resource])
+            ? ['currency_code' => $billCurrency[$parents[$resource]][$this->native($raw['document_id'])] ?? null] : null;
         [$money, $absent] = $this->moneyRows($raw, $config['money'], $ev['money'][$label][$resource] ?? null,
             $config['currencyRequired'], $currencySource);
 
@@ -833,7 +881,7 @@ final class AkauntingRestBundleConverter {
             }
         }
         $handled = array_merge(['id'], $config['known'], self::COMMON, $config['money'],
-            array_keys($config['refs']), $resource === 'bills' ? ['items'] : []);
+            array_keys($config['refs']), in_array($resource, ['bills', 'invoices'], true) ? ['items'] : []);
         $unmapped = [];
         foreach ($raw as $key => $value) {
             // An unsupported money value is never emitted as money, but stays verbatim as evidence.
@@ -844,7 +892,7 @@ final class AkauntingRestBundleConverter {
         }
 
         $hashed = $raw;
-        if ($resource === 'bills') {
+        if (in_array($resource, ['bills', 'invoices'], true)) {
             unset($hashed['items']);
         }
         $version = $ev['versions'][$label][$resource][$native] ?? null;
@@ -1356,7 +1404,7 @@ final class AkauntingRestBundleConverter {
      * @param array<string,array<string,list<array<string,mixed>>>> $built
      */
     private function verifySourceIdentities(AkauntingRestExportSource $source, string $snapshotId,
-        array $labels, array $built): void {
+        array $labels, array $built, array $salesPresent = []): void {
         foreach ($labels as $label) {
             $expected = [];
             $expectedRefs = [];
@@ -1372,7 +1420,7 @@ final class AkauntingRestBundleConverter {
             }
             $actual = [];
             $actualRefs = [];
-            foreach (array_merge(self::DATA, ['bill_lines']) as $resource) {
+            foreach (array_merge(self::DATA, ['bill_lines'], ($salesPresent[$label] ?? false) ? self::SALES : []) as $resource) {
                 $cursor = null;
                 do {
                     $page = $source->records($snapshotId, $label, $resource, $cursor, 250);

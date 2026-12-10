@@ -50,9 +50,17 @@ final class AkauntingRestExportSource implements DiscoverySource, ImportSourceIn
 
     /** Resources with an observed REST layout (bill_lines are nested in bills). */
     private const SUPPORTED = ['accounts', 'categories', 'items', 'contacts', 'transactions',
-        'bills', 'bill_lines', 'invoices', 'taxes', 'transfers', 'reconciliations'];
-    /** Observed only as empty lists: any row has an unverified layout. */
-    private const EMPTY_ONLY = ['invoices', 'taxes', 'transfers', 'reconciliations'];
+        'bills', 'bill_lines', 'invoices', 'invoice_lines', 'taxes', 'transfers', 'reconciliations'];
+    /**
+     * Observed only as empty lists: any row has an unverified layout. Invoices left this list once the
+     * sales layout was qualified against akaunting 3.3.2 (resource and model schema, see README); other
+     * invoice-adjacent layouts (taxes, transfers, reconciliations) remain unverified.
+     */
+    private const EMPTY_ONLY = ['taxes', 'transfers', 'reconciliations'];
+    /** Derived collections: lines exist only nested in their parent documents. */
+    private const DERIVED = ['bill_lines', 'invoice_lines'];
+    /** Document collections with nested `items.data` lines, and the derived line collection of each. */
+    private const DOCUMENTS = ['bills' => ['bill', 'bill_lines'], 'invoices' => ['invoice', 'invoice_lines']];
     private const UNVERIFIED = ['reports', 'attachments', 'fiscal_artifacts', 'companies', 'currencies'];
     private const REFERENCES = [
         'categories' => ['parent_id' => 'categories'],
@@ -60,6 +68,8 @@ final class AkauntingRestExportSource implements DiscoverySource, ImportSourceIn
         'transactions' => ['account_id' => 'accounts', 'category_id' => 'categories',
             'contact_id' => 'contacts', 'document_id' => 'bills'],
         'bills' => ['category_id' => 'categories', 'contact_id' => 'contacts'],
+        // Observed invoice document fields (Document resource, 3.3.2): contact_id and category_id.
+        'invoices' => ['category_id' => 'categories', 'contact_id' => 'contacts'],
     ];
 
     private string $cutoff;
@@ -104,7 +114,7 @@ final class AkauntingRestExportSource implements DiscoverySource, ImportSourceIn
                 throw new InvalidArgumentException('Invalid Akaunting export instance');
             }
             foreach (array_keys($instance['collections']) as $name) {
-                if (!in_array($name, self::SUPPORTED, true) || $name === 'bill_lines') {
+                if (!in_array($name, self::SUPPORTED, true) || in_array($name, self::DERIVED, true)) {
                     throw new InvalidArgumentException('Unsupported Akaunting export collection');
                 }
             }
@@ -251,7 +261,7 @@ final class AkauntingRestExportSource implements DiscoverySource, ImportSourceIn
                     if ($rows instanceof \stdClass) {
                         return false;
                     }
-                    if ((string)$resource !== 'bills') {
+                    if (!isset(self::DOCUMENTS[(string)$resource])) {
                         continue;
                     }
                     foreach (is_array($rows) ? $rows : [] as $row) {
@@ -279,7 +289,7 @@ final class AkauntingRestExportSource implements DiscoverySource, ImportSourceIn
         return ['sourceSystem' => 'akaunting', 'sourceVersion' => self::VERSION,
             'cutoff' => $this->cutoff, 'snapshotId' => $this->snapshotId, 'resources' => $resources,
             'features' => ['rest_json_profile' => true, 'manual_spreadsheet_export' => false,
-                'invoice_layout_verified' => false, 'payments_linked_to_transactions' => true]];
+                'invoice_layout_verified' => true, 'payments_linked_to_transactions' => true]];
     }
 
     public function workspaces(string $snapshotId, ?string $cursor, int $limit): DiscoveryPage {
@@ -356,7 +366,7 @@ final class AkauntingRestExportSource implements DiscoverySource, ImportSourceIn
         $out = [];
         $lines = [];
         foreach (self::SUPPORTED as $resource) {
-            if ($resource === 'bill_lines') {
+            if (in_array($resource, self::DERIVED, true)) {
                 continue;
             }
             if (!array_key_exists($resource, $collections)) {
@@ -367,24 +377,27 @@ final class AkauntingRestExportSource implements DiscoverySource, ImportSourceIn
             try {
                 [$rows, $total, $resourceLines] = $this->parseCollection($resource, $collections[$resource], $label, $company);
                 $out[$resource] = ['status' => 'ok', 'rows' => $rows, 'total' => $total];
-                if ($resource === 'bills') {
-                    $lines = $resourceLines;
+                if (isset(self::DOCUMENTS[$resource])) {
+                    $lines[$resource] = $resourceLines;
                 }
             } catch (DomainException $e) {
                 $out[$resource] = ['status' => $e->getMessage(), 'rows' => [], 'total' => null];
             }
         }
-        $bills = $out['bills'];
-        if ($bills['status'] !== 'ok') {
-            $out['bill_lines'] = ['status' => $bills['status'], 'rows' => [], 'total' => null];
-        } else {
+        // A line collection is exactly as complete as its parent document collection; never empty by default.
+        foreach (self::DOCUMENTS as $documents => [, $derived]) {
+            $parent = $out[$documents];
+            if ($parent['status'] !== 'ok') {
+                $out[$derived] = ['status' => $parent['status'], 'rows' => [], 'total' => null];
+                continue;
+            }
             $ids = [];
-            foreach ($lines as $line) {
+            foreach ($lines[$documents] ?? [] as $line) {
                 $ids[$line['id']] = true;
             }
-            $out['bill_lines'] = count($ids) !== count($lines)
+            $out[$derived] = count($ids) !== count($lines[$documents] ?? [])
                 ? ['status' => 'invalid_response', 'rows' => [], 'total' => null]
-                : ['status' => 'ok', 'rows' => $lines, 'total' => count($lines)];
+                : ['status' => 'ok', 'rows' => $lines[$documents] ?? [], 'total' => count($lines[$documents] ?? [])];
         }
         return $out;
     }
@@ -483,6 +496,10 @@ final class AkauntingRestExportSource implements DiscoverySource, ImportSourceIn
         }
         $native = $this->nativeId($raw['id'] ?? null);
         $this->sameCompany($raw, $company);
+        if ($resource === 'invoices' && ($raw['type'] ?? null) !== 'invoice') {
+            // Only the observed sales document layout is interpreted; anything else keeps the legacy refusal.
+            throw new DomainException('unsupported');
+        }
         $fields = self::REFERENCES[$resource] ?? [];
         foreach (array_keys($fields) as $field) {
             if (!array_key_exists($field, $raw)) {
@@ -511,8 +528,8 @@ final class AkauntingRestExportSource implements DiscoverySource, ImportSourceIn
             if (!in_array($raw['type'] ?? null, ['customer', 'vendor'], true)) {
                 throw new DomainException('unsupported');
             }
-        } elseif ($resource === 'bills') {
-            if (($raw['type'] ?? null) !== 'bill') {
+        } elseif (isset(self::DOCUMENTS[$resource])) {
+            if (($raw['type'] ?? null) !== self::DOCUMENTS[$resource][0]) {
                 throw new DomainException('unsupported');
             }
             // Akaunting 3.3.2 document resources nest lines as {"items": {"data": [...]}}.
@@ -530,7 +547,8 @@ final class AkauntingRestExportSource implements DiscoverySource, ImportSourceIn
             }
         }
         $lines = [];
-        if ($resource === 'bills') {
+        if (isset(self::DOCUMENTS[$resource])) {
+            $derived = self::DOCUMENTS[$resource][1];
             foreach ($raw['items']['data'] as $line) {
                 if (!is_array($line) || !array_key_exists('item_id', $line)
                     || $this->nativeId($line['document_id'] ?? null) !== $native) {
@@ -538,12 +556,12 @@ final class AkauntingRestExportSource implements DiscoverySource, ImportSourceIn
                 }
                 $lineId = $this->nativeId($line['id'] ?? null);
                 $this->sameCompany($line, $company);
-                $lineRefs = [['resource' => 'bills', 'id' => $this->identity($label, 'bills', $native)]];
+                $lineRefs = [['resource' => $resource, 'id' => $this->identity($label, $resource, $native)]];
                 if ($line['item_id'] !== null) {
                     $lineRefs[] = ['resource' => 'items',
                         'id' => $this->identity($label, 'items', $this->nativeId($line['item_id']))];
                 }
-                $lines[] = ['id' => $this->identity($label, 'bill_lines', $lineId), 'references' => $lineRefs];
+                $lines[] = ['id' => $this->identity($label, $derived, $lineId), 'references' => $lineRefs];
             }
         }
         return [['id' => $this->identity($label, $resource, $native), 'references' => $references], $lines];
