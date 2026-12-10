@@ -101,11 +101,15 @@ final class AkauntingRestExportSource implements DiscoverySource, ImportSourceIn
         }
         foreach ($unavailable as $name) {
             if (!is_string($name) || preg_match('/^[a-z][a-z0-9_.-]{0,63}$/D', $name) !== 1
-                || in_array($name, self::SUPPORTED, true) || $name === 'payments') {
+                || ($name !== 'invoice_lines' && in_array($name, self::SUPPORTED, true)) || $name === 'payments') {
                 throw new InvalidArgumentException('Invalid Akaunting export declaration');
             }
         }
-        $this->declaredUnavailable = array_values(array_unique($unavailable));
+        // Legacy exports could declare `invoice_lines` unavailable (it was not a supported name then). It is now a
+        // derived collection whose status comes only from the parent `invoices` collection: the declaration is
+        // tolerated but neither downgrades a verified parent nor makes the lines look verified.
+        $this->declaredUnavailable = array_values(array_unique(array_filter(
+            $unavailable, static fn(string $name): bool => $name !== 'invoice_lines')));
         foreach ($bundle['instances'] as $label => $instance) {
             $label = (string)$label;
             if (preg_match('/^[a-z][a-z0-9-]{0,62}:([1-9][0-9]{0,9})$/D', $label, $m) !== 1

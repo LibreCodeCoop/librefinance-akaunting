@@ -191,6 +191,33 @@ final class AkauntingRestExportSourceTest extends TestCase {
         return $bundle;
     }
 
+    public function testLegacyInvoiceLinesUnavailableDeclarationIsTolerated(): void {
+        // Empty invoices: the lines take the parent's (verified empty) status; the declaration does not change it.
+        $bundle = self::bundle();
+        $bundle['unavailable'][] = 'invoice_lines';
+        $source = new AkauntingRestExportSource($bundle);
+        $this->assertSame('supported', $source->describe()['resources']['invoice_lines']);
+        $manifest = self::manifest($bundle);
+        $this->assertSame('empty', self::res($manifest, self::ALPHA, 'invoice_lines')['status']);
+
+        // Ok parent is not downgraded by the declaration.
+        $sales = self::salesBundle();
+        $sales['unavailable'][] = 'invoice_lines';
+        $this->assertSame(2, self::res(self::manifest($sales), self::ALPHA, 'invoice_lines')['count']);
+
+        // Missing parent: lines stay unavailable, never empty.
+        $missing = self::bundle();
+        $missing['unavailable'][] = 'invoice_lines';
+        unset($missing['instances'][self::ALPHA]['collections']['invoices']);
+        $this->assertSame('unavailable', self::res(self::manifest($missing), self::ALPHA, 'invoice_lines')['status']);
+
+        // Non-derived supported names are still rejected.
+        $bad = self::bundle();
+        $bad['unavailable'] = ['accounts'];
+        $this->expectException(InvalidArgumentException::class);
+        new AkauntingRestExportSource($bad);
+    }
+
     public function testVerifiedSalesInvoiceLayoutIsPaginatedAndQualified(): void {
         $manifest = self::manifest(self::salesBundle(), 1);
         $this->assertSame('complete', self::res($manifest, self::ALPHA, 'invoices')['status']);
