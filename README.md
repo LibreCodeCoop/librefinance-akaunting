@@ -21,7 +21,7 @@ While the legacy core adapter is installed, both claim `akaunting`, so core mark
 
 A passing equivalence check does not mean every bundle the legacy adapter opened will still open:
 
-- **Repeated JSON member names** (including escaped-equivalent names such as `"data"` and `"data"`) are rejected by `AkauntingRestExportSource::fromJson`. The legacy adapter keeps only the last value, so a page repeating `data` with a final `[]` was accepted as empty; core reports such a rejection as `invalid_import_bundle`. The installed check lists this as an expected difference.
+- **Repeated JSON member names** (including a name repeated in its Unicode-escaped spelling, compared after unescaping) are rejected by `AkauntingRestExportSource::fromJson`. The legacy adapter keeps only the last value, so a page repeating `data` with a final `[]` and no reported total was accepted as an empty page; core reports such a rejection as `invalid_import_bundle`. The installed check lists a repeated-member bundle as an expected difference (legacy accepts, extension rejects), so a passing equivalence check does not imply that ambiguous bundles previously accepted by core will still open.
 - **Decoded preserved containers** passed to `AkauntingRestBundleConverter::convert()` are limited to 64 entries or members before copying, matching the text scan used by `convertJson()`.
 
 Fiscal facts beyond the observed profile (invoice, tax, transfer and reconciliation layouts with rows) remain unverified and are never reported as empty.
