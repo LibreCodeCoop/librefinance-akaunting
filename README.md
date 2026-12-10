@@ -11,7 +11,9 @@ Optional Akaunting historical data importer for LibreFinance.
 
 ## Provenance
 
-`AkauntingRestExportSource` and `AkauntingRestBundleConverter` are extracted (AGPL-3.0-or-later, LibreCode Coop and contributors) from LibreFinance core `LibreCodeCoop/librefinance` at `0efde43292d6efd0c98a3fcc415ea947962715c6`, changing only namespace, descriptor (`appId` is `librefinance_akaunting`) and owner. Source ID `akaunting`, profile and origin identities are unchanged. Unit tests and the synthetic fixture were mirrored from core.
+`AkauntingRestExportSource` and `AkauntingRestBundleConverter` are extracted (AGPL-3.0-or-later, LibreCode Coop and contributors) from LibreFinance core `LibreCodeCoop/librefinance` (code origin revision recorded as `0efde43292d6efd0c98a3fcc415ea947962715c6`; not re-verified against the pinned core below), changing only namespace, descriptor (`appId` is `librefinance_akaunting`) and owner. Source ID `akaunting`, profile and origin identities are unchanged. Unit tests and the synthetic fixture were mirrored from core.
+
+Compatibility target: public contracts (`ImportSourceInterface`, `RegisterImportSourcesEvent`, `ImportSourceRegistry`, `DiscoverySource`, `DiscoveryPage`, `SourceSystem`) and the legacy adapter as pinned at core `5a501c0187ce9f2e0d7366d105cdc1cecb3989e1`. The profile's page and identity contracts are documented in `docs/SOURCE-DISCOVERY.md` of that core revision, not in this app.
 
 ## Switchover prerequisite
 

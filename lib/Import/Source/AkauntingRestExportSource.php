@@ -19,7 +19,7 @@ use OCA\LibreFinance\PublicAPI\ImportSourceInterface;
 /**
  * Read-only, in-memory adapter for the single observed profile
  * `akaunting-3.3.2-public-rest-json` (page and identity contracts: docs/SOURCE-DISCOVERY.md in
- * LibreCodeCoop/librefinance at core revision df83a491f78402fb1dd79cce9d7f775df5f80d4a; the file is
+ * LibreCodeCoop/librefinance at core revision 5a501c0187ce9f2e0d7366d105cdc1cecb3989e1; the file is
  * not part of this app). It never
  * opens a network connection and accepts no credential, URL or file path: the
  * caller supplies an already exported bundle (decoded array or bounded JSON).
