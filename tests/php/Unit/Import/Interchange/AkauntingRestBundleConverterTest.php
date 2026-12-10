@@ -143,6 +143,124 @@ final class AkauntingRestBundleConverterTest extends TestCase {
         $this->assertSame($expectedAccount, $account);
     }
 
+    /** Synthetic nonempty paginated sales invoices (3.3.2 Document resource names; no real values). */
+    private static function withInvoices(): array {
+        $bundle = self::bundle();
+        $bill = $bundle['instances'][self::ALPHA]['collections']['bills']['pages'][0]['data'][0];
+        $invoice = static fn(int $id, int $lineId): array => [
+            'id' => $id, 'company_id' => 1, 'type' => 'invoice', 'document_number' => 'INV-' . $id,
+            'status' => 'sent', 'issued_at' => '2026-01-05T00:00:00Z', 'due_at' => '2026-02-05T00:00:00Z',
+            'amount' => '12.50', 'currency_code' => $bill['currency_code'], 'currency_rate' => 1,
+            'category_id' => $bill['category_id'], 'contact_id' => $bill['contact_id'],
+            'item_taxes' => ['data' => [['id' => 5, 'document_id' => $id, 'amount' => '0.50']]],
+            'totals' => ['data' => [['id' => 6, 'code' => 'sub_total', 'name' => 'Subtotal', 'amount' => '12.00',
+                'sort_order' => 1]]],
+            'items' => ['data' => [['id' => $lineId, 'company_id' => 1, 'document_id' => $id, 'item_id' => null,
+                'type' => 'item', 'name' => 'Synthetic', 'price' => '12.00', 'total' => '12.00']]],
+        ];
+        $bundle['instances'][self::ALPHA]['collections']['invoices'] = ['pages' => [
+            ['cursor' => null, 'next' => 'p2', 'total' => 2, 'data' => [$invoice(901, 9001)]],
+            ['cursor' => 'p2', 'next' => null, 'total' => 2, 'data' => [$invoice(902, 9002)]],
+        ]];
+        return $bundle;
+    }
+
+    private static function salesEvidence(): array {
+        $evidence = self::evidence();
+        $unit = ['currency' => 'USD', 'scale' => 2];
+        $evidence['money'][self::ALPHA]['invoices'] = $unit;
+        $evidence['money'][self::ALPHA]['invoice_lines'] = $unit;
+        return $evidence;
+    }
+
+    public function testVerifiedSalesInvoiceLayoutIsConvertedWithoutInventingSettlement(): void {
+        $converted = $this->converter->convert(self::withInvoices(), self::salesEvidence());
+        $this->assertSame('complete', $converted['inspection']['status']);
+        $this->assertFalse($converted['inspection']['applyAuthorized']);
+        $manifest = json_decode($converted['manifest'], true, 32, JSON_THROW_ON_ERROR);
+        $status = array_column(array_column($manifest['workspaces'], 'resources', 'id')[self::ALPHA], 'status', 'resource');
+        $this->assertSame('complete', $status['invoices']);
+        $this->assertSame('complete', $status['invoice_lines']);
+        // The other workspace keeps the legacy empty-invoice handling.
+        $beta = array_column(array_column($manifest['workspaces'], 'resources', 'id')[self::BETA], 'status', 'resource');
+        $this->assertSame('empty', $beta['invoices']);
+        // A verified-empty parent declares its derived lines verified-empty (needed for replay accounting).
+        $this->assertSame('empty', $beta['invoice_lines']);
+        $invoices = self::records($converted, self::ALPHA, 'invoices');
+        $this->assertCount(2, $invoices);
+        $this->assertSame('commercial_document', $invoices[0]['kind']);
+        $this->assertSame([['role' => 'amount', 'minor' => '1250', 'currency' => 'USD', 'scale' => 2]], $invoices[0]['money']);
+        // Status, dates, taxes and totals are preserved as observed evidence, never interpreted.
+        $this->assertSame('sent', $invoices[0]['fields']['observed']['status']);
+        $this->assertSame('preserved_unmapped', $invoices[0]['fields']['unmapped']['status']);
+        $this->assertArrayHasKey('item_taxes', $invoices[0]['fields']['unmapped']['fields']);
+        $this->assertArrayHasKey('totals', $invoices[0]['fields']['unmapped']['fields']);
+        $line = self::records($converted, self::ALPHA, 'invoice_lines')[0];
+        $this->assertSame([['role' => 'price', 'minor' => '1200', 'currency' => 'USD', 'scale' => 2],
+            ['role' => 'total', 'minor' => '1200', 'currency' => 'USD', 'scale' => 2]], $line['money']);
+        $this->assertSame('parent', $line['references'][0]['type']);
+        $this->assertSame('invoices', $line['references'][0]['resource']);
+        // Quantity and discount are absent from the observed resource: never invented.
+        $this->assertArrayNotHasKey('quantity', $line['fields']['observed']);
+        $this->assertArrayNotHasKey('invoices', $converted['unavailable'][self::ALPHA]);
+        $this->assertSame($converted, $this->converter->convert(self::withInvoices(), self::salesEvidence()));
+    }
+
+    public function testDecodedEmptyInvoiceLinesAreAmbiguousNotVerifiedEmpty(): void {
+        $bundle = self::withInvoices();
+        $bundle['instances'][self::ALPHA]['collections']['invoices']['pages'][0]['data'][0]['items'] = ['data' => []];
+        // A bare [] may have been {} before decoding: no verified-empty line claim.
+        $this->expectCode('akaunting_field_shape_ambiguous',
+            fn() => $this->converter->convert($bundle, self::salesEvidence()));
+        // Control: a nonempty line list still converts.
+        $this->assertSame('complete',
+            $this->converter->convert(self::withInvoices(), self::salesEvidence())['inspection']['status']);
+    }
+
+    public function testPopulatedToEmptyInvoiceReplayCountsRemovedLines(): void {
+        $before = $this->converter->convert(self::withInvoices(), self::salesEvidence());
+        $emptied = self::withInvoices();
+        $emptied['instances'][self::ALPHA]['collections']['invoices'] = self::single([]);
+        $after = $this->converter->convert($emptied, self::salesEvidence());
+        $manifest = json_decode($after['manifest'], true, 32, JSON_THROW_ON_ERROR);
+        $status = array_column(array_column($manifest['workspaces'], 'resources', 'id')[self::ALPHA], 'status', 'resource');
+        $this->assertSame('empty', $status['invoices']);
+        $this->assertSame('empty', $status['invoice_lines']);
+        $comparison = (new BundleValidator())->inspect($after['manifest'], $after['chunks'], $after['artifacts'],
+            null, $before['inspection']);
+        $this->assertFalse($comparison['applyAuthorized']);
+        // Two invoices and their two lines are all reported absent, not only the invoices.
+        $this->assertSame(4, $comparison['absentFromSnapshot']);
+        // A missing parent stays unavailable and declares no lines at all.
+        $missing = self::withInvoices();
+        unset($missing['instances'][self::ALPHA]['collections']['invoices']);
+        $converted = $this->converter->convert($missing, self::salesEvidence());
+        $manifest = json_decode($converted['manifest'], true, 32, JSON_THROW_ON_ERROR);
+        $status = array_column(array_column($manifest['workspaces'], 'resources', 'id')[self::ALPHA], 'status', 'resource');
+        $this->assertArrayNotHasKey('invoice_lines', $status);
+        $this->assertSame('unavailable', $converted['unavailable'][self::ALPHA]['invoices']);
+    }
+
+    public function testSalesInvoiceFailuresAreClosed(): void {
+        $this->expectCode('akaunting_money_evidence_missing',
+            fn() => $this->converter->convert(self::withInvoices(), self::evidence()));
+        $float = self::withInvoices();
+        $float['instances'][self::ALPHA]['collections']['invoices']['pages'][0]['data'][0]['amount'] = 12.5;
+        $this->expectCode('akaunting_money_inexact', fn() => $this->converter->convert($float, self::salesEvidence()));
+        $missing = self::withInvoices();
+        $missing['instances'][self::ALPHA]['collections']['invoices']['pages'][0]['data'][0]['contact_id'] = 999999;
+        $this->expectCode('akaunting_missing_reference', fn() => $this->converter->convert($missing, self::salesEvidence()));
+        $partial = self::withInvoices();
+        $partial['instances'][self::ALPHA]['collections']['invoices']['pages'][1]['cursor'] = 'orphan';
+        $this->expectCode('akaunting_collection_truncated', fn() => $this->converter->convert($partial, self::salesEvidence()));
+        $currency = self::withInvoices();
+        $currency['instances'][self::ALPHA]['collections']['invoices']['pages'][0]['data'][0]['currency_code'] = 'EUR';
+        $this->expectCode('akaunting_currency_mismatch', fn() => $this->converter->convert($currency, self::salesEvidence()));
+        $unverified = self::withInvoices();
+        $unverified['instances'][self::ALPHA]['collections']['invoices']['pages'][0]['data'][0]['type'] = 'estimate';
+        $this->expectCode('akaunting_collection_unsupported', fn() => $this->converter->convert($unverified, self::salesEvidence()));
+    }
+
     public function testRawStructuralPageCountKeepsTheAdapterBoundary(): void {
         $bundle = self::bundle();
         $collection = &$bundle['instances'][self::ALPHA]['collections']['contacts'];

@@ -179,6 +179,101 @@ final class AkauntingRestExportSourceTest extends TestCase {
         $this->assertSame(1, self::res(self::manifest($bundle), self::ALPHA, 'items')['unresolvedReferences']);
     }
 
+    private static function salesBundle(): array {
+        $bundle = self::bundle();
+        $invoice = static fn(int $id, int $line): array => ['id' => $id, 'company_id' => 1, 'type' => 'invoice',
+            'category_id' => 1, 'contact_id' => 1,
+            'items' => ['data' => [['id' => $line, 'document_id' => $id, 'item_id' => 1]]]];
+        $bundle['instances'][self::ALPHA]['collections']['invoices'] = ['pages' => [
+            ['cursor' => null, 'next' => 'p2', 'total' => 2, 'data' => [$invoice(1, 10)]],
+            ['cursor' => 'p2', 'next' => null, 'total' => 2, 'data' => [$invoice(2, 20)]],
+        ]];
+        return $bundle;
+    }
+
+    public function testLegacyInvoiceLinesUnavailableDeclarationIsTolerated(): void {
+        // Empty invoices: the lines take the parent's (verified empty) status; the declaration does not change it.
+        $bundle = self::bundle();
+        $bundle['unavailable'][] = 'invoice_lines';
+        $source = new AkauntingRestExportSource($bundle);
+        $this->assertSame('supported', $source->describe()['resources']['invoice_lines']);
+        $manifest = self::manifest($bundle);
+        $this->assertSame('empty', self::res($manifest, self::ALPHA, 'invoice_lines')['status']);
+
+        // Ok parent is not downgraded by the declaration.
+        $sales = self::salesBundle();
+        $sales['unavailable'][] = 'invoice_lines';
+        $this->assertSame(2, self::res(self::manifest($sales), self::ALPHA, 'invoice_lines')['count']);
+
+        // Missing parent: lines stay unavailable, never empty.
+        $missing = self::bundle();
+        $missing['unavailable'][] = 'invoice_lines';
+        unset($missing['instances'][self::ALPHA]['collections']['invoices']);
+        $this->assertSame('unavailable', self::res(self::manifest($missing), self::ALPHA, 'invoice_lines')['status']);
+
+        // Non-derived supported names are still rejected.
+        $bad = self::bundle();
+        $bad['unavailable'] = ['accounts'];
+        $this->expectException(InvalidArgumentException::class);
+        new AkauntingRestExportSource($bad);
+    }
+
+    public function testVerifiedSalesInvoiceLayoutIsPaginatedAndQualified(): void {
+        $manifest = self::manifest(self::salesBundle(), 1);
+        $this->assertSame('complete', self::res($manifest, self::ALPHA, 'invoices')['status']);
+        $this->assertSame(2, self::res($manifest, self::ALPHA, 'invoices')['count']);
+        $this->assertSame(2, self::res($manifest, self::ALPHA, 'invoice_lines')['count']);
+        $this->assertSame(0, self::res($manifest, self::ALPHA, 'invoice_lines')['unresolvedReferences']);
+        // Other workspaces keep the legacy empty result; lines are derived, never defaulted.
+        $this->assertSame('empty', self::res($manifest, self::BETA, 'invoices')['status']);
+        $source = new AkauntingRestExportSource(self::salesBundle());
+        $this->assertTrue($source->describe()['features']['invoice_layout_verified']);
+        $page = $source->records('synthetic-snapshot', self::ALPHA, 'invoice_lines', null, 10);
+        $this->assertSame(self::ALPHA . ':invoice_lines:10', $page->records[0]['id']);
+        $this->assertSame(['resource' => 'invoices', 'id' => self::ALPHA . ':invoices:1'], $page->records[0]['references'][0]);
+        $this->assertSame(['resource' => 'contacts', 'id' => self::ALPHA . ':contacts:1'],
+            $source->records('synthetic-snapshot', self::ALPHA, 'invoices', null, 10)->records[0]['references'][1]);
+    }
+
+    public function testSalesInvoicePartialDuplicateAndConflictingPagesAreNeverEmpty(): void {
+        $partial = self::salesBundle();
+        $partial['instances'][self::ALPHA]['collections']['invoices']['pages'][1]['cursor'] = 'orphan';
+        $manifest = self::manifest($partial);
+        $this->assertSame('truncated', self::res($manifest, self::ALPHA, 'invoices')['status']);
+        $this->assertSame('truncated', self::res($manifest, self::ALPHA, 'invoice_lines')['status']);
+
+        $duplicate = self::salesBundle();
+        $duplicate['instances'][self::ALPHA]['collections']['invoices']['pages'][1]['data'][0]['id'] = 1;
+        $this->assertSame('invalid_response', self::res(self::manifest($duplicate), self::ALPHA, 'invoices')['status']);
+
+        $lines = self::salesBundle();
+        $lines['instances'][self::ALPHA]['collections']['invoices']['pages'][1]['data'][0]['items']['data'][0]['id'] = 10;
+        $this->assertSame('invalid_response', self::res(self::manifest($lines), self::ALPHA, 'invoice_lines')['status']);
+
+        $total = self::salesBundle();
+        $total['instances'][self::ALPHA]['collections']['invoices']['pages'][1]['total'] = 3;
+        $this->assertSame('invalid_response', self::res(self::manifest($total), self::ALPHA, 'invoices')['status']);
+
+        $missing = self::salesBundle();
+        unset($missing['instances'][self::ALPHA]['collections']['invoices']['pages'][0]['data'][0]['contact_id']);
+        $this->assertSame('invalid_response', self::res(self::manifest($missing), self::ALPHA, 'invoices')['status']);
+
+        $absent = self::bundle();
+        unset($absent['instances'][self::ALPHA]['collections']['invoices']);
+        $manifest = self::manifest($absent);
+        $this->assertSame('unavailable', self::res($manifest, self::ALPHA, 'invoices')['status']);
+        $this->assertSame('unavailable', self::res($manifest, self::ALPHA, 'invoice_lines')['status']);
+
+        $wrongType = self::salesBundle();
+        $wrongType['instances'][self::ALPHA]['collections']['invoices']['pages'][0]['data'][0]['type'] = 'bill';
+        $this->assertSame('unsupported', self::res(self::manifest($wrongType), self::ALPHA, 'invoices')['status']);
+
+        $direct = self::salesBundle();
+        $direct['instances'][self::ALPHA]['collections']['invoice_lines'] = self::single([]);
+        $this->expectException(InvalidArgumentException::class);
+        new AkauntingRestExportSource($direct);
+    }
+
     public function testUnsupportedFeaturesAreNotInterpreted(): void {
         $bundle = self::bundle();
         $bundle['instances'][self::ALPHA]['collections']['invoices']['pages'][0]['data'][] = ['id' => 1];

@@ -111,13 +111,24 @@ try {
             $legacy = \OCA\LibreFinance\Import\Source\AkauntingRestExportSource::class;
             $a = $legacy::fromJson(json_encode($bundle(), JSON_THROW_ON_ERROR));
             $b = AkauntingRestExportSource::fromJson(json_encode($bundle(), JSON_THROW_ON_ERROR));
-            $check('equivalent describe()', $a->describe() === $b->describe());
+            // The only intended describe() difference: the extension qualifies the sales invoice layout
+            // (derived `invoice_lines` resource and the invoice_layout_verified feature). Everything else is identical.
+            $legacyView = static function (array $d): array {
+                unset($d['resources']['invoice_lines']);
+                $d['features']['invoice_layout_verified'] = false;
+                return $d;
+            };
+            $check('equivalent describe() apart from the qualified invoice layout',
+                $a->describe() === $legacyView($b->describe()));
+            $check('extension qualifies invoice layout', $b->describe()['features']['invoice_layout_verified'] === true
+                && ($b->describe()['resources']['invoice_lines'] ?? null) === 'supported'
+                && $a->describe()['features']['invoice_layout_verified'] === false);
             $ws = static fn(DiscoverySource $s) => $s->workspaces($s->describe()['snapshotId'], null, 10);
             $check('equivalent workspaces()', $ws($a) == $ws($b));
-            $rec = static function (DiscoverySource $s) use ($ws): array {
+            $rec = static function (DiscoverySource $s) use ($ws, $legacyView): array {
                 $id = $ws($s)->records[0]['id'];
                 $out = [];
-                foreach (array_keys($s->describe()['resources']) as $r) {
+                foreach (array_keys($legacyView($s->describe())['resources']) as $r) {
                     $out[$r] = $s->records($s->describe()['snapshotId'], $id, $r, null, 10);
                 }
                 return $out;
@@ -167,13 +178,13 @@ try {
                     return $x;
                 },
             ];
-            $outcome = static function (string $class, array $input): string {
+            $outcome = static function (string $class, array $input) use ($legacyView): string {
                 try {
                     $s = $class::fromJson(json_encode($input, JSON_THROW_ON_ERROR));
                     $snap = $s->describe()['snapshotId'];
-                    $out = ['d' => $s->describe(), 'w' => $s->workspaces($snap, null, 10)];
+                    $out = ['d' => $legacyView($s->describe()), 'w' => $s->workspaces($snap, null, 10)];
                     foreach ($out['w']->records as $w) {
-                        foreach (array_keys($s->describe()['resources']) as $r) {
+                        foreach (array_keys($out['d']['resources']) as $r) {
                             $out['r'][$w['id']][$r] = $s->records($snap, $w['id'], $r, null, 10);
                         }
                     }
@@ -233,6 +244,70 @@ try {
             $check('unauthorized capability cannot select optional adapter', count($denied) === 1
                 && $denied[0]['entry']['status'] === 'unauthorized' && $denied[0]['source'] === null);
         }
+        // Qualified sales invoice layout (synthetic; Akaunting 3.3.2 Document resource field names).
+        $sales = static function (): array {
+            $x = ['profile' => AkauntingRestExportSource::PROFILE, 'sourceVersion' => AkauntingRestExportSource::VERSION,
+                'cutoff' => '2026-01-01T00:00:00Z', 'snapshotId' => 'synthetic-sales-1', 'instances' => []];
+            $page = static fn(array $rows, ?string $cursor = null, ?string $next = null): array =>
+                ['cursor' => $cursor, 'next' => $next, 'total' => 2, 'data' => $rows];
+            $invoice = static fn(int $id, int $lineId): array => ['id' => $id, 'company_id' => 1, 'type' => 'invoice',
+                'category_id' => 1, 'contact_id' => 1, 'amount' => '10.10', 'currency_code' => 'USD',
+                'items' => ['data' => [['id' => $lineId, 'company_id' => 1, 'document_id' => $id, 'item_id' => null,
+                    'price' => '10.10', 'total' => '10.10']]]];
+            $x['instances']['synthetic-alpha:1'] = ['collections' => [
+                'invoices' => ['pages' => [$page([$invoice(1, 11)], null, 'p2'), $page([$invoice(2, 12)], 'p2', null)]],
+            ]];
+            return $x;
+        };
+        $s = AkauntingRestExportSource::fromJson(json_encode($sales(), JSON_THROW_ON_ERROR));
+        $snap = $s->describe()['snapshotId'];
+        $collect = static function (DiscoverySource $s, string $resource) use ($snap): array {
+            $ids = [];
+            $cursor = null;
+            do {
+                $p = $s->records($snap, 'synthetic-alpha:1', $resource, $cursor, 1);
+                if ($p->status !== 'ok') {
+                    return [$p->status];
+                }
+                foreach ($p->records as $r) {
+                    $ids[] = $r['id'];
+                }
+                $cursor = $p->nextCursor;
+            } while ($cursor !== null);
+            return $ids;
+        };
+        $check('paginated invoices complete', $collect($s, 'invoices')
+            === ['synthetic-alpha:1:invoices:1', 'synthetic-alpha:1:invoices:2']);
+        $check('invoice lines derived with stable identity', $collect($s, 'invoice_lines')
+            === ['synthetic-alpha:1:invoice_lines:11', 'synthetic-alpha:1:invoice_lines:12']);
+        $check('unsupplied bills stay unavailable, not empty', $collect($s, 'bills') === ['unavailable']);
+        $partial = $sales();
+        $partial['instances']['synthetic-alpha:1']['collections']['invoices']['pages'][1]['cursor'] = 'orphan';
+        $check('orphan page makes invoices and lines truncated, never empty',
+            $collect(AkauntingRestExportSource::fromJson(json_encode($partial, JSON_THROW_ON_ERROR)), 'invoices') === ['truncated']
+            && $collect(AkauntingRestExportSource::fromJson(json_encode($partial, JSON_THROW_ON_ERROR)), 'invoice_lines') === ['truncated']);
+        $dup = $sales();
+        $dup['instances']['synthetic-alpha:1']['collections']['invoices']['pages'][1]['data'][0]['id'] = 1;
+        $check('duplicate invoice ids are invalid',
+            $collect(AkauntingRestExportSource::fromJson(json_encode($dup, JSON_THROW_ON_ERROR)), 'invoices') === ['invalid_response']);
+        $wrong = $sales();
+        $wrong['instances']['synthetic-alpha:1']['collections']['invoices']['pages'][0]['data'][0]['type'] = 'bill';
+        $check('non-invoice type in invoices stays unsupported',
+            $collect(AkauntingRestExportSource::fromJson(json_encode($wrong, JSON_THROW_ON_ERROR)), 'invoices') === ['unsupported']);
+        $foreign = $sales();
+        $foreign['instances']['synthetic-alpha:1']['collections']['invoices']['pages'][0]['data'][0]['items']['data'][0]['document_id'] = 2;
+        $check('line pointing at another document is invalid',
+            $collect(AkauntingRestExportSource::fromJson(json_encode($foreign, JSON_THROW_ON_ERROR)), 'invoices') === ['invalid_response']);
+        $threw = false;
+        $direct = $sales();
+        $direct['instances']['synthetic-alpha:1']['collections']['invoice_lines'] = ['pages' => []];
+        try {
+            AkauntingRestExportSource::fromJson(json_encode($direct, JSON_THROW_ON_ERROR));
+        } catch (InvalidArgumentException) {
+            $threw = true;
+        }
+        $check('invoice_lines cannot be supplied as an independent collection', $threw);
+
         // Run the original vendor-specific discovery and interchange regressions
         // in the optional app, against the actual core's neutral contracts.
         foreach (['discovery-inventory', 'interchange-bundle', 'interchange-roundtrip'] as $suite) {
