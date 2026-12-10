@@ -205,6 +205,40 @@ try {
         } else {
             $check('single extension provider available', count($akaunting) === 1
                 && $akaunting[0]['entry']['status'] === 'available');
+            $check('external descriptor preserves source and is selectable', count($akaunting) === 1
+                && $akaunting[0]['entry']['formats'] === [['id' => AkauntingRestExportSource::PROFILE]]
+                && $akaunting[0]['entry']['legacy'] === false && $akaunting[0]['entry']['selectable'] === true
+                && $akaunting[0]['source'] instanceof ImportSourceInterface);
+            // A second real registration must fail closed even without the built-in adapter.
+            $duplicate = static function (RegisterImportSourcesEvent $e): void {
+                $e->register(AkauntingRestExportSource::provider());
+            };
+            $events->addListener(RegisterImportSourcesEvent::class, $duplicate);
+            try {
+                $claims = array_values(array_filter($registry->providers($modules),
+                    static fn(array $r): bool => $r['entry']['id'] === 'akaunting'));
+                $check('two external claims are both refused', count($claims) === 2
+                    && array_reduce($claims, static fn(bool $ok, array $r): bool =>
+                        $ok && $r['entry']['status'] === 'duplicate' && !$r['entry']['selectable']
+                        && $r['source'] === null, true));
+            } finally {
+                $events->removeListener(RegisterImportSourcesEvent::class, $duplicate);
+            }
+            $restored = array_values(array_filter($registry->providers($modules),
+                static fn(array $r): bool => $r['entry']['id'] === 'akaunting'));
+            $check('single valid registration restored after duplicate fixture', count($restored) === 1
+                && $restored[0]['entry']['status'] === 'available');
+            $denied = array_values(array_filter($registry->providers([]),
+                static fn(array $r): bool => $r['entry']['id'] === 'akaunting'));
+            $check('unauthorized capability cannot select optional adapter', count($denied) === 1
+                && $denied[0]['entry']['status'] === 'unauthorized' && $denied[0]['source'] === null);
+        }
+        // Run the original vendor-specific discovery and interchange regressions
+        // in the optional app, against the actual core's neutral contracts.
+        foreach (['discovery-inventory', 'interchange-bundle', 'interchange-roundtrip'] as $suite) {
+            $count = (static fn(string $file) => require $file)(__DIR__ . '/import/' . $suite . '.php');
+            $check('migrated ' . $suite . ' assertions completed', is_int($count) && $count > 0);
+            echo 'AKAUNTING_CONFORMANCE ', $suite, ' ', $count, PHP_EOL;
         }
     } else {
         $check('app disabled', $apps->isEnabledForUser('librefinance_akaunting') === false);
@@ -213,6 +247,11 @@ try {
         $mine = array_filter($registry->providers([['id' => ImportSourceRegistry::CORE_MODULE, 'enabled' => true]]),
             static fn(array $r): bool => $r['entry']['appId'] === 'librefinance_akaunting');
         $check('registry lists no entry for disabled app', $mine === []);
+        if (!class_exists(\OCA\LibreFinance\Import\Source\AkauntingRestExportSource::class)) {
+            $remaining = array_filter($registry->providers([['id' => ImportSourceRegistry::CORE_MODULE, 'enabled' => true]]),
+                static fn(array $r): bool => $r['entry']['id'] === 'akaunting');
+            $check('no built-in fallback while the optional adapter is disabled', $remaining === []);
+        }
     }
 } catch (\Throwable $e) {
     $failed[] = 'exception ' . get_class($e) . ': ' . $e->getMessage();
