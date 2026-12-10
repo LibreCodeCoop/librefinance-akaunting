@@ -7,7 +7,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
   <id>librefinance_akaunting</id>
   <name>LibreFinance Akaunting Importer</name>
   <summary>Optional Akaunting historical data importer for LibreFinance.</summary>
-  <description>Development bootstrap of an optional native Nextcloud extension. No operational provider is registered.</description>
+  <description>Optional native Nextcloud extension registering the read-only Akaunting export import source. Not for production activation while the legacy core adapter exists.</description>
   <version>0.1.0</version>
   <licence>AGPL-3.0-or-later</licence>
   <author>LibreCode Coop</author>
