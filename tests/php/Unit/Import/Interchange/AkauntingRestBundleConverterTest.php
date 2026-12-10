@@ -206,6 +206,17 @@ final class AkauntingRestBundleConverterTest extends TestCase {
         $this->assertSame($converted, $this->converter->convert(self::withInvoices(), self::salesEvidence()));
     }
 
+    public function testDecodedEmptyInvoiceLinesAreAmbiguousNotVerifiedEmpty(): void {
+        $bundle = self::withInvoices();
+        $bundle['instances'][self::ALPHA]['collections']['invoices']['pages'][0]['data'][0]['items'] = ['data' => []];
+        // A bare [] may have been {} before decoding: no verified-empty line claim.
+        $this->expectCode('akaunting_field_shape_ambiguous',
+            fn() => $this->converter->convert($bundle, self::salesEvidence()));
+        // Control: a nonempty line list still converts.
+        $this->assertSame('complete',
+            $this->converter->convert(self::withInvoices(), self::salesEvidence())['inspection']['status']);
+    }
+
     public function testPopulatedToEmptyInvoiceReplayCountsRemovedLines(): void {
         $before = $this->converter->convert(self::withInvoices(), self::salesEvidence());
         $emptied = self::withInvoices();

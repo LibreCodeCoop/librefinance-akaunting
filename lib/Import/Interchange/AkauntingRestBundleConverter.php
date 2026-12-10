@@ -503,6 +503,14 @@ final class AkauntingRestBundleConverter {
                         if ($lineState !== 'ok') {
                             $this->fail('akaunting_collection_' . $lineState);
                         }
+                        if (!$this->shapesKnown) {
+                            foreach ($invoices as $invoice) {
+                                // A bare empty array may have been {} before decoding: never claim verified-empty lines.
+                                if (($invoice['items']['data'] ?? null) === []) {
+                                    $this->fail('akaunting_field_shape_ambiguous');
+                                }
+                            }
+                        }
                         $rows[$label]['invoices'] = $invoices;
                         $rows[$label]['invoice_lines'] = $this->lines($invoices);
                         foreach (self::SALES as $sales) {
