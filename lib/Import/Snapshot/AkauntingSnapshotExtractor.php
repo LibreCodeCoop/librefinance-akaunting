@@ -101,7 +101,12 @@ final class AkauntingSnapshotExtractor {
     private static function allowlist(array $companies): array {
         $out = [];
         foreach ($companies as $c) {
-            if (is_string($c) && preg_match('/^[1-9][0-9]{0,17}$/', $c) === 1) {
+            if (is_string($c)) {
+                // Canonical decimal only, and it must survive the native-int round trip: on a platform
+                // with a narrower int the cast would saturate into a different company id.
+                if (preg_match('/^[1-9][0-9]{0,17}$/', $c) !== 1 || (string)(int)$c !== $c) {
+                    throw new InvalidArgumentException('invalid_company_allowlist: company id is not an exactly representable positive integer');
+                }
                 $c = (int)$c;
             }
             if (!is_int($c) || $c < 1) {

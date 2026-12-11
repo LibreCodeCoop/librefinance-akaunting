@@ -160,6 +160,25 @@ final class AkauntingSnapshotExtractorTest extends TestCase {
         }
     }
 
+    public function testCompanyIdsMustBeExactlyRepresentableOnThisPlatform(): void {
+        $path = $this->build();
+        $x = new AkauntingSnapshotExtractor();
+        // Largest accepted decimal (documented 18 digits, or the 32-bit maximum) and the first value above it.
+        $max = PHP_INT_SIZE >= 8 ? '999999999999999999' : '2147483647';
+        $over = PHP_INT_SIZE >= 8 ? '1000000000000000000' : '2147483648';
+        $ok = $x->extract($path, ['1', $max], $this->fx['cutoff'], '3.3.2');
+        $this->assertSame([1, (int)$max], $ok['companyAllowlist']);
+        $this->assertSame([], $ok['data']['companies'][$max]['documents']);
+        foreach ([$over, '9223372036854775808', '99999999999999999999', '01', '+1', ' 1', '1 ', '1.0', '', '-1', '0x1'] as $bad) {
+            try {
+                $x->extract($path, ['1', $bad], $this->fx['cutoff'], '3.3.2');
+                $this->fail('accepted company id ' . var_export($bad, true));
+            } catch (InvalidArgumentException $e) {
+                $this->assertStringStartsWith('invalid_company_allowlist', $e->getMessage());
+            }
+        }
+    }
+
     public function testRejectsBadParametersAndMutableOrLiveInputs(): void {
         $path = $this->build();
         $x = new AkauntingSnapshotExtractor();

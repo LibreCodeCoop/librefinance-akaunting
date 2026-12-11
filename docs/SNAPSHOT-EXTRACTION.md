@@ -28,7 +28,7 @@ php tools/extract-snapshot.php --snapshot=FILE --companies=1,2 \
 
 One JSON document goes to stdout; nothing is written anywhere else. No network, credentials, Nextcloud or core access. Exit codes: `0` ok, `2` parameter error, `3` snapshot rejected (errors as JSON on stderr).
 
-- `--companies`: required, nonempty allowlist (1–64 positive ids; deduplicated and sorted). Every query is bound to one allowlisted `company_id`; other tenants are never selected. A company with no rows reports zero counts, which is not proof that the company exists.
+- `--companies`: required, nonempty allowlist (1–64 positive ids; deduplicated and sorted). Each id must be a canonical decimal (no sign, leading zero, whitespace or suffix; at most 18 digits) that survives a native-integer round trip, so on a 32-bit PHP anything above 2147483647 is rejected rather than saturated into another company. Rejection happens before the snapshot is opened. Every query is bound to one allowlisted `company_id`; other tenants are never selected. A company with no rows reports zero counts, which is not proof that the company exists.
 - `--cutoff`: required, exactly `YYYY-MM-DDTHH:MM:SS` followed by `Z` or `+HH:MM`/`-HH:MM`, normalised to UTC. Fractional seconds are not accepted, and calendar- or clock-invalid values (such as `2026-02-30`) are rejected with exit 2 rather than rolled over.
 - Output is written completely or the run exits 3 (`output_failed`); a failed or zero-progress stdout write never exits 0.
 - Traversal: tables in fixed order, per company, keyset pages ordered by primary key; total rows read are bounded by `--max-rows` (exceeding it fails, output is never truncated). Table and column names are fixed constants; no caller SQL.
