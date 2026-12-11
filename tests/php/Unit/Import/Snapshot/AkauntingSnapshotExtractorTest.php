@@ -200,6 +200,27 @@ final class AkauntingSnapshotExtractorTest extends TestCase {
         $this->assertSame(['created_at_unparseable'], $docs[0]['anomalies']);
     }
 
+    public function testNegativeParentReferencesAreCheckedLikePositiveOnes(): void {
+        $path = $this->build();
+        $db = new \SQLite3($path);
+        $db->enableExceptions(true);
+        foreach ([[-5, -5], [-6, -7]] as [$id, $parent]) {
+            $db->exec("INSERT INTO documents (id, company_id, type, document_number, status, issued_at, due_at, amount,
+                currency_code, currency_rate, category_id, contact_id, contact_name, parent_id, created_at)
+                VALUES ($id, 1, 'invoice', 'NEG$id', 'sent', '2025-01-01 00:00:00', '2025-01-02 00:00:00', 1.5, 'USD', 1.0,
+                0, 0, '', $parent, '2025-01-01 00:00:00')");
+        }
+        $db->close();
+        $out = $this->extract($path);
+        $docs = $out['data']['companies']['1']['documents'];
+        $this->assertSame([-6, -5], array_column(array_slice($docs, 0, 2), 'id'));
+        $this->assertSame(['parent_not_extracted'], $docs[0]['anomalies']);
+        $this->assertSame(['parent_self_reference'], $docs[1]['anomalies']);
+        $counts = $out['manifest']['companies']['1']['documents']['anomalyCounts'];
+        $this->assertSame(1, $counts['parent_self_reference']);
+        $this->assertSame(2, $counts['parent_not_extracted']); // -6 and the fixture's document 6 (parent 99)
+    }
+
     public function testCutoffMustBeACalendarValidWholeSecondTimestamp(): void {
         $path = $this->build();
         $x = new AkauntingSnapshotExtractor();

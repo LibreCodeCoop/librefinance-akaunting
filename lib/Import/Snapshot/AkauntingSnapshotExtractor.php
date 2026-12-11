@@ -285,7 +285,7 @@ final class AkauntingSnapshotExtractor {
         foreach ($data as $cid => &$c) {
             foreach ($c['documents'] as &$r) {
                 $p = $r['parent_id'];
-                if (is_int($p) && $p > 0) {
+                if (is_int($p) && $p !== 0) { // 0 is the no-parent sentinel; negative keys are valid references
                     if ($p === $r['id']) {
                         $r['anomalies'][] = 'parent_self_reference';
                     } elseif (!isset($docs[$p])) {
