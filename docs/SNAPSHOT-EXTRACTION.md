@@ -13,7 +13,7 @@ Exactly one layout is qualified: the document tables of Akaunting **3.3.2** (rev
 
 This is schema evidence only. It does **not** establish the schema deployed at LibreCode, and nothing was queried from any real installation. MariaDB/MySQL/PostgreSQL are unsupported: each needs its own disposable-snapshot qualification (physical types, storage semantics, read-only opening) before use. The database does not record the Akaunting version, so `--source-version=3.3.2` is an operator declaration that is only cross-checked by the physical layout.
 
-Any missing table or column, or a different declared type, NOT NULL or primary-key flag, rejects the snapshot (`unsupported_schema`). Extra columns are tolerated, listed by name in the output, and never read.
+Any missing table or column, or a different declared type, NOT NULL or primary-key flag, rejects the snapshot (`unsupported_schema`). Extra columns are tolerated, listed by name in the output, and never read, except that an extra column that is part of the primary key (a composite key such as `(id, extra)`, which makes `id` non-unique) is rejected as `unsupported_schema`.
 
 ## Prerequisites
 

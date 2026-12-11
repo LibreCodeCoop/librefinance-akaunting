@@ -126,6 +126,12 @@ final class SnapshotSchema {
                 }
             }
             $extra[$table] = array_values(array_diff(array_keys($observed[$table]), array_keys($columns)));
+            foreach ($extra[$table] as $name) {
+                // A composite primary key makes `id` non-unique, which keyset paging on id cannot traverse completely.
+                if ($observed[$table][$name]['pk'] > 0) {
+                    $problems[] = "extra column $table.$name is part of the primary key";
+                }
+            }
         }
         if ($problems !== []) {
             throw new RuntimeException('unsupported_schema: ' . implode('; ', $problems));

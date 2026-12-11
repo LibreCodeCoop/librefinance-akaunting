@@ -137,6 +137,29 @@ final class AkauntingSnapshotExtractorTest extends TestCase {
         }
     }
 
+    public function testCompositePrimaryKeyWithExtraColumnIsRejectedNotPartiallyExported(): void {
+        $path = $this->build(['skipTable' => 'documents']);
+        $db = new \SQLite3($path);
+        $db->enableExceptions(true);
+        $defs = array_map(static fn(string $d): string => $d === 'id INTEGER NOT NULL PRIMARY KEY' ? 'id INTEGER NOT NULL' : $d,
+            $this->fx['ddl']['documents']);
+        $db->exec('CREATE TABLE documents (' . implode(', ', $defs) . ', extra INTEGER NOT NULL, PRIMARY KEY (id, extra))');
+        for ($i = 1; $i <= 250; $i++) {
+            $db->exec("INSERT INTO documents (id, company_id, type, document_number, status, issued_at, due_at, amount,
+                currency_code, currency_rate, category_id, contact_id, contact_name, parent_id, extra, created_at)
+                VALUES (1, 1, 'invoice', 'DUP$i', 'sent', '2025-01-01 00:00:00', '2025-01-02 00:00:00', 1.5, 'USD', 1.0,
+                0, 0, '', 0, $i, '2025-01-01 00:00:00')");
+        }
+        $db->close();
+        try {
+            $this->extract($path, [1]);
+            $this->fail('accepted a composite primary key');
+        } catch (RuntimeException $e) {
+            $this->assertStringStartsWith('unsupported_schema:', $e->getMessage());
+            $this->assertStringContainsString('documents.extra', $e->getMessage());
+        }
+    }
+
     public function testRejectsBadParametersAndMutableOrLiveInputs(): void {
         $path = $this->build();
         $x = new AkauntingSnapshotExtractor();
