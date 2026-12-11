@@ -308,6 +308,86 @@ try {
         }
         $check('invoice_lines cannot be supplied as an independent collection', $threw);
 
+        // Complementary SQLite snapshot extractor (distinct from the REST profile): real extractor and CLI
+        // over an independently populated, disposable synthetic snapshot.
+        foreach (['SnapshotSchema', 'SnapshotManifest', 'SnapshotReader', 'AkauntingSnapshotExtractor'] as $part) {
+            require_once dirname(__DIR__) . '/lib/Import/Snapshot/' . $part . '.php';
+        }
+        $fx = require __DIR__ . '/import/fixtures/akaunting-snapshot-v1.php';
+        $work = sys_get_temp_dir() . '/akaunting-snapshot-it-' . bin2hex(random_bytes(6));
+        mkdir($work, 0700);
+        $snapPath = $work . '/snapshot.sqlite';
+        try {
+            $extractor = new \OCA\LibreFinanceAkaunting\Import\Snapshot\AkauntingSnapshotExtractor();
+            ($fx['build'])($snapPath);
+            $hashBefore = hash_file('sha256', $snapPath);
+            $filesBefore = scandir($work);
+            $run = static fn(): array => json_decode(
+                $extractor::toJson($extractor->extract($snapPath, $fx['allowlist'], $fx['cutoff'], '3.3.2')), true, 512, JSON_THROW_ON_ERROR);
+            $snapA = $run();
+            $snapB = $run();
+            $idsOk = true;
+            foreach ($fx['expected']['ids'] as $company => $collections) {
+                foreach ($collections as $collection => $ids) {
+                    $idsOk = $idsOk && array_column($snapA['data']['companies'][$company][$collection], 'id') === $ids
+                        && $snapA['manifest']['companies'][$company][$collection]['emitted'] === count($ids);
+                }
+            }
+            $check('snapshot ids and counts match hand-listed expectations', $idsOk);
+            $check('snapshot output and content hash repeat', $snapA === $snapB
+                && $snapA['manifest']['contentSha256'] === $snapB['manifest']['contentSha256']);
+            $check('snapshot source unchanged and nothing created', hash_file('sha256', $snapPath) === $hashBefore
+                && $snapA['source']['sha256'] === $hashBefore && scandir($work) === $filesBefore);
+            $encoded = json_encode($snapA, JSON_THROW_ON_ERROR);
+            $leak = false;
+            foreach ($fx['privateMarkers'] as $marker) {
+                $leak = $leak || str_contains($encoded, $marker);
+            }
+            $check('snapshot has no foreign tenant or sensitive column values', !$leak);
+            $amount = $snapA['data']['companies']['1']['documents'][1]['amount'];
+            $check('snapshot keeps float storage representation as unverified', $amount['class'] === 'real'
+                && $amount['repr'] === '0.30000000000000004' && $amount['status'] === 'unverified');
+            $text = $snapA['data']['companies']['1']['documents'][2]['amount'];
+            $check('snapshot reports non-numeric money text as ambiguous', $text['class'] === 'text' && $text['repr'] === 'n/a'
+                && $text['status'] === 'unverified');
+            $check('snapshot keeps deleted row and conflicting references as evidence',
+                $snapA['data']['companies']['1']['documents'][2]['deleted_at'] === '2025-06-01 00:00:00'
+                && $snapA['data']['companies']['1']['lines'][4]['id'] === 5
+                && $snapA['data']['companies']['1']['lines'][4]['anomalies'] === ['document_not_extracted']);
+            $schemaRejected = false;
+            $badPath = $work . '/bad.sqlite';
+            ($fx['build'])($badPath, ['skipColumn' => ['document_items', 'quantity']]);
+            try {
+                $extractor->extract($badPath, [1], $fx['cutoff'], '3.3.2');
+            } catch (RuntimeException $e) {
+                $schemaRejected = str_starts_with($e->getMessage(), 'unsupported_schema:');
+            }
+            $check('snapshot with a missing column is rejected', $schemaRejected);
+            $emptyRejected = false;
+            try {
+                $extractor->extract($snapPath, [], $fx['cutoff'], '3.3.2');
+            } catch (InvalidArgumentException) {
+                $emptyRejected = true;
+            }
+            $check('empty company allowlist is rejected', $emptyRejected);
+            if (function_exists('proc_open')) {
+                $proc = proc_open([PHP_BINARY, dirname(__DIR__) . '/tools/extract-snapshot.php', '--snapshot=' . $snapPath,
+                    '--companies=2,1,1,9', '--cutoff=' . $fx['cutoff'], '--source-version=3.3.2'],
+                    [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+                $cliOut = is_resource($proc) ? stream_get_contents($pipes[1]) : '';
+                $cliCode = is_resource($proc) ? proc_close($proc) : -1;
+                $check('CLI output equals the extractor output', $cliCode === 0
+                    && json_decode((string)$cliOut, true) === $snapA);
+            } else {
+                $check('CLI executable (proc_open unavailable)', false);
+            }
+        } finally {
+            foreach (glob($work . '/*') ?: [] as $f) {
+                unlink($f);
+            }
+            rmdir($work);
+        }
+
         // Run the original vendor-specific discovery and interchange regressions
         // in the optional app, against the actual core's neutral contracts.
         foreach (['discovery-inventory', 'interchange-bundle', 'interchange-roundtrip'] as $suite) {

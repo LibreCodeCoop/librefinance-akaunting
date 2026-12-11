@@ -40,6 +40,10 @@ Money must be an exact decimal string or integer, with caller-supplied currency 
 
 **Unresolved:** an operational export still needs the original lossless JSON (decimal lexemes) and complete page evidence; the observation had none, and complete paginated retrieval is not demonstrated. Core acceptance of the neutral `invoices`/`invoice_lines` records by `BundleValidator` at the pinned core is verified only by the installed tests, not here.
 
+## Snapshot extraction (issue #8)
+
+`tools/extract-snapshot.php` is a separate, offline, read-only CLI for a supplied SQLite snapshot of Akaunting 3.3.2 and an authorized company allowlist. It emits the distinct `akaunting-sqlite-snapshot-v1` format (documents, lines, item taxes, totals with original numeric representation, deleted rows, relationship anomalies and a hashed manifest). It does not touch the REST profile, adds no routes and is SQLite-only; see `docs/SNAPSHOT-EXTRACTION.md` for prerequisites and limits.
+
 ## Installed check
 
 From `custom_apps/librefinance_akaunting/tests`: `php integration.php enabled`, then, after the coordinator disables the app on a disposable instance, `php integration.php disabled`. It prints `ALL CHECKS PASSED: N` only if all pass and never changes enablement.
