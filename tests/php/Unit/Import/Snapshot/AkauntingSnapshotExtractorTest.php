@@ -175,6 +175,31 @@ final class AkauntingSnapshotExtractorTest extends TestCase {
         $this->assertSame(['null', null, 'unverified', 'null_in_numeric_column'], [$d['class'], $d['repr'], $d['status'], $d['reason']]);
     }
 
+    public function testNonpositiveKeysAreTraversedAndTextBytesAreKeptVerbatim(): void {
+        $path = $this->build();
+        $db = new \SQLite3($path);
+        $db->enableExceptions(true);
+        $nul = "n/a\0suffix";
+        foreach ([[0, 'ZERO', 'plain'], [-5, 'NEG', $nul]] as [$id, $number, $amount]) {
+            $s = $db->prepare("INSERT INTO documents (id, company_id, type, document_number, status, issued_at, due_at, amount,
+                currency_code, currency_rate, category_id, contact_id, contact_name, parent_id, created_at)
+                VALUES (:id, 1, 'invoice', :n, 'sent', '2025-01-01 00:00:00', '2025-01-02 00:00:00', :a, 'USD', 1.0, 0, 0, '', 0, :c)");
+            $s->bindValue(':id', $id, SQLITE3_INTEGER);
+            $s->bindValue(':n', $number, SQLITE3_TEXT);
+            $s->bindValue(':a', $amount, SQLITE3_TEXT);
+            $s->bindValue(':c', "2025-01-01\0 00:00:00", SQLITE3_TEXT);
+            $s->execute();
+        }
+        $db->close();
+        $out = $this->extract($path);
+        $docs = $out['data']['companies']['1']['documents'];
+        $this->assertSame([-5, 0, 1, 2, 3, 6, 7], array_column($docs, 'id'));
+        $this->assertSame(7, $out['manifest']['companies']['1']['documents']['emitted']);
+        $this->assertSame($nul, $docs[0]['amount']['repr']);
+        $this->assertSame('text', $docs[0]['amount']['class']);
+        $this->assertSame(['created_at_unparseable'], $docs[0]['anomalies']);
+    }
+
     public function testCutoffMustBeACalendarValidWholeSecondTimestamp(): void {
         $path = $this->build();
         $x = new AkauntingSnapshotExtractor();

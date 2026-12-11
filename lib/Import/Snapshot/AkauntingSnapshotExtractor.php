@@ -131,8 +131,13 @@ final class AkauntingSnapshotExtractor {
         }
     }
 
+    /** UTF-8 validity via PCRE (always available); no mbstring dependency. NUL bytes are valid UTF-8. */
+    private static function utf8(string $s): bool {
+        return preg_match('//u', $s) === 1;
+    }
+
     private static function stamp(mixed $v): ?DateTimeImmutable {
-        if (!is_string($v)) {
+        if (!is_string($v) || str_contains($v, "\0")) {
             return null;
         }
         $d = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $v, new DateTimeZone('UTC'));
@@ -144,7 +149,7 @@ final class AkauntingSnapshotExtractor {
         DateTimeImmutable $cut, int $maxRows, int &$read): array {
         $cols = SnapshotSchema::EXTRACT[$table];
         $out = [];
-        $after = 0;
+        $after = PHP_INT_MIN; // rowid keys may legally be 0 or negative; none may be skipped
         do {
             $page = $reader->page($table, $cid, $after, self::PAGE);
             foreach ($page as $raw) {
@@ -204,7 +209,7 @@ final class AkauntingSnapshotExtractor {
         }
         return match ($class) {
             SQLITE3_NULL, SQLITE3_INTEGER => $v,
-            SQLITE3_TEXT => mb_check_encoding((string)$v, 'UTF-8') ? $v : ['class' => 'text', 'invalidUtf8Hex' => bin2hex((string)$v)],
+            SQLITE3_TEXT => self::utf8((string)$v) ? $v : ['class' => 'text', 'invalidUtf8Hex' => bin2hex((string)$v)],
             default => self::wrapped($v, $class),
         };
     }
@@ -213,7 +218,7 @@ final class AkauntingSnapshotExtractor {
         return match ($class) {
             SQLITE3_FLOAT => ['class' => 'real', 'repr' => self::floatRepr((float)$v)],
             SQLITE3_BLOB => ['class' => 'blob', 'hex' => bin2hex((string)$v)],
-            SQLITE3_TEXT => ['class' => 'text', 'repr' => mb_check_encoding((string)$v, 'UTF-8') ? $v : null,
+            SQLITE3_TEXT => ['class' => 'text', 'repr' => self::utf8((string)$v) ? $v : null,
                 'hex' => bin2hex((string)$v)],
             default => ['class' => 'integer', 'repr' => (string)$v],
         };
@@ -232,7 +237,7 @@ final class AkauntingSnapshotExtractor {
             case SQLITE3_INTEGER:
                 return ['class' => 'integer', 'repr' => (string)$v, 'reason' => 'integer_storage_scale_unknown'] + $base;
             case SQLITE3_TEXT:
-                $ok = mb_check_encoding((string)$v, 'UTF-8');
+                $ok = self::utf8((string)$v);
                 return ['class' => 'text', 'repr' => $ok ? $v : null, 'hex' => $ok ? null : bin2hex((string)$v),
                     'reason' => 'non_numeric_text_in_numeric_column'] + $base;
             case SQLITE3_BLOB:

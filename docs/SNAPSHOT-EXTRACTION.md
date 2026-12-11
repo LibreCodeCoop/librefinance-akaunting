@@ -17,7 +17,7 @@ Any missing table or column, or a different declared type, NOT NULL or primary-k
 
 ## Prerequisites
 
-PHP 8.3–8.5 with the `sqlite3` extension; a closed, consistent, local copy of the database (no `-wal`, `-shm` or `-journal` sibling, rollback-journal header, passing `PRAGMA quick_check`). The file is opened with `SQLITE3_OPEN_READONLY` (engine-enforced) plus `PRAGMA query_only`; its SHA-256 and size/mtime are re-checked afterwards, and a change aborts the run. Symlinks, URIs, `:memory:` and non-files are refused. Never point it at a live database.
+PHP 8.3–8.5 with the `sqlite3` extension (no `mbstring` needed; UTF-8 checks use PCRE); a UTF-8 encoded database (other `PRAGMA encoding` values are rejected); TEXT and BLOB cells are read as raw bytes (hex round trip), so embedded NULs and invalid UTF-8 are preserved or reported, never truncated; rows with zero or negative primary keys are traversed like any other; a closed, consistent, local copy of the database (no `-wal`, `-shm` or `-journal` sibling, rollback-journal header, passing `PRAGMA quick_check`). The file is opened with `SQLITE3_OPEN_READONLY` (engine-enforced) plus `PRAGMA query_only`; its SHA-256 and size/mtime are re-checked afterwards, and a change aborts the run. Symlinks, URIs, `:memory:` and non-files are refused. Never point it at a live database.
 
 ## Usage
 

@@ -73,6 +73,10 @@ final class SnapshotReader {
         $self->db->enableExceptions(true);
         $self->db->busyTimeout(100);
         $self->db->exec('PRAGMA query_only = 1');
+        if ($self->db->querySingle('PRAGMA encoding') !== 'UTF-8') {
+            $self->db->close();
+            throw new RuntimeException('invalid_source: only UTF-8 database encoding is qualified');
+        }
         if ($self->db->querySingle('PRAGMA quick_check') !== 'ok') {
             $self->db->close();
             throw new RuntimeException('invalid_source: integrity check failed');
@@ -122,7 +126,14 @@ final class SnapshotReader {
         if (!isset(SnapshotSchema::EXTRACT[$table]) || $limit < 1 || $limit > 1000) {
             throw new InvalidArgumentException('invalid_request');
         }
-        $sql = 'SELECT "' . implode('","', SnapshotSchema::EXTRACT[$table]) . '" FROM "' . $table
+        // Each column is followed by the hex of its raw bytes when TEXT/BLOB, so embedded NULs and
+        // invalid UTF-8 survive; the PHP binding alone is not relied on for byte fidelity.
+        $select = [];
+        foreach (SnapshotSchema::EXTRACT[$table] as $col) {
+            $select[] = '"' . $col . '"';
+            $select[] = 'CASE WHEN typeof("' . $col . '") IN (\'text\',\'blob\') THEN hex("' . $col . '") END';
+        }
+        $sql = 'SELECT ' . implode(',', $select) . ' FROM "' . $table
             . '" WHERE "company_id" = :c AND "id" > :a ORDER BY "id" ASC LIMIT :l';
         $stmt = $this->db->prepare($sql);
         $stmt->bindValue(':c', $company, SQLITE3_INTEGER);
@@ -132,8 +143,17 @@ final class SnapshotReader {
         $rows = [];
         while (($r = $res->fetchArray(SQLITE3_NUM)) !== false) {
             $row = [];
-            foreach ($r as $i => $v) {
-                $row[] = [$v, $res->columnType($i)];
+            for ($i = 0, $n = intdiv(count($r), 2); $i < $n; $i++) {
+                $class = $res->columnType($i * 2);
+                $v = $r[$i * 2];
+                if ($class === SQLITE3_TEXT || $class === SQLITE3_BLOB) {
+                    $bytes = is_string($r[$i * 2 + 1]) ? hex2bin($r[$i * 2 + 1]) : false;
+                    if ($bytes === false) {
+                        throw new RuntimeException('invalid_source: cannot read raw bytes');
+                    }
+                    $v = $bytes;
+                }
+                $row[] = [$v, $class];
             }
             $rows[] = $row;
         }
