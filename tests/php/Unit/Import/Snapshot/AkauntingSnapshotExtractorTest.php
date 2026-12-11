@@ -170,6 +170,29 @@ final class AkauntingSnapshotExtractorTest extends TestCase {
         $x->extract($path, [1], '2026-01-01T00:00:00Z', '3.3.2', 3);
     }
 
+    public function testNullNumericCellStaysUnverifiedWithReason(): void {
+        $d = $this->extract($this->build())['data']['companies']['1']['documents'][1]['discount_rate'];
+        $this->assertSame(['null', null, 'unverified', 'null_in_numeric_column'], [$d['class'], $d['repr'], $d['status'], $d['reason']]);
+    }
+
+    public function testCutoffMustBeACalendarValidWholeSecondTimestamp(): void {
+        $path = $this->build();
+        $x = new AkauntingSnapshotExtractor();
+        foreach (['2026-02-30T00:00:00Z', '2026-13-01T00:00:00Z', '2026-01-01T24:00:00Z', '2026-01-01T00:60:00Z',
+            '2026-01-01T00:00:00.5Z', '2026-01-01T00:00:00+24:00', '2026-01-01T00:00:00+01:60'] as $bad) {
+            try {
+                $x->extract($path, [1], $bad, '3.3.2');
+                $this->fail('accepted ' . $bad);
+            } catch (InvalidArgumentException $e) {
+                $this->assertStringStartsWith('invalid_cutoff', $e->getMessage());
+            }
+        }
+        $leap = $x->extract($path, [1], '2024-02-29T00:00:00Z', '3.3.2');
+        $this->assertSame('2024-02-29T00:00:00Z', $leap['cutoff']);
+        $offset = $x->extract($path, [1], '2026-01-01T02:00:00+02:00', '3.3.2');
+        $this->assertSame('2026-01-01T00:00:00Z', $offset['cutoff']);
+    }
+
     public function testEngineRefusesWritesThroughTheReader(): void {
         $path = $this->build();
         $ro = new \SQLite3($path, SQLITE3_OPEN_READONLY);
@@ -198,6 +221,15 @@ final class AkauntingSnapshotExtractorTest extends TestCase {
         $this->assertSame(0, $code);
         $this->assertSame($this->extract($path), json_decode($out, true, 512, JSON_THROW_ON_ERROR));
         $this->assertSame(2, $run(['--snapshot=' . $path, '--companies=', '--cutoff=' . $this->fx['cutoff'], '--source-version=3.3.2'])[0]);
+        $this->assertSame(2, $run(['--snapshot=' . $path, '--companies=1', '--cutoff=2026-02-30T00:00:00Z', '--source-version=3.3.2'])[0]);
+        $this->assertSame(2, $run(['--snapshot=' . $path, '--companies=1', '--cutoff=2026-01-01T00:00:00.5Z', '--source-version=3.3.2'])[0]);
+        if (is_writable('/dev/full')) {
+            $p = proc_open('exec ' . escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($tool) . ' --snapshot=' . escapeshellarg($path)
+                . ' --companies=1,2 --cutoff=' . escapeshellarg($this->fx['cutoff']) . ' --source-version=3.3.2 >/dev/full',
+                [2 => ['pipe', 'w']], $pipes);
+            stream_get_contents($pipes[2]);
+            $this->assertSame(3, proc_close($p));
+        }
         $this->assertSame(3, $run(['--snapshot=' . $this->dir . '/missing', '--companies=1', '--cutoff=' . $this->fx['cutoff'], '--source-version=3.3.2'])[0]);
     }
 }

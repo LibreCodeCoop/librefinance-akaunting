@@ -58,4 +58,15 @@ try {
 } catch (Throwable $e) {
     $fail(3, 'snapshot_rejected', $e->getMessage());
 }
-fwrite(STDOUT, AkauntingSnapshotExtractor::toJson($doc));
+$json = AkauntingSnapshotExtractor::toJson($doc);
+$len = strlen($json);
+for ($off = 0; $off < $len;) {
+    $n = @fwrite(STDOUT, substr($json, $off));
+    if ($n === false || $n === 0) {
+        $fail(3, 'output_failed', 'stdout write failed or made no progress; the export is incomplete');
+    }
+    $off += $n;
+}
+if (!@fflush(STDOUT)) {
+    $fail(3, 'output_failed', 'stdout flush failed; the export is incomplete');
+}

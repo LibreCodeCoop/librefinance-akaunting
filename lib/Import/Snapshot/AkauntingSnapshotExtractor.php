@@ -117,8 +117,12 @@ final class AkauntingSnapshotExtractor {
     }
 
     private static function parseCutoff(string $cutoff): DateTimeImmutable {
-        if (preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|[+-]\d{2}:\d{2})$/', $cutoff) !== 1) {
-            throw new InvalidArgumentException('invalid_cutoff: explicit RFC 3339 timestamp with zone required');
+        if (preg_match('/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:Z|[+-](\d{2}):(\d{2}))$/', $cutoff, $m) !== 1) {
+            throw new InvalidArgumentException('invalid_cutoff: whole-second YYYY-MM-DDTHH:MM:SS followed by Z or +/-HH:MM required (fractional seconds are not accepted)');
+        }
+        if (!checkdate((int)$m[2], (int)$m[3], (int)$m[1]) || (int)$m[4] > 23 || (int)$m[5] > 59 || (int)$m[6] > 59
+            || (isset($m[7]) && ((int)$m[7] > 23 || (int)$m[8] > 59))) {
+            throw new InvalidArgumentException('invalid_cutoff: calendar or clock component out of range');
         }
         try {
             return (new DateTimeImmutable($cutoff))->setTimezone(new DateTimeZone('UTC'));
@@ -234,7 +238,7 @@ final class AkauntingSnapshotExtractor {
             case SQLITE3_BLOB:
                 return ['class' => 'blob', 'hex' => bin2hex((string)$v), 'reason' => 'blob_in_numeric_column'] + $base;
             default:
-                return ['status' => 'missing', 'reason' => 'null_in_numeric_column'] + $base;
+                return ['reason' => 'null_in_numeric_column'] + $base;
         }
     }
 

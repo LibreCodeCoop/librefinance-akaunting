@@ -29,7 +29,8 @@ php tools/extract-snapshot.php --snapshot=FILE --companies=1,2 \
 One JSON document goes to stdout; nothing is written anywhere else. No network, credentials, Nextcloud or core access. Exit codes: `0` ok, `2` parameter error, `3` snapshot rejected (errors as JSON on stderr).
 
 - `--companies`: required, nonempty allowlist (1–64 positive ids; deduplicated and sorted). Every query is bound to one allowlisted `company_id`; other tenants are never selected. A company with no rows reports zero counts, which is not proof that the company exists.
-- `--cutoff`: required RFC 3339 timestamp with zone, normalised to UTC.
+- `--cutoff`: required, exactly `YYYY-MM-DDTHH:MM:SS` followed by `Z` or `+HH:MM`/`-HH:MM`, normalised to UTC. Fractional seconds are not accepted, and calendar- or clock-invalid values (such as `2026-02-30`) are rejected with exit 2 rather than rolled over.
+- Output is written completely or the run exits 3 (`output_failed`); a failed or zero-progress stdout write never exits 0.
 - Traversal: tables in fixed order, per company, keyset pages ordered by primary key; total rows read are bounded by `--max-rows` (exceeding it fails, output is never truncated). Table and column names are fixed constants; no caller SQL.
 
 ## Output
@@ -40,7 +41,7 @@ Extracted columns are an allowlist: document identity, number, type, status, `is
 
 ## Evidence rules
 
-- **Money and numbers**: every numeric cell is an object with `class` (`real`, `integer`, `text`, `blob`, `null`), the original `repr`, for reals the exact IEEE-754 bytes (`ieee754`) and `decimalPlaces`, and `status: unverified`. `repr` is the shortest text that round-trips the stored double; it does **not** prove the original decimal scale. Non-numeric text in a float column and NULLs are reported as such, never converted. Currency conversion, rounding, totals recomputation and defaults are never done. Tax `rate` may have been backfilled from current rates by migration.
+- **Money and numbers**: every numeric cell is an object with `class` (`real`, `integer`, `text`, `blob`, `null`), the original `repr`, for reals the exact IEEE-754 bytes (`ieee754`) and `decimalPlaces`, and `status: unverified` (always, including NULL cells, which have `class: null`, `repr: null` and reason `null_in_numeric_column`). `repr` is the shortest text that round-trips the stored double; it does **not** prove the original decimal scale. Non-numeric text in a float column and NULLs are reported as such, never converted. Currency conversion, rounding, totals recomputation and defaults are never done. Tax `rate` may have been backfilled from current rates by migration.
 - **Cutoff**: filters on `created_at` only. A row with NULL or unparseable `created_at` is kept and flagged. `updated_at`/`deleted_at` after the cutoff are flagged; values are the snapshot's state, not a reconstruction at the cutoff. Datetimes have no zone and UTC is an unverified assumption.
 - **Deleted/archived**: rows with `deleted_at` are emitted with it. Other document types are counted as `excludedUnsupportedType` and skipped.
 - **Relationships**: ids are preserved. Each row carries sorted `anomalies`, e.g. `document_not_extracted`, `document_company_mismatch`, `document_type_mismatch`, `parent_deleted_child_active`, `line_not_extracted`, `line_document_mismatch`, `parent_not_extracted`, `parent_company_mismatch`, `parent_self_reference`, `created_at_missing`, `*_after_cutoff`, `non_integer_<column>`. A reference to a document outside the extracted set is reported without reading that document.
