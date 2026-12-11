@@ -160,6 +160,20 @@ final class AkauntingSnapshotExtractorTest extends TestCase {
         }
     }
 
+    public function testGeneratedExtraColumnsAreReportedButNeverExtracted(): void {
+        $path = $this->build();
+        $db = new \SQLite3($path);
+        $db->enableExceptions(true);
+        $db->exec('ALTER TABLE documents ADD COLUMN x_plain INTEGER');
+        $db->exec('ALTER TABLE documents ADD COLUMN x_virtual INTEGER GENERATED ALWAYS AS (company_id + 1) VIRTUAL');
+        $db->close();
+        $extra = $this->extract($path, [1])['source']['extraColumnsNotExtracted']['documents'];
+        $this->assertContains('x_plain', $extra);
+        $this->assertContains('x_virtual', $extra);
+        $row = array_values($this->extract($path, [1])['data']['companies']['1']['documents'])[0];
+        $this->assertArrayNotHasKey('x_virtual', $row);
+    }
+
     public function testCompanyIdsMustBeExactlyRepresentableOnThisPlatform(): void {
         $path = $this->build();
         $x = new AkauntingSnapshotExtractor();

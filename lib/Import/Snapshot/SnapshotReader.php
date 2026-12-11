@@ -110,7 +110,7 @@ final class SnapshotReader {
             if ($r === false) {
                 continue;
             }
-            $res = $this->db->query('PRAGMA table_info("' . $table . '")');
+            $res = $this->db->query('PRAGMA table_xinfo("' . $table . '")');
             while (($c = $res->fetchArray(SQLITE3_ASSOC)) !== false) {
                 $out[$table][(string)$c['name']] = ['type' => (string)$c['type'], 'notnull' => (int)$c['notnull'], 'pk' => (int)$c['pk']];
             }
