@@ -100,7 +100,7 @@ final class SnapshotReader {
         return (int)$this->db->querySingle('PRAGMA user_version');
     }
 
-    /** @return array<string,array<string,array{type:string,notnull:int,pk:int}>> */
+    /** @return array<string,array<string,array{type:string,notnull:int,pk:int,hidden:int}>> */
     public function observedSchema(): array {
         $out = [];
         foreach (array_keys(SnapshotSchema::TABLES) as $table) {
@@ -112,7 +112,9 @@ final class SnapshotReader {
             }
             $res = $this->db->query('PRAGMA table_xinfo("' . $table . '")');
             while (($c = $res->fetchArray(SQLITE3_ASSOC)) !== false) {
-                $out[$table][(string)$c['name']] = ['type' => (string)$c['type'], 'notnull' => (int)$c['notnull'], 'pk' => (int)$c['pk']];
+                $out[$table][(string)$c['name']] = ['type' => (string)$c['type'], 'notnull' => (int)$c['notnull'], 'pk' => (int)$c['pk'],
+                    // table_xinfo.hidden: 0 = ordinary physical column, 2 = VIRTUAL generated, 3 = STORED generated.
+                    'hidden' => (int)($c['hidden'] ?? -1)];
             }
         }
         return $out;

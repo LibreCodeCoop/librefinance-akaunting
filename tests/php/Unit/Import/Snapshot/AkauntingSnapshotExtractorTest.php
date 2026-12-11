@@ -174,6 +174,36 @@ final class AkauntingSnapshotExtractorTest extends TestCase {
         $this->assertArrayNotHasKey('x_virtual', $row);
     }
 
+    public function testGeneratedRequiredColumnIsRejectedAsNotPhysical(): void {
+        foreach (['VIRTUAL', 'STORED'] as $kind) {
+            $path = $this->build(['skipTable' => 'document_totals']);
+            $db = new \SQLite3($path);
+            $db->enableExceptions(true);
+            $defs = array_map(static fn(string $d): string => str_starts_with($d, 'amount ')
+                ? "amount float GENERATED ALWAYS AS (1.5) $kind" : $d, $this->fx['ddl']['document_totals']);
+            $db->exec('CREATE TABLE document_totals (' . implode(', ', $defs) . ')');
+            $db->close();
+            try {
+                $this->extract($path, [1]);
+                $this->fail("accepted a $kind generated required column");
+            } catch (RuntimeException $e) {
+                $this->assertStringStartsWith('unsupported_schema:', $e->getMessage());
+                $this->assertStringContainsString('document_totals.amount', $e->getMessage());
+            }
+        }
+    }
+
+    public function testStoredGeneratedExtraColumnIsReportedButNeverExtracted(): void {
+        $path = $this->build(['skipTable' => 'document_totals']);
+        $db = new \SQLite3($path);
+        $db->enableExceptions(true);
+        $db->exec('CREATE TABLE document_totals (' . implode(', ', $this->fx['ddl']['document_totals'])
+            . ', x_stored INTEGER GENERATED ALWAYS AS (company_id + 1) STORED)');
+        $db->close();
+        $out = $this->extract($path, [1]);
+        $this->assertContains('x_stored', $out['source']['extraColumnsNotExtracted']['document_totals']);
+    }
+
     public function testCompanyIdsMustBeExactlyRepresentableOnThisPlatform(): void {
         $path = $this->build();
         $x = new AkauntingSnapshotExtractor();

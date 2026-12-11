@@ -105,7 +105,9 @@ final class SnapshotSchema {
         'document_item_id', 'tax_id', 'sort_order'];
 
     /**
-     * @param array<string,array<string,array{type:string,notnull:int,pk:int}>> $observed
+     * Every required column must be an ordinary physical column (table_xinfo hidden = 0); extra generated
+     * columns are tolerated and only listed by name.
+     * @param array<string,array<string,array{type:string,notnull:int,pk:int,hidden:int}>> $observed
      * @return array<string,list<string>> extra (never extracted) column names per table
      * @throws RuntimeException unsupported_schema when any table or column is missing or differs
      */
@@ -121,6 +123,9 @@ final class SnapshotSchema {
                 $o = $observed[$table][$name] ?? null;
                 if ($o === null) {
                     $problems[] = "missing column $table.$name";
+                } elseif (($o['hidden'] ?? -1) !== 0) {
+                    // Required columns must be ordinary physical columns; generated (VIRTUAL/STORED) values are computed, not stored evidence.
+                    $problems[] = "column $table.$name is not an ordinary physical column (generated or unknown hidden flag)";
                 } elseif (strtolower($o['type']) !== strtolower($type) || $o['notnull'] !== $notnull || $o['pk'] !== $pk) {
                     $problems[] = "column $table.$name is {$o['type']}/{$o['notnull']}/{$o['pk']}, expected $type/$notnull/$pk";
                 }
