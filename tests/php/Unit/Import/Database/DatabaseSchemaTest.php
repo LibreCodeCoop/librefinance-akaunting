@@ -1,0 +1,73 @@
+<?php
+/**
+ * SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+declare(strict_types=1);
+
+namespace OCA\LibreFinanceAkaunting\Tests\Unit\Import\Database;
+
+use OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema;
+use PHPUnit\Framework\TestCase;
+
+final class DatabaseSchemaTest extends TestCase {
+    private const SAMPLE = ['id' => 'int unsigned', 'int' => 'int', 'bool' => 'tinyint(1)', 'text' => 'varchar(191)',
+        'any' => 'varchar(30)', 'ts' => 'timestamp', 'dt' => 'datetime', 'm4' => 'double(15,4)',
+        'm8' => 'double(15,8)', 'dbl' => 'double'];
+
+    /** @return array{tables:array<string,array<string,mixed>>} */
+    private static function metadata(): array {
+        $specs = DatabaseSchema::tables() + ['companies' => ['columns' => ['id' => 'id', 'enabled' => 'bool',
+            'created_at' => 'ts', 'updated_at' => 'ts', 'deleted_at' => 'ts']]];
+        $tables = [];
+        foreach ($specs as $name => $spec) {
+            $columns = [];
+            foreach ($spec['columns'] as $column => $class) {
+                $columns[] = ['COLUMN_NAME' => $column, 'COLUMN_TYPE' => self::SAMPLE[$class], 'IS_NULLABLE' => 'NO',
+                    'COLUMN_KEY' => $column === 'id' ? 'PRI' : '', 'EXTRA' => ''];
+            }
+            $tables[$name] = ['engine' => 'InnoDB', 'columns' => $columns];
+        }
+        return ['tables' => $tables];
+    }
+
+    public function testQualifiedLayoutIsAcceptedAndRecordsBinaryFloatStorage(): void {
+        $result = DatabaseSchema::qualify(self::metadata());
+        $this->assertTrue($result['ok'], implode(',', $result['problems']));
+        $this->assertSame('double(15,4)', $result['storage']['documents.amount']);
+        $this->assertSame('double', $result['storage']['items.sale_price']);
+        $this->assertTrue(DatabaseSchema::isBinaryFloat('double(15,4)'));
+        $this->assertFalse(DatabaseSchema::isBinaryFloat('decimal(15,4)'));
+    }
+
+    public function testMissingColumnTableEngineAndTypeAreRejectedWithNamesOnly(): void {
+        $m = self::metadata();
+        $m['tables']['accounts']['columns'] = array_values(array_filter($m['tables']['accounts']['columns'],
+            static fn(array $c): bool => $c['COLUMN_NAME'] !== 'name'));
+        $m['tables']['contacts']['engine'] = 'MyISAM';
+        $m['tables']['items']['columns'][6]['COLUMN_TYPE'] = 'varchar(20)';
+        unset($m['tables']['transactions']);
+        $result = DatabaseSchema::qualify($m);
+        $this->assertFalse($result['ok']);
+        $this->assertContains('accounts.name:missing_column', $result['problems']);
+        $this->assertContains('contacts:engine_not_innodb', $result['problems']);
+        $this->assertContains('transactions:missing_table', $result['problems']);
+        $this->assertNotEmpty(array_filter($result['problems'], static fn(string $p): bool => str_starts_with($p, 'items.')
+            && str_ends_with($p, ':unexpected_type')));
+    }
+
+    public function testPrimaryKeyIsRequiredForKeysetTraversal(): void {
+        $m = self::metadata();
+        $m['tables']['categories']['columns'][0]['COLUMN_KEY'] = '';
+        $this->assertContains('categories.id:not_primary_key', DatabaseSchema::qualify($m)['problems']);
+    }
+
+    public function testSecretBearingTablesAreNeverSelected(): void {
+        $this->assertNotContains('settings', array_keys(DatabaseSchema::tables()));
+        $this->assertContains('settings', DatabaseSchema::UNAVAILABLE);
+        foreach (array_keys(DatabaseSchema::tables()) as $table) {
+            $this->assertContains('company_id', DatabaseSchema::columns($table));
+            $this->assertSame([], preg_grep('/password|secret|token|credential/', DatabaseSchema::columns($table)));
+        }
+    }
+}

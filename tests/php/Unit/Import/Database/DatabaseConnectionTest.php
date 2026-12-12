@@ -1,0 +1,62 @@
+<?php
+/**
+ * SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+declare(strict_types=1);
+
+namespace OCA\LibreFinanceAkaunting\Tests\Unit\Import\Database;
+
+use InvalidArgumentException;
+use OCA\LibreFinanceAkaunting\Service\DatabaseConnection;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+
+final class DatabaseConnectionTest extends TestCase {
+    /** @return array<string,mixed> */
+    private static function input(array $override = []): array {
+        return $override + ['host' => 'source.invalid', 'port' => '3306', 'database' => 'synthetic_db',
+            'username' => 'reader', 'prefix' => 'ak_', 'companies' => ['2', 1, '2'], 'instanceId' => 'synthetic-alpha'];
+    }
+
+    public function testValidInputIsNormalized(): void {
+        $c = DatabaseConnection::validate(self::input());
+        $this->assertSame(3306, $c['port']);
+        $this->assertSame([1, 2], $c['companies']);
+        $this->assertSame('mysql:host=source.invalid;port=3306;dbname=synthetic_db;charset=utf8mb4', DatabaseConnection::dsn($c));
+    }
+
+    #[DataProvider('invalid')]
+    public function testInvalidFieldsAreRejectedWithStableCode(string $field, mixed $value, string $code): void {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage($code);
+        DatabaseConnection::validate(self::input([$field => $value]));
+    }
+
+    /** @return iterable<string,array{string,mixed,string}> */
+    public static function invalid(): iterable {
+        yield 'dsn injection in host' => ['host', 'a;dbname=other', 'invalid_host'];
+        yield 'socket host' => ['host', 'localhost', 'invalid_host'];
+        yield 'path host' => ['host', '/var/run/mysqld.sock', 'invalid_host'];
+        yield 'url host' => ['host', 'mysql://user@host', 'invalid_host'];
+        yield 'port zero' => ['port', 0, 'invalid_port'];
+        yield 'port range' => ['port', '70000', 'invalid_port'];
+        yield 'database with sql' => ['database', 'db`; DROP', 'invalid_database'];
+        yield 'username with space' => ['username', 'a b', 'invalid_username'];
+        yield 'prefix with dot' => ['prefix', 'a.b', 'invalid_prefix'];
+        yield 'instance with colon' => ['instanceId', 'a:b', 'invalid_instance_id'];
+        yield 'no companies' => ['companies', [], 'invalid_companies'];
+        yield 'company zero' => ['companies', [0], 'invalid_companies'];
+        yield 'company non numeric' => ['companies', ['1 OR 1=1'], 'invalid_companies'];
+    }
+
+    public function testPasswordRulesAndRedaction(): void {
+        $this->assertTrue(DatabaseConnection::validPassword('synthetic-secret'));
+        $this->assertFalse(DatabaseConnection::validPassword(''));
+        $this->assertFalse(DatabaseConnection::validPassword("a\0b"));
+        $this->assertFalse(DatabaseConnection::validPassword(str_repeat('x', 257)));
+        $text = DatabaseConnection::redact('failed with synthetic-secret here', 'synthetic-secret');
+        $this->assertStringNotContainsString('synthetic-secret', $text);
+        $this->assertSame('unchanged', DatabaseConnection::redact('unchanged', ''));
+    }
+}

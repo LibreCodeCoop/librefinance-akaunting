@@ -1,0 +1,127 @@
+<?php
+/**
+ * SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+declare(strict_types=1);
+
+namespace OCA\LibreFinanceAkaunting\Service;
+
+use DomainException;
+use InvalidArgumentException;
+use PDO;
+use PDOException;
+
+/**
+ * Structured, validated connection parameters for the direct MySQL source and the PDO factory.
+ * There is no DSN, SQL, socket, file or URL input: every value is checked field by field and the DSN
+ * is assembled here from validated parts only. No framework dependency, so it is unit-testable.
+ * Error codes are stable strings; no message ever contains a parameter value or the password.
+ */
+final class DatabaseConnection {
+    public const CONNECT_TIMEOUT = 5;
+    public const MAX_COMPANIES = 20;
+
+    /**
+     * @param array<string,mixed> $input host, port, database, username, prefix, companies, instanceId
+     *     (the password is validated separately by validPassword()).
+     * @return array{host:string,port:int,database:string,username:string,prefix:string,companies:list<int>,instanceId:string}
+     * @throws InvalidArgumentException `invalid_<field>`
+     */
+    public static function validate(array $input): array {
+        $host = $input['host'] ?? null;
+        if (!is_string($host) || strtolower($host) === 'localhost'
+            || preg_match('/^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/D', $host) !== 1) {
+            // `localhost` would make the MySQL driver use a local socket: use an explicit address instead.
+            throw new InvalidArgumentException('invalid_host');
+        }
+        $port = $input['port'] ?? null;
+        if (is_string($port) && preg_match('/^[1-9][0-9]{0,4}$/D', $port) === 1) {
+            $port = (int)$port;
+        }
+        if (!is_int($port) || $port < 1 || $port > 65535) {
+            throw new InvalidArgumentException('invalid_port');
+        }
+        $database = $input['database'] ?? null;
+        if (!is_string($database) || preg_match('/^[A-Za-z0-9_$]{1,64}$/D', $database) !== 1) {
+            throw new InvalidArgumentException('invalid_database');
+        }
+        $username = $input['username'] ?? null;
+        if (!is_string($username) || preg_match('/^[A-Za-z0-9_.-]{1,32}$/D', $username) !== 1) {
+            throw new InvalidArgumentException('invalid_username');
+        }
+        $prefix = $input['prefix'] ?? '';
+        if (!is_string($prefix) || preg_match('/^[A-Za-z0-9_]{0,32}$/D', $prefix) !== 1) {
+            throw new InvalidArgumentException('invalid_prefix');
+        }
+        $instance = $input['instanceId'] ?? null;
+        if (!is_string($instance) || preg_match('/^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/D', $instance) !== 1) {
+            throw new InvalidArgumentException('invalid_instance_id');
+        }
+        $companies = $input['companies'] ?? null;
+        if (!is_array($companies) || !array_is_list($companies) || $companies === []
+            || count($companies) > self::MAX_COMPANIES) {
+            throw new InvalidArgumentException('invalid_companies');
+        }
+        $ids = [];
+        foreach ($companies as $company) {
+            if (is_string($company) && preg_match('/^[1-9][0-9]{0,9}$/D', $company) === 1) {
+                $company = (int)$company;
+            }
+            if (!is_int($company) || $company < 1 || $company > 2147483647) {
+                throw new InvalidArgumentException('invalid_companies');
+            }
+            $ids[$company] = $company;
+        }
+        $ids = array_values($ids);
+        sort($ids);
+        return ['host' => $host, 'port' => $port, 'database' => $database, 'username' => $username,
+            'prefix' => $prefix, 'companies' => $ids, 'instanceId' => $instance];
+    }
+
+    public static function validPassword(mixed $password): bool {
+        return is_string($password) && $password !== '' && strlen($password) <= 256 && !str_contains($password, "\0");
+    }
+
+    /** @param array{host:string,port:int,database:string} $config */
+    public static function dsn(array $config): string {
+        return sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', $config['host'], $config['port'], $config['database']);
+    }
+
+    /** Removes the secret from any text before it can reach a log or a response. */
+    public static function redact(string $text, string $password): string {
+        return $password === '' ? $text : str_replace($password, '[redacted]', $text);
+    }
+
+    /**
+     * Opens a bounded session. The account must be a dedicated SELECT-only user; this method itself
+     * issues only session settings, never a statement that changes source data.
+     *
+     * @param array{host:string,port:int,database:string,username:string} $config
+     * @throws DomainException source_driver_unavailable | source_access_denied | source_connection_failed
+     */
+    public static function open(array $config, string $password): PDO {
+        if (!extension_loaded('pdo_mysql')) {
+            throw new DomainException('source_driver_unavailable');
+        }
+        try {
+            $pdo = new PDO(self::dsn($config), $config['username'], $password, [
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_TIMEOUT => self::CONNECT_TIMEOUT,
+                PDO::ATTR_EMULATE_PREPARES => false,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                PDO::ATTR_PERSISTENT => false,
+            ]);
+            $pdo->exec('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+            $pdo->exec("SET SESSION time_zone = '+00:00'");
+            $pdo->exec('SET SESSION net_read_timeout = 30');
+            $pdo->exec('SET SESSION max_execution_time = 30000');
+        } catch (PDOException $e) {
+            // Neither the driver message (host, user) nor the password is propagated.
+            $code = (int)($e->errorInfo[1] ?? $e->getCode());
+            throw new DomainException(in_array($code, [1044, 1045, 1142, 1143, 1227], true)
+                ? 'source_access_denied' : 'source_connection_failed');
+        }
+        return $pdo;
+    }
+}

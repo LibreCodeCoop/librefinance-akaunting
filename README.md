@@ -9,6 +9,10 @@ Optional Akaunting historical data importer for LibreFinance.
 
 **Not for production activation.** The read-only `akaunting` provider (profile `akaunting-3.3.2-public-rest-json`) is registered through `RegisterImportSourcesEvent`; it does no network access, takes no credentials and has no destination write authority.
 
+## Direct MySQL source (issue #8)
+
+An administrator-only settings panel can read supported Akaunting records from a MySQL database through a dedicated SELECT-only account and produce the existing neutral bundle for core's import review. The registered REST provider is unchanged and partial. See [docs/DATABASE-IMPORT.md](docs/DATABASE-IMPORT.md) for prerequisites, privileges, monetary-precision evidence and limits. Lab test: `php tests/import/mysql-integration.php`.
+
 ## Provenance
 
 `AkauntingRestExportSource` and `AkauntingRestBundleConverter` are extracted (AGPL-3.0-or-later, LibreCode Coop and contributors) from LibreFinance core `LibreCodeCoop/librefinance` (code origin revision recorded as `0efde43292d6efd0c98a3fcc415ea947962715c6`; not re-verified against the pinned core below), changing only namespace, descriptor (`appId` is `librefinance_akaunting`) and owner. Source ID `akaunting`, profile and origin identities are unchanged. Unit tests and the synthetic fixture were mirrored from core.
