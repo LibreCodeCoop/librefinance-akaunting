@@ -1,0 +1,183 @@
+<?php
+/**
+ * SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+declare(strict_types=1);
+
+namespace OCA\LibreFinanceAkaunting\Import\Database;
+
+/**
+ * Pure description of the Akaunting tables read by the direct MySQL extractor and
+ * the qualification of observed column metadata against it. No I/O, no framework.
+ *
+ * Column type classes (see TYPES): the observed COLUMN_TYPE must match exactly one
+ * accepted spelling; anything else rejects the whole layout (fail closed).
+ * `m4`/`m8`/`dbl` are monetary or numeric columns. FLOAT/DOUBLE storage is binary
+ * floating point, so decimal intent is never proven by the schema: the converter
+ * keeps the raw textual rendering and reports values it cannot read exactly.
+ *
+ * Not read at all: `settings` (may hold secrets), `companies.domain`, taxes,
+ * item_taxes, document_item_taxes, document_totals, transfers, reconciliations,
+ * media and currencies. They are reported as unavailable, never as empty.
+ */
+final class DatabaseSchema {
+    public const PROTOCOL = 'akaunting-direct-mysql-schema-v1';
+    public const MAX_ROWS = 10000;
+    public const PAGE = 500;
+
+    /** Tables that exist in the observed layout but are deliberately not extracted. */
+    public const UNAVAILABLE = ['taxes', 'item_taxes', 'document_item_taxes', 'document_totals',
+        'transfers', 'reconciliations', 'media', 'currencies', 'settings'];
+
+    private const TYPES = [
+        'id' => '/^(?:int|bigint)(?:\(\d{1,2}\))?(?: unsigned)?$/D',
+        'int' => '/^(?:int|bigint|smallint)(?:\(\d{1,2}\))?(?: unsigned)?$/D',
+        'bool' => '/^tinyint(?:\(\d{1,2}\))?$/D',
+        'text' => '/^(?:varchar\(\d{1,5}\)|char\(\d{1,3}\)|text|mediumtext|longtext)$/D',
+        'any' => '/^(?:varchar\(\d{1,5}\)|(?:int|bigint)(?:\(\d{1,2}\))?(?: unsigned)?)$/D',
+        'ts' => '/^(?:timestamp|datetime)(?:\(\d\))?$/D',
+        'dt' => '/^(?:timestamp|datetime)(?:\(\d\))?$/D',
+        'm4' => '/^(?:double\(15,4\)|decimal\(\d{1,2},4\))$/D',
+        'm8' => '/^(?:double\(15,8\)|decimal\(\d{1,2},8\))$/D',
+        'dbl' => '/^double$/D',
+    ];
+
+    private const STAMPS = ['created_from' => 'text', 'created_by' => 'any', 'created_at' => 'ts',
+        'updated_at' => 'ts', 'deleted_at' => 'ts'];
+
+    /**
+     * table => resource (null: chosen per row), kind, columns, money (column => currency source), refs.
+     * Currency source: `col:<column>`, `parent:<fk column>:<table>` or null (no currency evidence in the row).
+     * Reference spec: [target table, role, type]; target `documents` resolves per document type.
+     *
+     * @return array<string,array<string,mixed>>
+     */
+    public static function tables(): array {
+        $stamps = self::STAMPS;
+        return [
+            'accounts' => ['resource' => 'accounts', 'kind' => 'master_data', 'scope' => 'company_id',
+                'columns' => ['id' => 'id', 'company_id' => 'id', 'type' => 'text', 'name' => 'text',
+                    'number' => 'text', 'currency_code' => 'text', 'opening_balance' => 'm4',
+                    'bank_name' => 'text', 'bank_phone' => 'text', 'bank_address' => 'text', 'enabled' => 'bool'] + $stamps,
+                'money' => ['opening_balance' => 'col:currency_code'], 'refs' => []],
+            'categories' => ['resource' => 'categories', 'kind' => 'master_data', 'scope' => 'company_id',
+                'columns' => ['id' => 'id', 'company_id' => 'id', 'code' => 'text', 'name' => 'text', 'type' => 'text',
+                    'color' => 'text', 'description' => 'text', 'enabled' => 'bool', 'parent_id' => 'id'] + $stamps,
+                'money' => [], 'refs' => ['parent_id' => ['categories', 'parent_category', 'reference']]],
+            'items' => ['resource' => 'items', 'kind' => 'master_data', 'scope' => 'company_id',
+                'columns' => ['id' => 'id', 'company_id' => 'id', 'type' => 'text', 'name' => 'text', 'sku' => 'text',
+                    'description' => 'text', 'sale_price' => 'dbl', 'purchase_price' => 'dbl', 'category_id' => 'id',
+                    'enabled' => 'bool'] + $stamps,
+                'money' => ['sale_price' => null, 'purchase_price' => null],
+                'refs' => ['category_id' => ['categories', 'category', 'reference']]],
+            'contacts' => ['resource' => 'contacts', 'kind' => 'master_data', 'scope' => 'company_id',
+                'columns' => ['id' => 'id', 'company_id' => 'id', 'type' => 'text', 'name' => 'text', 'email' => 'text',
+                    'user_id' => 'int', 'category_id' => 'id', 'tax_number' => 'text', 'phone' => 'text',
+                    'address' => 'text', 'city' => 'text', 'zip_code' => 'text', 'state' => 'text',
+                    'country' => 'text', 'website' => 'text', 'currency_code' => 'text', 'enabled' => 'bool',
+                    'reference' => 'text'] + $stamps,
+                'money' => [], 'refs' => ['category_id' => ['categories', 'category', 'reference']]],
+            'documents' => ['resource' => null, 'kind' => 'commercial_document', 'scope' => 'company_id',
+                'columns' => ['id' => 'id', 'company_id' => 'id', 'type' => 'text', 'document_number' => 'text',
+                    'order_number' => 'text', 'status' => 'text', 'issued_at' => 'dt', 'due_at' => 'dt',
+                    'amount' => 'm4', 'currency_code' => 'text', 'currency_rate' => 'm8', 'discount_type' => 'text',
+                    'discount_rate' => 'm4', 'category_id' => 'id', 'contact_id' => 'id', 'contact_name' => 'text',
+                    'contact_email' => 'text', 'contact_tax_number' => 'text', 'contact_phone' => 'text',
+                    'contact_address' => 'text', 'contact_city' => 'text', 'contact_zip_code' => 'text',
+                    'contact_state' => 'text', 'contact_country' => 'text', 'title' => 'text', 'subheading' => 'text',
+                    'notes' => 'text', 'footer' => 'text', 'template' => 'text', 'color' => 'text',
+                    'parent_id' => 'id'] + $stamps,
+                'money' => ['amount' => 'col:currency_code'],
+                'refs' => ['category_id' => ['categories', 'category', 'reference'],
+                    'contact_id' => ['contacts', 'contact', 'reference']]],
+            'document_items' => ['resource' => null, 'kind' => 'commercial_document', 'scope' => 'company_id',
+                'columns' => ['id' => 'id', 'company_id' => 'id', 'type' => 'text', 'document_id' => 'id',
+                    'item_id' => 'id', 'category_id' => 'id', 'name' => 'text', 'description' => 'text', 'sku' => 'text',
+                    'quantity' => 'dbl', 'price' => 'm4', 'tax' => 'm4', 'discount_type' => 'text',
+                    'discount_rate' => 'm4', 'total' => 'm4'] + $stamps,
+                'money' => ['price' => 'parent:document_id:documents', 'tax' => 'parent:document_id:documents',
+                    'total' => 'parent:document_id:documents'],
+                'refs' => ['document_id' => ['documents', 'document', 'parent'],
+                    'item_id' => ['items', 'item', 'reference'],
+                    'category_id' => ['categories', 'category', 'reference']]],
+            'transactions' => ['resource' => 'settlements', 'kind' => 'settlement', 'scope' => 'company_id',
+                'columns' => ['id' => 'id', 'company_id' => 'id', 'type' => 'text', 'number' => 'text',
+                    'paid_at' => 'dt', 'amount' => 'm4', 'currency_code' => 'text', 'currency_rate' => 'm8',
+                    'account_id' => 'id', 'document_id' => 'id', 'contact_id' => 'id', 'category_id' => 'id',
+                    'description' => 'text', 'payment_method' => 'text', 'reference' => 'text', 'parent_id' => 'int',
+                    'split_id' => 'id', 'reconciled' => 'bool'] + $stamps,
+                'money' => ['amount' => 'col:currency_code'],
+                'refs' => ['account_id' => ['accounts', 'account', 'reference'],
+                    'category_id' => ['categories', 'category', 'reference'],
+                    'contact_id' => ['contacts', 'contact', 'reference'],
+                    'document_id' => ['documents', 'document', 'reference']]],
+        ];
+    }
+
+    /** Extraction order: parents before children (documents before their lines before settlements). */
+    public static function order(): array {
+        return ['accounts', 'categories', 'items', 'contacts', 'documents', 'document_items', 'transactions'];
+    }
+
+    /** @return list<string> Stable per-table select list (explicit columns only). */
+    public static function columns(string $table): array {
+        return array_keys(self::tables()[$table]['columns']);
+    }
+
+    /**
+     * @param array<string,mixed> $metadata `tables` => name (without prefix) => [engine, columns[]] where each
+     *     column carries COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY and EXTRA, as in information_schema.
+     * @return array{ok:bool,problems:list<string>,storage:array<string,string>}
+     *     problems are `table`, `table.column` or `table.column:reason` names only, never values.
+     */
+    public static function qualify(array $metadata): array {
+        $problems = [];
+        $storage = [];
+        $tables = is_array($metadata['tables'] ?? null) ? $metadata['tables'] : [];
+        $required = self::tables() + ['companies' => ['columns' => ['id' => 'id', 'enabled' => 'bool',
+            'created_at' => 'ts', 'updated_at' => 'ts', 'deleted_at' => 'ts'], 'money' => []]];
+        foreach ($required as $table => $spec) {
+            $observed = $tables[$table] ?? null;
+            if (!is_array($observed) || !is_array($observed['columns'] ?? null)) {
+                $problems[] = $table . ':missing_table';
+                continue;
+            }
+            if (strtolower((string)($observed['engine'] ?? '')) !== 'innodb') {
+                // Only a transactional engine can provide the consistent snapshot this extractor promises.
+                $problems[] = $table . ':engine_not_innodb';
+            }
+            $byName = [];
+            foreach ($observed['columns'] as $column) {
+                if (is_array($column) && is_string($column['COLUMN_NAME'] ?? null)) {
+                    $byName[strtolower($column['COLUMN_NAME'])] = $column;
+                }
+            }
+            foreach ($spec['columns'] as $name => $class) {
+                $column = $byName[$name] ?? null;
+                if ($column === null) {
+                    $problems[] = $table . '.' . $name . ':missing_column';
+                    continue;
+                }
+                $type = strtolower((string)($column['COLUMN_TYPE'] ?? ''));
+                if (preg_match(self::TYPES[$class], $type) !== 1) {
+                    $problems[] = $table . '.' . $name . ':unexpected_type';
+                    continue;
+                }
+                if (in_array($class, ['m4', 'm8', 'dbl'], true)) {
+                    $storage[$table . '.' . $name] = $type;
+                }
+            }
+            if (($byName['id']['COLUMN_KEY'] ?? null) !== 'PRI') {
+                $problems[] = $table . '.id:not_primary_key';
+            }
+        }
+        sort($problems, SORT_STRING);
+        return ['ok' => $problems === [], 'problems' => $problems, 'storage' => $storage];
+    }
+
+    /** True when the stored type is a binary float, whose decimal intent the schema cannot prove. */
+    public static function isBinaryFloat(string $columnType): bool {
+        return str_starts_with(strtolower($columnType), 'double') || str_starts_with(strtolower($columnType), 'float');
+    }
+}

@@ -15,5 +15,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
   <category>office</category>
   <website>https://github.com/LibreCodeCoop/librefinance-akaunting</website>
   <bugs>https://github.com/LibreCodeCoop/librefinance-akaunting/issues</bugs>
+  <settings>
+    <admin>OCA\LibreFinanceAkaunting\Settings\Admin</admin>
+  </settings>
   <dependencies><php min-version="8.3" max-version="8.5"/><nextcloud min-version="35" max-version="36"/></dependencies>
 </info>
