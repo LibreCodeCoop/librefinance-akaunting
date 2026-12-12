@@ -48,6 +48,6 @@ From `custom_apps/librefinance_akaunting/tests`: `php integration.php enabled`, 
 
 Discover and normalize authorized Akaunting exports. Preserve the existing source ID, format and durable origin identities. Core owns all destination permissions, mapping, validation and writes. Remove the legacy adapter only after the separately installed replacement passes equivalence and replay tests.
 
-[LibreFinance core](https://github.com/LibreCodeCoop/librefinance) remains independently installable. Initial target: Nextcloud 36, PHP 8.3–8.5, following the current core. App ID: librefinance_akaunting.
+[LibreFinance core](https://github.com/LibreCodeCoop/librefinance) remains independently installable. Compatibility target: Nextcloud 35 and 36, PHP 8.3–8.5, following the core. Compatibility is validated against the installed core, not just the manifest. App ID: librefinance_akaunting.
 
 Run composer lint and reuse lint. Installed Nextcloud integration tests against a pinned core are mandatory before enabling a provider. Licensed under AGPL-3.0-or-later.
