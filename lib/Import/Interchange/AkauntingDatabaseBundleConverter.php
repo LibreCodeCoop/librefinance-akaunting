@@ -741,7 +741,9 @@ final class AkauntingDatabaseBundleConverter {
                 continue;
             }
             $day = $this->day($tx['paid_at'] ?? null);
-            if ($day === null || $day > substr((string)$context['cutoff'], 0, 10)) {
+            // paid_at may be an unlabeled DATETIME: a payment on the cutoff day cannot be proven to precede the
+            // snapshot instant, so only strictly earlier days count (same rule as the account path).
+            if ($day === null || $day >= substr((string)$context['cutoff'], 0, 10)) {
                 $why[] = 'paid_date_unqualified';
                 continue;
             }
@@ -779,7 +781,7 @@ final class AkauntingDatabaseBundleConverter {
             'references' => [['workspaceId' => $counterparty['workspaceId'], 'resource' => 'contacts',
                 'id' => $counterparty['id'], 'role' => $bill ? 'supplier' : 'customer', 'type' => 'reference']],
             'evidence' => ['jurisdiction' => 'administrator_declared', 'currency' => $ev['currency'],
-                'precision' => $p, 'lines' => $lineIds, 'payments' => $paymentIds]]];
+                'precision' => $p] + $this->idEvidence('lines', $lineIds) + $this->idEvidence('payments', $paymentIds)]];
     }
 
     /**
@@ -982,6 +984,21 @@ final class AkauntingDatabaseBundleConverter {
         return [$fields, [], ['money' => $money, 'references' => [], 'evidence' => [
             'currency' => 'administrator_declared_catalog_currency', 'precision' => $p,
             'unit_price' => 'source_sale_price']]];
+    }
+
+    /**
+     * Short ID lists stay verbatim; longer ones (core caps field lists) carry a count and the SHA-256 of the
+     * ordered IDs instead, so a document with many payments still converts.
+     *
+     * @param list<string> $ids
+     * @return array<string,mixed>
+     */
+    private function idEvidence(string $name, array $ids): array {
+        if (count($ids) <= 32) {
+            return [$name => $ids];
+        }
+        return [$name => [], $name . '_count' => count($ids),
+            $name . '_sha256' => hash('sha256', json_encode($ids, JSON_THROW_ON_ERROR))];
     }
 
     /** True when the exact decimal text is zero, false when not, null when it is not provably exact. */
