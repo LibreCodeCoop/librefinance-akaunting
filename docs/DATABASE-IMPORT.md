@@ -245,3 +245,11 @@ A historical negative whole-quantity line is qualified only if its positive unit
 price, recorded signed total and explicit zero tax/discount agree exactly.
 The signed line participates in the complete document subtotal; it is never
 converted to a positive line, a payment or a new credit note.
+
+Historical withholding is qualified only when every live line component joins
+the same company and document, the source tax type and exact recorded amount
+are supported, the line summary matches its components, and the independent
+source subtotal minus retention equals the document's exact net total. Source
+rates are retained as evidence; the current catalog rate is never substituted.
+Other tax combinations, ambiguous tax/discount amounts and incomplete
+component identities remain explicitly withheld.

@@ -49,6 +49,9 @@ final class AkauntingDatabaseBundleConverter {
     /** Core rejects a bundleJson string over this many bytes (stated by the pinned handoff; not read from core). */
     public const MAX_ENVELOPE_BYTES = 8388608;
     private const MAX_AMBIGUITY_LIST = 100;
+    private const MAX_TAX_COMPONENTS = 10;
+    private const MAX_DOCUMENT_TOTAL_ROWS = 256;
+    private const MAX_DOCUMENT_TAX_ROWS = NeutralRecordLayout::MAX_BILL_LINES * self::MAX_TAX_COMPONENTS;
 
     public function __construct(private readonly BundleValidator $validator = new BundleValidator()) {
     }
@@ -301,28 +304,18 @@ final class AkauntingDatabaseBundleConverter {
             'docRes' => $docRes, 'docCurrency' => $docCurrency, 'lineRes' => $lineRes,
             'contactType' => $contactType, 'lineDoc' => $lineDoc, 'totals' => [], 'evidence' => $evidence,
             'cutoff' => $cutoff, 'contactActive' => $contactActive, 'lines' => [], 'taxDocs' => [],
-            'taxLines' => [], 'payments' => [], 'contactQualified' => $contactQualified, 'docQualified' => []];
+            'taxLines' => [], 'taxCatalog' => [], 'payments' => [], 'contactQualified' => $contactQualified, 'docQualified' => []];
 
-        // Total proofs only need cardinality, the exact single amount and
-        // each distinct zero/invalid/nonzero condition. Keep decisive rows,
-        // never an unbounded list of redundant observations.
+        // Preserve every relevant total amount up to an explicit document
+        // capacity, including one overflow row. Compressing nonzero taxes
+        // by sign/cardinality would lose the independent withholding proof.
         if ($documents !== []) {
             uksort($documents, static fn($a, $b): int => strlen((string)$a) <=> strlen((string)$b) ?: strcmp((string)$a, (string)$b));
             $docIds = array_map('strval', array_keys($documents));
-            $seen = [];
             foreach ($lookup('document_totals', 'document_id', $docIds) as $row) {
                 $id = (string)$row['document_id'];
-                $code = in_array($row['code'], ['sub_total', 'total', 'tax', 'discount', 'item_discount'], true)
-                    ? $row['code'] : '_unsupported';
-                $deleted = ($row['deleted_at'] ?? null) !== null;
-                $class = in_array($code, ['tax', 'discount', 'item_discount'], true)
-                    ? match (is_string($row['amount']) ? $this->zero($row['amount']) : null) {
-                        true => 'zero', false => 'nonzero', null => 'invalid',
-                    } : 'count';
-                $key = $code . ':' . (int)$deleted . ':' . $class;
-                if (($seen[$id][$key] ?? 0) >= 2) continue;
-                $seen[$id][$key] = ($seen[$id][$key] ?? 0) + 1;
-                $context['totals'][$id][] = ['code' => $code, 'amount' => $row['amount'], 'deleted' => $deleted];
+                if (count($context['totals'][$id] ?? []) > self::MAX_DOCUMENT_TOTAL_ROWS) continue;
+                $context['totals'][$id][] = self::totalEvidence($row);
             }
             if ($evidence !== null) {
                 $lineIds = [];
@@ -336,16 +329,27 @@ final class AkauntingDatabaseBundleConverter {
                     $lineIds[] = (string)$row['id'];
                 }
                 foreach ($lookup('document_item_taxes', 'document_id', $docIds) as $row) {
-                    if (($row['deleted_at'] ?? null) === null) $context['taxDocs'][(string)$row['document_id']] = true;
+                    if (($row['deleted_at'] ?? null) !== null) continue;
+                    $id = (string)$row['document_id'];
+                    if (count($context['taxDocs'][$id] ?? []) <= self::MAX_DOCUMENT_TAX_ROWS) {
+                        $context['taxDocs'][$id][(string)$row['id']] = true;
+                    }
                 }
                 if ($table === 'document_items') {
                     array_push($lineIds, ...array_map('strval', array_column($page, 'id')));
                 }
+                $taxIds = [];
                 foreach (array_chunk(array_values(array_unique($lineIds)), DatabaseSchema::PAGE) as $part) {
                     foreach ($lookup('document_item_taxes', 'document_item_id', $part) as $row) {
-                        if (($row['deleted_at'] ?? null) === null) $context['taxLines'][(string)$row['document_item_id']] = true;
+                        if (($row['deleted_at'] ?? null) !== null) continue;
+                        $lineId = (string)$row['document_item_id'];
+                        if (count($context['taxLines'][$lineId] ?? []) > self::MAX_TAX_COMPONENTS) continue;
+                        $context['taxLines'][$lineId][] = $row;
+                        $taxIds[] = (string)$row['tax_id'];
                     }
                 }
+                $fetch('taxes', $taxIds);
+                $context['taxCatalog'] = $tables['taxes'] ?? [];
                 $payments = new RelatedRowCursor($lookup('transactions', 'document_id', $docIds), 'document_id');
                 foreach ($docIds as $id) $context['payments'][$id] = $payments->forId($id);
                 if ($table === 'document_items') {
@@ -460,8 +464,8 @@ final class AkauntingDatabaseBundleConverter {
         $totals = [];
         foreach ($tables['document_totals'] ?? [] as $t) {
             // Only totals that belong to a document of this company and carry the same document type.
-            $totals[(string)($t['document_id'] ?? '')][] = ['code' => $t['code'] ?? null, 'amount' => $t['amount'] ?? null,
-                'deleted' => ($t['deleted_at'] ?? null) !== null];
+            $id = (string)($t['document_id'] ?? '');
+            if (count($totals[$id] ?? []) <= self::MAX_DOCUMENT_TOTAL_ROWS) $totals[$id][] = self::totalEvidence($t);
         }
         $contactActive = [];
         foreach ($tables['contacts'] ?? [] as $c) {
@@ -475,8 +479,10 @@ final class AkauntingDatabaseBundleConverter {
         $taxLines = [];
         foreach ($tables['document_item_taxes'] ?? [] as $t) {
             if (($t['deleted_at'] ?? null) === null) {
-                $taxDocs[(string)($t['document_id'] ?? '')] = true;
-                $taxLines[(string)($t['document_item_id'] ?? '')] = true;
+                $docId = (string)($t['document_id'] ?? '');
+                $lineId = (string)($t['document_item_id'] ?? '');
+                if (count($taxDocs[$docId] ?? []) <= self::MAX_DOCUMENT_TAX_ROWS) $taxDocs[$docId][(string)$t['id']] = true;
+                if (count($taxLines[$lineId] ?? []) <= self::MAX_TAX_COMPONENTS) $taxLines[$lineId][] = $t;
             }
         }
         $payments = [];
@@ -495,7 +501,8 @@ final class AkauntingDatabaseBundleConverter {
             'ids' => $ids, 'docRes' => $docRes, 'docCurrency' => $docCurrency, 'lineRes' => $lineRes,
             'contactType' => $contactType, 'lineDoc' => $lineDoc, 'totals' => $totals,
             'evidence' => $evidence, 'cutoff' => $cutoff, 'contactActive' => $contactActive, 'lines' => $lines,
-            'taxDocs' => $taxDocs, 'taxLines' => $taxLines, 'payments' => $payments,
+            'taxDocs' => $taxDocs, 'taxLines' => $taxLines, 'taxCatalog' => array_column($tables['taxes'] ?? [], null, 'id'),
+            'payments' => $payments,
             'contactQualified' => [], 'docQualified' => []];
         $built = [];
         foreach ($plan as [$table, $resource, $row]) {
@@ -667,7 +674,9 @@ final class AkauntingDatabaseBundleConverter {
         } elseif ($withheld !== []) {
             $fields['qualification'] = (object)['layout' => null, 'withheld' => $withheld];
         }
-        $versionEvidence = $override !== null && in_array($resource, ['accounts', 'items'], true)
+        $versionEvidence = $override !== null && (in_array($resource, ['accounts', 'items'], true)
+            || isset($canonical['recorded_withholdings'])
+            || in_array('withheld', array_column($override['money'], 'role'), true))
             ? [$row, $canonical, $override] : $row;
         return ['id' => $id, 'version' => 'row-' . substr(hash('sha256', $table . '|' . serialize($versionEvidence)), 0, 32),
             'kind' => (str_starts_with($resource, 'other_') || $shape !== null) ? 'source_only' : $cfg['kind'],
@@ -897,7 +906,9 @@ final class AkauntingDatabaseBundleConverter {
                 $why[] = 'discount_not_zero';
             }
         }
-        $rows = array_values(array_filter($context['totals'][$id] ?? [], static fn(array $t): bool => !$t['deleted']));
+        $sourceTotals = $context['totals'][$id] ?? [];
+        if (count($sourceTotals) > self::MAX_DOCUMENT_TOTAL_ROWS) $why[] = 'too_many_total_rows';
+        $rows = array_values(array_filter($sourceTotals, static fn(array $t): bool => !$t['deleted']));
         $byCode = [];
         foreach ($rows as $t) {
             if (!in_array($t['code'], ['sub_total', 'total', 'tax', 'discount', 'item_discount'], true)) {
@@ -923,10 +934,16 @@ final class AkauntingDatabaseBundleConverter {
         if ($total !== null && $totalRow !== null && $total !== $totalRow) {
             $why[] = 'total_mismatch';
         }
-        if ($subtotal !== null && $total !== null && $subtotal !== $total) {
-            $why[] = 'subtotal_total_mismatch';
+        $taxRowSum = 0;
+        foreach ($byCode['tax'] ?? [] as $amount) {
+            $value = is_string($amount) ? $this->scaled($amount, $p) : null;
+            if ($value === null || (int)$value > NeutralRecordLayout::MAX_AMOUNT - $taxRowSum) {
+                $why[] = 'tax_ambiguous';
+            } else {
+                $taxRowSum += (int)$value;
+            }
         }
-        foreach (['tax' => 'tax', 'discount' => 'discount', 'item_discount' => 'discount'] as $code => $name) {
+        foreach (['discount' => 'discount', 'item_discount' => 'discount'] as $code => $name) {
             foreach ($byCode[$code] ?? [] as $amount) {
                 $zero = is_string($amount) ? $this->zero($amount) : null;
                 if ($zero === null) {
@@ -935,9 +952,6 @@ final class AkauntingDatabaseBundleConverter {
                     $why[] = $name . '_not_zero';
                 }
             }
-        }
-        if (isset($context['taxDocs'][$id])) {
-            $why[] = 'tax_evidence_present';
         }
         $counterparty = null;
         foreach ($references as $ref) {
@@ -954,6 +968,8 @@ final class AkauntingDatabaseBundleConverter {
         $lines = array_values(array_filter($context['lines'][$id] ?? [],
             static fn(array $l): bool => ($l['deleted_at'] ?? null) === null));
         $lineIds = [];
+        $withheld = 0;
+        $matchedTaxes = [];
         if ($lines === []) {
             $why[] = 'lines_not_in_source';
         } elseif (count($lines) > NeutralRecordLayout::MAX_BILL_LINES) {
@@ -970,11 +986,36 @@ final class AkauntingDatabaseBundleConverter {
                     }
                 } else {
                     $sum += (int)$e['gross'];
+                    $withheld += $e['withheld'];
+                    foreach ($e['components'] as $component) {
+                        if (isset($matchedTaxes[$component['source_id']])) $why[] = 'duplicate_tax_evidence';
+                        $matchedTaxes[$component['source_id']] = true;
+                    }
                     $lineIds[] = (string)$line['id'];
                 }
             }
             if ($lineOk && $subtotal !== null && (string)$sum !== $subtotal) {
                 $why[] = 'lines_subtotal_mismatch';
+            }
+        }
+        // Exact independently recorded line-tax identities and document totals
+        // must agree. A positive row is never reinterpreted as withholding
+        // solely because a current catalog rule says so.
+        $docTaxes = $context['taxDocs'][$id] ?? [];
+        if (count($docTaxes) > self::MAX_DOCUMENT_TAX_ROWS
+            || array_diff_key($docTaxes, $matchedTaxes) !== [] || array_diff_key($matchedTaxes, $docTaxes) !== []) {
+            $why[] = 'tax_evidence_present';
+        }
+        if ($taxRowSum !== $withheld || $withheld > NeutralRecordLayout::MAX_AMOUNT) {
+            $why[] = 'tax_not_zero';
+            $why[] = 'tax_component_total_mismatch';
+        }
+        if ($subtotal !== null && $total !== null && (int)$subtotal - $withheld !== (int)$total) {
+            $why[] = 'subtotal_total_mismatch';
+        }
+        if ($matchedTaxes !== []) {
+            foreach ($rows as $t) {
+                if ($t['type'] !== ($row['type'] ?? null)) $why[] = 'total_document_type_mismatch';
             }
         }
         $paid = 0;
@@ -1037,7 +1078,9 @@ final class AkauntingDatabaseBundleConverter {
             $canonical['region'] = $ev['region'];
         }
         $money = [];
-        foreach (['total' => $total, 'subtotal' => $subtotal, 'tax' => '0', 'paid' => (string)$paid] as $role => $minor) {
+        $amounts = ['total' => $total, 'subtotal' => $subtotal, 'tax' => '0', 'paid' => (string)$paid];
+        if ($matchedTaxes !== []) $amounts['withheld'] = (string)$withheld;
+        foreach ($amounts as $role => $minor) {
             $money[] = ['role' => $role, 'minor' => $minor, 'currency' => $ev['currency'], 'scale' => $p];
         }
         return [$canonical, [], ['money' => $money,
@@ -1049,7 +1092,7 @@ final class AkauntingDatabaseBundleConverter {
     }
 
     /**
-     * A line of a qualified document: exact whole quantity, positive exact price, zero tax and discount, no line-tax rows.
+     * A line of a qualified document: exact whole quantity, positive price, explicit tax evidence and no discount.
      *
      * @return array{0:?array<string,mixed>,1:list<string>,2:?array<string,mixed>}
      */
@@ -1080,7 +1123,10 @@ final class AkauntingDatabaseBundleConverter {
         foreach (['unit_price' => $e['price'], 'discount' => '0'] as $role => $minor) {
             $money[] = ['role' => $role, 'minor' => $minor, 'currency' => $ev['currency'], 'scale' => $ev['precision']];
         }
-        return [['layout' => $layout['id'], 'description' => $row['name'], 'quantity' => $e['quantity'], 'tax_evidence' => 'none'], [],
+        $canonical = ['layout' => $layout['id'], 'description' => $row['name'], 'quantity' => $e['quantity'],
+            'tax_evidence' => $e['components'] === [] ? 'none' : 'recorded_withholding'];
+        if ($e['components'] !== []) $canonical['recorded_withholdings'] = $e['components'];
+        return [$canonical, [],
             ['money' => $money,
                 'references' => [['workspaceId' => $parent['workspaceId'], 'resource' => $parent['resource'],
                     'id' => $parent['id'], 'role' => $resource === 'bill_lines' ? 'bill' : 'invoice', 'type' => 'parent']],
@@ -1089,7 +1135,7 @@ final class AkauntingDatabaseBundleConverter {
                     'payment_ids_sha256' => hash('sha256', '[]')]]];
     }
 
-    /** @return array{reasons:list<string>,price:?string,quantity:?string,gross:?string} */
+    /** @return array{reasons:list<string>,price:?string,quantity:?string,gross:?string,components:array,withheld:int} */
     private function lineEvidence(array $line, int $p, array $context): array {
         $why = [];
         $name = $line['name'] ?? null;
@@ -1114,13 +1160,6 @@ final class AkauntingDatabaseBundleConverter {
         } elseif ($price === '0') {
             $why[] = 'price_not_positive';
         }
-        $tax = $line['tax'] ?? null;
-        $zero = is_string($tax) ? $this->zero($tax) : null;
-        if ($zero === null) {
-            $why[] = 'tax_ambiguous';
-        } elseif (!$zero) {
-            $why[] = 'tax_not_zero';
-        }
         if (($line['discount_rate'] ?? null) !== null) {
             $zero = $this->zero((string)$line['discount_rate']);
             if ($zero === null) {
@@ -1139,15 +1178,67 @@ final class AkauntingDatabaseBundleConverter {
                 $gross = (string)($quantity * (int)$price);
             }
         }
+        $taxRows = $context['taxLines'][(string)($line['id'] ?? '')] ?? [];
+        $components = [];
+        $withheld = 0;
+        if ($taxRows !== []) {
+            if ($quantity === null || $quantity <= 0 || $gross === null || count($taxRows) > self::MAX_TAX_COMPONENTS) {
+                $why[] = 'tax_evidence_present';
+            } else {
+                usort($taxRows, static fn(array $a, array $b): int => strcmp((string)$a['id'], (string)$b['id']));
+                $seen = [];
+                $parentResource = $context['docRes'][(string)($line['document_id'] ?? '')] ?? null;
+                $type = match ($parentResource) {'bills' => 'bill', 'invoices' => 'invoice', default => null};
+                foreach ($taxRows as $taxRow) {
+                    $sourceId = (string)($taxRow['id'] ?? '');
+                    $taxId = (string)($taxRow['tax_id'] ?? '');
+                    $catalog = $context['taxCatalog'][$taxId] ?? null;
+                    $label = $taxRow['name'] ?? null;
+                    $rate = $this->scaled($taxRow['rate'] ?? null, 2);
+                    $amount = $this->scaled($taxRow['amount'] ?? null, $p);
+                    if ($type === null || !in_array($taxRow['type'] ?? null, [$type, $type . '-item'], true)
+                        || ($taxRow['document_id'] ?? null) !== ($line['document_id'] ?? null)
+                        || ($taxRow['document_item_id'] ?? null) !== ($line['id'] ?? null)
+                        || ($taxRow['company_id'] ?? null) !== ($line['company_id'] ?? null)
+                        || ($catalog['company_id'] ?? null) !== ($line['company_id'] ?? null)
+                        || ($catalog['type'] ?? null) !== 'withholding'
+                        || preg_match('/^[1-9][0-9]{0,18}$/D', $sourceId) !== 1 || isset($seen[$sourceId])
+                        || preg_match('/^[1-9][0-9]{0,18}$/D', $taxId) !== 1
+                        || !is_string($label) || trim($label) === '' || strlen($label) > 255
+                        || preg_match('//u', $label) !== 1 || preg_match('/[\x00-\x1F\x7F]/', $label) !== 0
+                        || $rate === null || (int)$rate > 100000 || $amount === null
+                        || (int)$amount > (int)$gross - $withheld) {
+                        $why[] = 'tax_evidence_present';
+                        break;
+                    }
+                    $seen[$sourceId] = true;
+                    $withheld += (int)$amount;
+                    $components[] = ['source_id' => $sourceId, 'tax_id' => $taxId,
+                        'label' => $label, 'rate_bps' => (int)$rate, 'amount_minor' => (int)$amount];
+                }
+            }
+        }
+        $tax = $this->scaled($line['tax'] ?? null, $p, true);
+        if ($tax === null) {
+            $why[] = 'tax_ambiguous';
+        } elseif (abs((int)$tax) !== $withheld) {
+            $why[] = 'tax_not_zero';
+        }
         $total = $this->scaled($line['total'] ?? null, $p, $quantity !== null && $quantity < 0);
-        if ($total === null || ($gross !== null && $total !== $gross)) {
+        // The original line total can be recorded before or after retention.
+        // The document proof independently verifies gross minus retention.
+        if ($total === null || ($gross !== null && $total !== $gross
+            && ($components === [] || (int)$total !== (int)$gross - $withheld))) {
             $why[] = 'total_mismatch';
         }
-        if (isset($context['taxLines'][(string)($line['id'] ?? '')])) {
-            $why[] = 'tax_evidence_present';
-        }
         return ['reasons' => $why, 'price' => $why === [] ? $price : null,
-            'quantity' => $why === [] ? (string)$quantity : null, 'gross' => $why === [] ? $gross : null];
+            'quantity' => $why === [] ? (string)$quantity : null, 'gross' => $why === [] ? $gross : null,
+            'components' => $why === [] ? $components : [], 'withheld' => $why === [] ? $withheld : 0];
+    }
+
+    private static function totalEvidence(array $row): array {
+        return ['code' => $row['code'] ?? null, 'amount' => $row['amount'] ?? null,
+            'type' => $row['type'] ?? null, 'deleted' => ($row['deleted_at'] ?? null) !== null];
     }
 
     /**

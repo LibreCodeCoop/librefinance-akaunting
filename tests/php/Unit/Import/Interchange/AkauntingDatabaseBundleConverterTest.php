@@ -369,6 +369,59 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         return $x;
     }
 
+    private static function withheldInvoice(): array {
+        $x = self::positive('invoice');
+        $x['companies'][1]['documents'][0]['amount'] = '28.5000';
+        $x['companies'][1]['document_items'][0]['tax'] = '1.5000';
+        $x['companies'][1]['document_totals'][1]['amount'] = '1.5000';
+        $x['companies'][1]['document_totals'][2]['amount'] = '28.5000';
+        $x['companies'][1]['taxes'] = [
+            self::row('taxes', ['id' => '11', 'name' => 'Synthetic A', 'type' => 'withholding', 'rate' => '20']),
+            self::row('taxes', ['id' => '12', 'name' => 'Synthetic B', 'type' => 'withholding', 'rate' => '5']),
+        ];
+        // The amounts and rates on the historic line, not the current tax
+        // catalog rates, are the commercial evidence.
+        $x['companies'][1]['document_item_taxes'] = [
+            self::row('document_item_taxes', ['id' => '1', 'type' => 'invoice', 'document_id' => '1',
+                'document_item_id' => '1', 'tax_id' => '11', 'name' => 'Recorded A', 'rate' => '10.0000', 'amount' => '1.0000']),
+            self::row('document_item_taxes', ['id' => '2', 'type' => 'invoice', 'document_id' => '1',
+                'document_item_id' => '1', 'tax_id' => '12', 'name' => 'Recorded B', 'rate' => '5.0000', 'amount' => '0.5000']),
+        ];
+        return $x;
+    }
+
+    public function testRecordedWithholdingPreservesExactHistoricalAmounts(): void {
+        $x = self::withheldInvoice();
+        $converter = new AkauntingDatabaseBundleConverter();
+        $result = $converter->convert($x, 'synthetic-alpha', self::evidence());
+        $doc = self::records($result, 'invoices')[0];
+        self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null);
+        self::assertSame(['total' => '2850', 'subtotal' => '3000', 'tax' => '0', 'paid' => '1250', 'withheld' => '150'],
+            array_column($doc['money'], 'minor', 'role'));
+        $line = self::records($result, 'invoice_lines')[0];
+        self::assertSame('recorded_withholding', $line['fields']['tax_evidence']);
+        self::assertSame([100, 50], array_column($line['fields']['recorded_withholdings'], 'amount_minor'));
+        self::assertSame([1000, 500], array_column($line['fields']['recorded_withholdings'], 'rate_bps'));
+        self::assertSame(['1', '2'], array_column($line['fields']['recorded_withholdings'], 'source_id'));
+        // Broken evidence must withhold the entire document, not infer a new tax.
+        $bad = [
+            ['document_item_taxes', 0, 'amount', '1.0100'],
+            ['document_item_taxes', 0, 'tax_id', '999'],
+            ['document_item_taxes', 0, 'document_id', '999'],
+            ['document_item_taxes', 0, 'document_item_id', '999'],
+            ['document_item_taxes', 0, 'rate', '10.1234'],
+            ['taxes', 0, 'type', 'inclusive'],
+            ['document_totals', 1, 'amount', '1.4900'],
+            ['document_items', 0, 'tax', '1.4900'],
+        ];
+        foreach ($bad as [$table, $index, $field, $value]) {
+            $invalid = $x;
+            $invalid['companies'][1][$table][$index][$field] = $value;
+            $doc = self::records($converter->convert($invalid, 'synthetic-alpha', self::evidence()), 'invoices')[0];
+            self::assertArrayNotHasKey('layout', $doc['fields'], $table . '.' . $field);
+        }
+    }
+
     public function testIndexedPagesPreserveTheFullConverterRecordContract(): void {
         $multi = self::positive();
         $multi['companies'][1]['transactions'] = [];
@@ -397,6 +450,7 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             [$multiQuantity, self::evidence()],
             [$normalizedNumber, self::evidence()],
             [$taxed, self::evidence()],
+            [self::withheldInvoice(), self::evidence()],
         ] as $case => [$extraction, $ev]) {
             $converter = new AkauntingDatabaseBundleConverter();
             $whole = $converter->convert($extraction, 'synthetic-alpha', $ev);
