@@ -308,6 +308,39 @@ try {
         }
         $check('invoice_lines cannot be supplied as an independent collection', $threw);
 
+        // Direct MySQL source contract (no database needed here): the app owns exactly one `akaunting` provider,
+        // the database path adds no second claimant, and a synthetic extraction converts to a core-valid bundle.
+        $check('direct MySQL path registers no extra provider', count($ours) === 1);
+        $check('admin settings panel is in the LibreFinance section', Server::get(\OCA\LibreFinanceAkaunting\Settings\Admin::class)->getSection() === 'librefinance');
+        $urls = Server::get(\OCP\IURLGenerator::class);
+        $routesOk = true;
+        foreach (['show', 'save', 'remove', 'test', 'companies', 'preview', 'export'] as $route) {
+            try {
+                $routesOk = $routesOk && str_contains($urls->linkToRoute('librefinance_akaunting.connection.' . $route),
+                    '/apps/librefinance_akaunting/connection');
+            } catch (\Throwable) {
+                $routesOk = false;
+            }
+        }
+        $check('connection routes are registered', $routesOk);
+        $row = static function (string $table, array $values): array {
+            $out = array_fill_keys(\OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema::columns($table), null);
+            if (array_key_exists('enabled', $out)) {
+                $out['enabled'] = '1';
+            }
+            return array_merge($out, ['company_id' => '1'], $values);
+        };
+        $db = [];
+        foreach (\OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema::order() as $table) {
+            $db[1][$table] = [];
+        }
+        $db[1]['accounts'][] = $row('accounts', ['id' => '1', 'name' => 'Synthetic', 'currency_code' => 'USD', 'opening_balance' => '1.5']);
+        $converted = (new \OCA\LibreFinanceAkaunting\Import\Interchange\AkauntingDatabaseBundleConverter())->convert(
+            ['cutoff' => '2026-06-01T00:00:00Z', 'companies' => $db, 'storage' => [], 'unavailable' => ['taxes']], 'synthetic-alpha');
+        $check('database bundle is complete and non-attesting under the installed core validator',
+            $converted['inspection']['status'] === 'complete' && $converted['inspection']['applyAuthorized'] === false
+            && $converted['inspection']['sourceAttested'] === false && $converted['inspection']['observedRecords'] === 1);
+
         // Run the original vendor-specific discovery and interchange regressions
         // in the optional app, against the actual core's neutral contracts.
         foreach (['discovery-inventory', 'interchange-bundle', 'interchange-roundtrip'] as $suite) {

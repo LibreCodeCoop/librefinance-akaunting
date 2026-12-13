@@ -1,0 +1,842 @@
+<?php
+/**
+ * SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+declare(strict_types=1);
+
+/**
+ * Installed-lab test for the direct MySQL source. Location: <nextcloud>/custom_apps/librefinance_akaunting/tests/import.
+ * Usage: php mysql-integration.php
+ *
+ * Runs only against the coordinator's disposable synthetic fixture service: host `akaunting-source`, port 3306,
+ * database `synthetic_akaunting`. Required environment: LF_AKAUNTING_SOURCE_ROOT_PASSWORD (test-only fixture
+ * setup, never used by the extractor), LF_AKAUNTING_SOURCE_READER_PASSWORD (SELECT-only account created here),
+ * LF_TEST_ADMIN_PASSWORD and LF_TEST_USER_PASS (synthetic Nextcloud actors; user names default to `synthetictestadmin` and
+ * `lfmaintestA`, overridable with LF_TEST_ADMIN_USER / LF_TEST_USER), and LF_AKAUNTING_SOURCE_CA_FILE: path of
+ * the CA bundle that verifies the fixture server (the installed instance must have the same file in its system
+ * setting `librefinance_akaunting_db_ca_file`; a non-loopback host is refused without verified TLS, so the run
+ * exits 2 with BLOCKED when it is missing). The last line is `ALL CHECKS PASSED: N`; any
+ * failure exits non-zero and prints check names only, never a secret. No external network is used: HTTP goes to
+ * the installed instance itself.
+ */
+if (PHP_SAPI !== 'cli') {
+    exit(1);
+}
+const FIXTURE_HOST = 'akaunting-source';
+const FIXTURE_PORT = 3306;
+const FIXTURE_DB = 'synthetic_akaunting';
+const FIXTURE_PREFIX = 'lfa_t_';
+const READER = 'lf_reader';
+
+$secrets = [];
+foreach (['LF_AKAUNTING_SOURCE_ROOT_PASSWORD', 'LF_AKAUNTING_SOURCE_READER_PASSWORD', 'LF_TEST_ADMIN_PASSWORD', 'LF_TEST_USER_PASS'] as $name) {
+    $value = getenv($name);
+    if (!is_string($value) || $value === '') {
+        fwrite(STDERR, "BLOCKED: required environment variable $name is not set\n");
+        exit(2);
+    }
+    $secrets[$name] = $value;
+}
+$caPath = getenv('LF_AKAUNTING_SOURCE_CA_FILE');
+if (!is_string($caPath) || $caPath === '' || !is_readable($caPath)) {
+    // The fixture host is not loopback, so verified TLS needs this CA bundle (see the header).
+    fwrite(STDERR, "BLOCKED: LF_AKAUNTING_SOURCE_CA_FILE must name a readable CA bundle file\n");
+    exit(2);
+}
+$rootPassword = $secrets['LF_AKAUNTING_SOURCE_ROOT_PASSWORD'];
+$readerPassword = $secrets['LF_AKAUNTING_SOURCE_READER_PASSWORD'];
+$adminUser = getenv('LF_TEST_ADMIN_USER') ?: 'synthetictestadmin';
+$plainUser = getenv('LF_TEST_USER') ?: 'lfmaintestA';
+$base = dirname(__DIR__, 4) . '/lib/base.php';
+if (!is_file($base)) {
+    fwrite(STDERR, "BLOCKED: lib/base.php not found; run from custom_apps/librefinance_akaunting/tests/import\n");
+    exit(2);
+}
+require_once $base;
+
+use OCA\LibreFinance\Import\Interchange\BundleValidator;
+use OCA\LibreFinanceAkaunting\Controller\ConnectionController;
+use OCA\LibreFinanceAkaunting\Import\Database\AkauntingDatabaseExtractor;
+use OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema;
+use OCA\LibreFinanceAkaunting\Import\Interchange\AkauntingDatabaseBundleConverter;
+use OCA\LibreFinanceAkaunting\Service\ConnectionSettings;
+use OCA\LibreFinanceAkaunting\Service\DatabaseConnection;
+use OCA\LibreFinanceAkaunting\Settings\Admin;
+use OCP\IAppConfig;
+use OCP\IConfig;
+use OCP\Server;
+
+/** PDO that runs a hook once, right before the first keyset data read (after the snapshot was opened). */
+final class HookPdo extends PDO {
+    public ?Closure $hook = null;
+
+    public function prepare(string $query, array $options = []): PDOStatement|false {
+        if ($this->hook !== null && str_contains($query, 'ORDER BY `src`.`id` ASC')) {
+            $hook = $this->hook;
+            $this->hook = null;
+            $hook();
+        }
+        return parent::prepare($query, $options);
+    }
+}
+
+$passed = 0;
+$failed = [];
+$check = static function (string $name, bool $ok) use (&$passed, &$failed): void {
+    if ($ok) {
+        $passed++;
+    } else {
+        $failed[] = $name;
+    }
+};
+$leaks = static function (string $text) use ($secrets): bool {
+    foreach (array_merge($secrets, ['wrong-synthetic-pw']) as $secret) {
+        if (str_contains($text, $secret)) {
+            return true;
+        }
+    }
+    return false;
+};
+$throws = static function (callable $fn, string $prefix) use ($leaks): bool {
+    try {
+        $fn();
+    } catch (Throwable $e) {
+        return str_starts_with($e->getMessage(), $prefix) && !$leaks($e->getMessage());
+    }
+    return false;
+};
+
+$fixture = require __DIR__ . '/fixtures/akaunting-mysql.php';
+$config = ['host' => FIXTURE_HOST, 'port' => FIXTURE_PORT, 'database' => FIXTURE_DB, 'username' => READER,
+    'prefix' => FIXTURE_PREFIX, 'companies' => [1], 'instanceId' => 'akaunting-test'];
+$root = null;
+$settings = null;
+$nativeExecuted = false;
+
+$records = static function (array $result, string $resource, string $workspace): array {
+    $out = [];
+    foreach (json_decode($result['manifest'], true)['chunks'] as $d) {
+        if ($d['resource'] === $resource && $d['workspaceId'] === $workspace) {
+            $out = array_merge($out, json_decode($result['chunks'][$d['id']], true)['records']);
+        }
+    }
+    return $out;
+};
+$extract = static fn(PDO $pdo, array $companies): array =>
+    (new AkauntingDatabaseExtractor($pdo, FIXTURE_PREFIX))->extract($companies);
+$convert = static fn(array $extraction): array =>
+    (new AkauntingDatabaseBundleConverter())->convert($extraction, 'akaunting-test');
+
+try {
+    // ---- Fixture setup (test-only root account) ------------------------------------------------------------
+    $root = new PDO(sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', FIXTURE_HOST, FIXTURE_PORT, FIXTURE_DB),
+        'root', $rootPassword, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
+    if ($root->query('SELECT DATABASE()')->fetchColumn() !== FIXTURE_DB) {
+        fwrite(STDERR, "BLOCKED: not the synthetic fixture database\n");
+        exit(2);
+    }
+    foreach ($fixture['drop'](FIXTURE_PREFIX) as $sql) {
+        $root->exec($sql);
+    }
+    foreach ($fixture['ddl'](FIXTURE_PREFIX) as $sql) {
+        $root->exec($sql);
+    }
+    foreach ($fixture['seed'](FIXTURE_PREFIX) as [$sql, $params]) {
+        $root->prepare($sql)->execute($params);
+    }
+    $quotedPassword = $root->quote($readerPassword);
+    $root->exec("CREATE USER IF NOT EXISTS '" . READER . "'@'%' IDENTIFIED BY $quotedPassword");
+    $root->exec("ALTER USER '" . READER . "'@'%' IDENTIFIED BY $quotedPassword");
+    $root->exec('GRANT SELECT ON `' . FIXTURE_DB . '`.* TO \'' . READER . "'@'%'");
+    $tableNames = array_map(static fn(string $t): string => '`' . FIXTURE_PREFIX . $t . '`',
+        array_merge(array_keys(\OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema::tables()), ['companies', 'settings']));
+    $fingerprint = static function () use ($root, $tableNames): array {
+        $out = [];
+        foreach ($root->query('CHECKSUM TABLE ' . implode(',', $tableNames))->fetchAll() as $row) {
+            $out[$row['Table']] = (string)$row['Checksum'];
+        }
+        return $out;
+    };
+    $before = $fingerprint();
+    $grants = array_map(static fn(array $r): string => (string)array_values($r)[0],
+        $root->query("SHOW GRANTS FOR '" . READER . "'@'%'")->fetchAll());
+    $check('reader holds only SELECT/USAGE', $grants !== [] && array_reduce($grants,
+        static fn(bool $ok, string $g): bool => $ok && preg_match('/^GRANT (?:SELECT|USAGE) ON /', $g) === 1, true));
+
+    // ---- Connection: success, denied, redaction ------------------------------------------------------------
+    // A network endpoint requires verified TLS; the lab supplies the fixture CA bundle path (no secret).
+    $caFile = (string)(getenv('LF_AKAUNTING_SOURCE_CA_FILE') ?: '');
+    $ca = $caFile === '' ? null : $caFile;
+    $check('network endpoint without a CA bundle is refused (no plaintext fallback)', $throws(
+        static fn() => DatabaseConnection::open($config, $readerPassword, null), 'source_tls_unavailable'));
+    $reader = DatabaseConnection::open($config, $readerPassword, $ca);
+    $check('reader connects', $reader instanceof PDO);
+    $check('wrong password is denied with a stable code and no secret', $throws(
+        static fn() => DatabaseConnection::open($config, 'wrong-synthetic-pw', $ca), 'source_access_denied'));
+    $check('unreachable port fails with a stable code', $throws(
+        static fn() => DatabaseConnection::open(['port' => 1] + $config, $readerPassword, $ca), 'source_connection_failed'));
+
+    // ---- Denied source writes ------------------------------------------------------------------------------
+    foreach (['INSERT INTO `' . FIXTURE_PREFIX . 'contacts` (`id`,`company_id`) VALUES (900,1)',
+        'UPDATE `' . FIXTURE_PREFIX . 'accounts` SET `name`=\'x\'', 'DELETE FROM `' . FIXTURE_PREFIX . 'accounts`',
+        'DROP TABLE `' . FIXTURE_PREFIX . 'accounts`', 'ALTER TABLE `' . FIXTURE_PREFIX . 'accounts` ADD COLUMN `zz` int'] as $sql) {
+        $denied = false;
+        try {
+            $reader->exec($sql);
+        } catch (PDOException) {
+            $denied = true;
+        }
+        $check('source write refused by the database: ' . strtok($sql, ' '), $denied);
+    }
+    $refusal = new ReflectionMethod(AkauntingDatabaseExtractor::class, 'run');
+    $check('extractor itself refuses a non-SELECT statement', $throws(static fn() => $refusal->invoke(
+        new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX), 'DELETE FROM x', []), 'database_write_refused'));
+    $roSession = new PDO(sprintf('mysql:host=%s;port=%d;dbname=%s', FIXTURE_HOST, FIXTURE_PORT, FIXTURE_DB), 'root',
+        $rootPassword, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+    $roSession->exec('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
+    $blocked = false;
+    try {
+        $roSession->exec('INSERT INTO `' . FIXTURE_PREFIX . 'contacts` (`id`,`company_id`) VALUES (901,1)');
+    } catch (PDOException) {
+        $blocked = true;
+    }
+    $roSession->exec('ROLLBACK');
+    $check('read-only transaction mode blocks writes even for a privileged account', $blocked);
+
+    // ---- Qualified extraction, scope, money, origins -------------------------------------------------------
+    $test = (new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX))->test();
+    $check('connection test qualifies the synthetic layout', $test['ok'] === true && $test['problems'] === []);
+    $companies = (new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX))->companies();
+    $check('company identities listed without names or domains', array_column($companies, 'id') === [1, 2]
+        && !str_contains(json_encode($companies), 'synthetic.invalid'));
+
+    $extraction = $extract($reader, [1]);
+    $result = $convert($extraction);
+    $workspace = 'akaunting-test:1';
+    $check('bundle is complete relative to the declared scope', $result['inspection']['status'] === 'complete'
+        && $result['inspection']['applyAuthorized'] === false && $result['inspection']['sourceAttested'] === false);
+    $counts = [];
+    foreach ($fixture['expected1'] as $resource => $expected) {
+        $counts[$resource] = count($records($result, $resource, $workspace));
+    }
+    $check('record counts per resource match the fixture', $counts === $fixture['expected1']);
+    $check('only the authorized company workspace exists',
+        array_column(json_decode($result['manifest'], true)['workspaces'], 'id') === [$workspace]);
+    $bundleText = $result['manifest'] . implode('', $result['chunks']);
+    $check('tenant isolation: no other-company content', !str_contains($bundleText, 'Other Company Account')
+        && !str_contains($bundleText, 'OTHER-1') && !str_contains($bundleText, 'Other Customer'));
+    $check('no settings secret, company domain or credential in the bundle', !str_contains($bundleText, 'synthetic-secret-value-xyz')
+        && !str_contains($bundleText, 'synthetic.invalid/') && !str_contains($bundleText, 'domain-one') && !$leaks($bundleText));
+    $bill4 = array_values(array_filter($records($result, 'bills', $workspace), static fn(array $r): bool => $r['id'] === '4'))[0] ?? [];
+    $check('cross-company reference stays unresolved', ($bill4['fields']['absent']['contact_id'] ?? null) === 'unresolved_reference'
+        && array_filter($bill4['references'] ?? [], static fn(array $r): bool => $r['resource'] === 'contacts') === []
+        && $result['report']['unresolvedReferences'] >= 1);
+    $bill1 = array_values(array_filter($records($result, 'bills', $workspace), static fn(array $r): bool => $r['id'] === '1'))[0] ?? [];
+    $check('exact amount keeps scale-4 minor units and raw text', ($bill1['money'][0]['minor'] ?? null) === '101000'
+        && ($bill1['fields']['observed']['amount'] ?? null) === '10.1000'
+        && ($bill1['fields']['evidence']['numeric_storage']['amount'] ?? null) === 'double(15,4)');
+    $line2 = $records($result, 'invoice_lines', $workspace)[0] ?? [];
+    $check('four-decimal line amount is exact', ($line2['money'][0]['minor'] ?? null) === '101250');
+    $item = $records($result, 'items', $workspace)[0] ?? [];
+    $check('non-exact DOUBLE text is preserved and reported, not emitted as money', ($item['money'] ?? null) === []
+        && ($item['fields']['observed']['sale_price'] ?? null) === '0.30000000000000004'
+        && ($item['fields']['absent']['sale_price'] ?? null) === 'currency_unavailable'
+        && $result['report']['ambiguityCount'] >= 2);
+    $check('archived and deleted states preserved', array_column($records($result, 'categories', $workspace), 'state', 'id')
+        === [1 => 'active', 2 => 'archived'] && ($records($result, 'contacts', $workspace)[0]['state'] ?? null) === 'deleted');
+    $check('unsupported tables are reported unavailable, never empty', in_array('item_taxes', $result['report']['unavailable'], true)
+        && !str_contains($result['manifest'], '"resource":"item_taxes"'));
+    $aux = $records($result, 'document_item_taxes', $workspace)[0] ?? [];
+    $tax = $records($result, 'taxes', $workspace)[0] ?? [];
+    $total = $records($result, 'document_totals', $workspace)[0] ?? [];
+    $check('all three auxiliary source tables are extracted in company scope without foreign rows',
+        array_column($extraction['companies'][1]['taxes'], 'id') === ['10']
+        && array_column($extraction['companies'][1]['document_totals'], 'id') === ['11']
+        && array_column($extraction['companies'][1]['document_item_taxes'], 'id') === ['12']
+        && !str_contains($bundleText, 'Foreign synthetic'));
+    $check('auxiliary raw monetary values and storage survive, without canonical layout or money',
+        ($total['fields']['observed']['amount'] ?? null) === '9.5000'
+        && ($total['fields']['evidence']['numeric_storage']['amount'] ?? null) === 'double(15,4)'
+        && ($aux['fields']['observed']['amount'] ?? null) === '0.6000'
+        && ($tax['fields']['observed']['rate'] ?? null) === '7.2500'
+        && count(array_filter([$total, $aux, $tax], static fn(array $r): bool =>
+            ($r['kind'] ?? null) === 'source_only' && ($r['money'] ?? null) === []
+            && !isset($r['fields']['layout']))) === 3);
+    $check('auxiliary references use only scoped document, line and tax identities',
+        count($aux['references'] ?? []) === 3
+        && in_array(['workspaceId' => $workspace, 'resource' => 'bill_lines', 'id' => '1',
+            'role' => 'document_item', 'type' => 'reference'], $aux['references'] ?? [], true)
+        && in_array(['workspaceId' => $workspace, 'resource' => 'taxes', 'id' => '10',
+            'role' => 'tax', 'type' => 'reference'], $aux['references'] ?? [], true));
+
+    $again = $convert($extract($reader, [1]));
+    $check('stable origins and repeatable preview', $again['chunks'] === $result['chunks']
+        && $again['inspection']['recordIndex'] === $result['inspection']['recordIndex']);
+    $other = $convert($extract($reader, [2]));
+    $check('company 2 extracts only its own records', count($records($other, 'accounts', 'akaunting-test:2')) === 1
+        && $records($other, 'accounts', 'akaunting-test:2')[0]['id'] === '5'
+        && !str_contains(implode('', $other['chunks']), 'Synthetic Cash'));
+    $check('unknown company is refused', $throws(fn() => $extract($reader, [999]), 'database_company_not_found'));
+    $check('source unchanged by extraction', $fingerprint() === $before);
+
+    // ---- Core layout qualification of the generated bundle (public BundleValidator records option) ----------
+    // An explicit upper-case code and type expense must qualify next to the raw evidence; ambiguous or
+    // incomplete evidence (accounts, items, bills, lines, deleted contact) must stay unqualified.
+    $root->exec('INSERT INTO `' . FIXTURE_PREFIX . "categories` (`id`,`company_id`,`code`,`name`,`type`,`color`,`enabled`) VALUES (10,1,'EXP','Expenses','expense','#000000',1)");
+    $withExp = $convert($extract($reader, [1]));
+    $expRecord = array_values(array_filter($records($withExp, 'categories', $workspace), static fn(array $r): bool => $r['id'] === '10'))[0] ?? [];
+    $check('expense category carries canonical layout fields and raw evidence',
+        ($expRecord['fields']['layout'] ?? null) === 'librefinance.neutral.category.v1'
+        && ($expRecord['fields']['code'] ?? null) === 'EXP' && ($expRecord['fields']['category_kind'] ?? null) === 'expense'
+        && ($expRecord['fields']['observed']['code'] ?? null) === 'EXP');
+    try {
+        $layoutPage = (new BundleValidator())->inspect($withExp['manifest'], $withExp['chunks'], [], null, null, ['limit' => 100]);
+    } catch (Throwable) {
+        $layoutPage = [];
+    }
+    $check('core qualifies the three canonical categories and no ambiguous record',
+        ($layoutPage['records']['qualifiedRecords'] ?? null) === 3 && ($layoutPage['records']['unqualifiedRecords'] ?? 0) > 0
+        && ($layoutPage['records']['applyAuthorized'] ?? null) === false);
+    $deletedContact = $records($withExp, 'contacts', $workspace)[0] ?? [];
+    $check('deleted contact and incomplete accounts/bills stay withheld without layout',
+        !isset($deletedContact['fields']['layout'])
+        && !isset(($records($withExp, 'accounts', $workspace)[0] ?? [])['fields']['layout'])
+        && !isset(($records($withExp, 'bills', $workspace)[0] ?? [])['fields']['layout']));
+    $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'categories` WHERE `id`=10');
+    $check('source unchanged after the layout probe', $fingerprint() === $before);
+
+    // ---- Keyset paging and the core bundle limit -----------------------------------------------------------
+    $root->exec('SET SESSION cte_max_recursion_depth = 20000');
+    $bulk = static fn(int $from, int $to) => $root->exec('INSERT INTO `' . FIXTURE_PREFIX . 'contacts` (`id`,`company_id`,`type`,`name`,`currency_code`,`enabled`) '
+        . "WITH RECURSIVE n AS (SELECT $from AS i UNION ALL SELECT i+1 FROM n WHERE i<$to) SELECT i, 2, 'customer', 'bulk', 'EUR', 1 FROM n");
+    $bulk(1000, 2199);
+    $paged = $convert($extract($reader, [2]));
+    $ids = array_column($records($paged, 'contacts', 'akaunting-test:2'), 'id');
+    $check('keyset traversal crosses several pages without loss or repeat', $ids === array_merge(['6'], array_map('strval', range(1000, 2199)))
+        && count(array_unique($ids)) === 1201);
+    $bulk(3000, 13000);
+    $check('exceeding the core record limit fails closed instead of truncating', $throws(fn() => $extract($reader, [2]), 'database_bundle_limit'));
+    $root->exec('UPDATE `' . FIXTURE_PREFIX . "contacts` SET `address`=REPEAT('a',180),`city`=REPEAT('b',180),"
+        . "`zip_code`=REPEAT('c',180),`state`=REPEAT('d',180),`reference`=REPEAT('e',180) WHERE `id`>=1000 AND `company_id`=2");
+    $expectedHash = hash_init('sha256');
+    foreach ([['6'], range(1000, 2199), range(3000, 13000)] as $expectedIds) {
+        foreach ($expectedIds as $expectedId) {
+            hash_update($expectedHash, (string)$expectedId . "\n");
+        }
+    }
+    $seenHash = hash_init('sha256');
+    $seen = 0;
+    $maxPage = 0;
+    $scopeOk = true;
+    $scanner = new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX);
+    $scan = $scanner->scan([2], static function (int $company, string $table, array $page, int $pageBytes)
+        use (&$seen, &$maxPage, &$scopeOk, $seenHash): void {
+        $maxPage = max($maxPage, count($page));
+        $scopeOk = $scopeOk && $company === 2;
+        foreach ($page as $row) {
+            $scopeOk = $scopeOk && $row['company_id'] === '2';
+            if ($table === 'contacts') {
+                ++$seen;
+                hash_update($seenHash, $row['id'] . "\n");
+            }
+        }
+    });
+    $check('streaming source scan crosses both old total limits without missing or repeating an identity',
+        $scopeOk && $maxPage <= DatabaseSchema::PAGE && $seen === 11202
+        && ($scan['counts'][2]['contacts'] ?? null) === 11202 && $scan['valueBytes'] > DatabaseSchema::MAX_BYTES
+        && $scan['records'] > DatabaseSchema::MAX_ROWS && hash_final($seenHash) === hash_final($expectedHash));
+    $check('consumer interruption never produces a completion receipt',
+        $throws(fn() => $scanner->scan([2], static function (): void {
+            throw new DomainException('synthetic_consumer_interrupted');
+        }), 'synthetic_consumer_interrupted'));
+    $largeInventory = $scanner->inventory([2]);
+    $check('inventory completes beyond both limits after interrupted scan and includes only metadata',
+        $largeInventory['counts'] === $scan['counts'] && $largeInventory['valueBytes'] === $scan['valueBytes']
+        && $largeInventory['singleBundle'] === 'exceeds_input_limits' && !isset($largeInventory['companies'])
+        && $largeInventory['sourceAttested'] === false && $largeInventory['applyAuthorized'] === false);
+    $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'contacts` WHERE `id` >= 1000');
+
+    // ---- Consistent snapshot ---------------------------------------------------------------------------------
+    $hooked = new HookPdo(sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', FIXTURE_HOST, FIXTURE_PORT, FIXTURE_DB),
+        READER, $readerPassword, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_EMULATE_PREPARES => false,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
+    $hooked->exec("SET SESSION time_zone = '+00:00'");
+    $mutate = static function () use ($root): void {
+        $root->exec('UPDATE `' . FIXTURE_PREFIX . "categories` SET `name`='Mutated' WHERE `id`=1");
+        $root->exec('INSERT INTO `' . FIXTURE_PREFIX . "categories` (`id`,`company_id`,`name`,`type`,`color`,`enabled`) VALUES (3,1,'Late','income','#000000',1)");
+    };
+    $hooked->hook = $mutate;
+    $snap = $convert($extract($hooked, [1]));
+    $cats = $records($snap, 'categories', $workspace);
+    $check('concurrent writes after the snapshot are not visible', $hooked->hook === null && count($cats) === 2
+        && ($cats[0]['fields']['observed']['name'] ?? null) === 'Sales');
+    $root->exec('UPDATE `' . FIXTURE_PREFIX . "categories` SET `name`='Sales' WHERE `id`=1");
+    $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'categories` WHERE `id`=3');
+    $check('source restored after the snapshot probe', $fingerprint() === $before);
+
+    // ---- Rejected schema -------------------------------------------------------------------------------------
+    $accounts = '`' . FIXTURE_PREFIX . 'accounts`';
+    $root->exec("ALTER TABLE $accounts RENAME COLUMN `name` TO `name_x`");
+    $root->exec('ALTER TABLE `' . FIXTURE_PREFIX . 'items` MODIFY `sale_price` varchar(20) NULL');
+    $root->exec('ALTER TABLE `' . FIXTURE_PREFIX . 'contacts` ENGINE=MyISAM');
+    $mismatch = (new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX))->test();
+    $check('schema mismatch lists names only', $mismatch['ok'] === false
+        && in_array('accounts.name:missing_column', $mismatch['problems'], true)
+        && in_array('items.sale_price:unexpected_type', $mismatch['problems'], true)
+        && in_array('contacts:engine_not_innodb', $mismatch['problems'], true));
+    $check('extraction rejects an unsupported layout', $throws(fn() => $extract($reader, [1]), 'database_schema_mismatch'));
+    $root->exec("ALTER TABLE $accounts RENAME COLUMN `name_x` TO `name`");
+    $root->exec('ALTER TABLE `' . FIXTURE_PREFIX . 'items` MODIFY `sale_price` double NULL');
+    $root->exec('ALTER TABLE `' . FIXTURE_PREFIX . 'contacts` ENGINE=InnoDB');
+    $check('layout qualified again after restoring', (new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX))->test()['ok'] === true);
+    // The DDL round trip may change table checksums; the HTTP phase is compared with this new baseline.
+    $beforeHttp = $fingerprint();
+
+    // ---- Installed HTTP: authorization, CSRF, secrets ------------------------------------------------------
+    $system = Server::get(IConfig::class);
+    // The canonical lab is disposable and HTTP is restricted to its own loopback.
+    $origin = 'http://127.0.0.1';
+    $http = static function (string $method, string $path, ?array $json, ?array $auth, bool $ocs = true) use ($origin): array {
+        $headers = ['Accept: application/json', 'Content-Type: application/json'];
+        if ($ocs) {
+            $headers[] = 'OCS-APIRequest: true';
+        }
+        $curl = curl_init($origin . '/index.php/apps/librefinance_akaunting' . $path);
+        curl_setopt_array($curl, [
+            CURLOPT_CUSTOMREQUEST => $method,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER => $headers,
+            CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_TIMEOUT => 120,
+            CURLOPT_PROXY => '',
+            CURLOPT_FOLLOWLOCATION => false,
+        ]);
+        if ($auth !== null) {
+            curl_setopt($curl, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
+            curl_setopt($curl, CURLOPT_USERPWD, $auth[0] . ':' . $auth[1]);
+        }
+        if ($json !== null) {
+            curl_setopt($curl, CURLOPT_POSTFIELDS, json_encode($json, JSON_THROW_ON_ERROR));
+        }
+        $body = curl_exec($curl);
+        $status = curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+        return [(int)$status, is_string($body) ? $body : ''];
+    };
+    $admin = [$adminUser, $secrets['LF_TEST_ADMIN_PASSWORD']];
+    $user = [$plainUser, $secrets['LF_TEST_USER_PASS']];
+    $form = ['host' => FIXTURE_HOST, 'port' => '3306', 'database' => FIXTURE_DB, 'username' => READER,
+        'password' => $readerPassword, 'prefix' => FIXTURE_PREFIX, 'companies' => ['1'], 'instanceId' => 'akaunting-test'];
+    $routes = [['GET', '/connection'], ['POST', '/connection'], ['POST', '/connection/remove'], ['POST', '/connection/test'],
+        ['POST', '/connection/companies'], ['POST', '/connection/inventory'], ['POST', '/connection/preview'], ['POST', '/connection/export']];
+    [$status, $body] = $http('GET', '/connection', null, $admin);
+    $check('synthetic administrator can access the connection endpoint', $status === 200 && !$leaks($body));
+    foreach ($routes as [$method, $path]) {
+        [$status, $body] = $http($method, $path, $method === 'POST' ? $form : null, $user);
+        $check("ordinary user denied $method $path", $status === 403 && !$leaks($body));
+    }
+    [$status, $body] = $http('POST', '/connection/test', [], $admin, false);
+    $check('request without CSRF proof is refused even for an administrator', $status >= 400 && $status < 500 && !$leaks($body));
+
+    [$status, $body] = $http('POST', '/connection', ['host' => 'a;dbname=x'] + $form, $admin);
+    $check('invalid host rejected without echo', $status === 400 && (json_decode($body, true)['error'] ?? null) === 'invalid_host'
+        && !str_contains($body, 'dbname') && !$leaks($body));
+    [$status, $body] = $http('POST', '/connection', $form, $admin);
+    $saved = json_decode($body, true);
+    $check('administrator saves the connection; password is never returned', $status === 200
+        && ($saved['connection']['hasPassword'] ?? null) === true && !array_key_exists('password', $saved['connection'] ?? [])
+        && !$leaks($body));
+    [$status, $body] = $http('GET', '/connection', null, $admin);
+    $check('stored connection is shown without the password', $status === 200 && !$leaks($body)
+        && (json_decode($body, true)['connection']['username'] ?? null) === READER);
+    $appConfig = Server::get(IAppConfig::class);
+    [$status, $body] = $http('POST', '/connection/test', [], $admin, false);
+    $check('with a saved connection, a request without CSRF proof is refused by the middleware (412)', $status === 412
+        && !$leaks($body));
+    $check('credential stored through the sensitive app-config API', $appConfig->getValueString('librefinance_akaunting', 'db_password', '', true) === $readerPassword
+        && $appConfig->isSensitive('librefinance_akaunting', 'db_password', true));
+    $form1 = Server::get(Admin::class)->getForm();
+    $check('settings form is in the LibreFinance section and carries no password', Server::get(Admin::class)->getSection() === 'librefinance'
+        && !$leaks(json_encode($form1->getParams())));
+
+    [$status, $body] = $http('POST', '/connection/test', [], $admin);
+    $check('administrator connection test succeeds', $status === 200 && (json_decode($body, true)['ok'] ?? null) === true);
+    [$status, $body] = $http('POST', '/connection/companies', [], $admin);
+    $check('administrator lists company identities only', $status === 200 && !str_contains($body, 'synthetic.invalid')
+        && array_column(json_decode($body, true)['companies'] ?? [], 'id') === [1, 2]);
+    [$status, $body] = $http('POST', '/connection/inventory', [], $admin, false);
+    $check('inventory refuses an administrator request without CSRF proof', $status === 412 && !$leaks($body));
+    [$status, $body] = $http('POST', '/connection/inventory', [], $admin);
+    $inventory = json_decode($body, true)['inventory'] ?? [];
+    $check('administrator sees only the configured company inventory and no row values',
+        $status === 200 && array_keys($inventory['counts'] ?? []) === [1]
+        && ($inventory['singleBundle'] ?? null) === 'requires_preview'
+        && ($inventory['applyAuthorized'] ?? null) === false && ($inventory['sourceAttested'] ?? null) === false
+        && !isset($inventory['companies']) && !str_contains($body, 'Synthetic Cash') && !$leaks($body));
+    [$status, $previewA] = $http('POST', '/connection/preview', [], $admin);
+    [, $previewB] = $http('POST', '/connection/preview', [], $admin);
+    $a = json_decode($previewA, true);
+    $check('preview is complete, non-attesting and repeatable', $status === 200 && ($a['inspection']['status'] ?? null) === 'complete'
+        && ($a['inspection']['applyAuthorized'] ?? null) === false && ($a['inspection']['mappingRequired'] ?? null) === true
+        && json_decode($previewB, true)['report'] === $a['report'] && !$leaks($previewA));
+    $revision = (string)($a['revision'] ?? '');
+    [$status, $body] = $http('POST', '/connection/export', [], $admin);
+    $check('export without the reviewed revision is refused', $status === 409
+        && (json_decode($body, true)['error'] ?? null) === 'revision_mismatch' && !$leaks($body));
+    [$status, $body] = $http('POST', '/connection/export', ['revision' => str_repeat('0', 16)], $admin);
+    $check('export of a different revision is refused', $status === 409 && !$leaks($body));
+    [$status, $body] = $http('POST', '/connection', ['host' => '127.0.0.1', 'password' => ''] + $form, $admin);
+    $check('blank password is refused when the endpoint changes', $status === 400
+        && (json_decode($body, true)['error'] ?? null) === 'invalid_password' && !$leaks($body));
+    [$status, $body] = $http('POST', '/connection', ['password' => '', 'companies' => ['1', '2']] + $form, $admin);
+    $check('blank password is kept for a same-endpoint company edit', $status === 200
+        && (json_decode($body, true)['connection']['hasPassword'] ?? null) === true && !$leaks($body));
+    [$status, $body] = $http('POST', '/connection/export', ['revision' => $revision], $admin);
+    $check('export of a revision replaced after the preview is refused', $status === 409);
+    [$status, $body] = $http('POST', '/connection', ['password' => $readerPassword] + $form, $admin);
+    [, $previewC] = $http('POST', '/connection/preview', [], $admin);
+    $revision = (string)(json_decode($previewC, true)['revision'] ?? '');
+    $check('a new revision is issued by each save', $revision !== '' && $revision !== (string)($a['revision'] ?? ''));
+    [$status, $download] = $http('POST', '/connection/export', ['revision' => $revision], $admin);
+    $envelope = json_decode($download, true);
+    $inspected = is_array($envelope) ? (new BundleValidator())->inspect($envelope['manifest'], (array)$envelope['chunks'], []) : [];
+    $check('exported envelope is accepted by the core validator', $status === 200 && ($inspected['status'] ?? null) === 'complete'
+        && !$leaks($download) && !str_contains($download, 'synthetic-secret-value-xyz'));
+
+    [$status, $body] = $http('POST', '/connection', ['password' => 'wrong-synthetic-pw'] + $form, $admin);
+    [$status, $body] = $http('POST', '/connection/test', [], $admin);
+    $check('denied source login yields a stable code and no credential', $status === 422
+        && (json_decode($body, true)['error'] ?? null) === 'source_access_denied' && !$leaks($body));
+    $logFile = (string)$system->getSystemValueString('logfile', $system->getSystemValueString('datadirectory', '') . '/nextcloud.log');
+    $logReadable = is_file($logFile) && is_readable($logFile);
+    $log = $logReadable ? (string)file_get_contents($logFile, false, null, max(0, (int)filesize($logFile) - 4000000)) : '';
+    $check('the Nextcloud log is readable, so the credential scan really inspected it', $logReadable);
+    $check('no credential in the Nextcloud log', $logReadable && !$leaks($log));
+    $http('POST', '/connection', $form, $admin);
+
+    [$status, $body] = $http('POST', '/connection/remove', ['scope' => 'password'], $admin);
+    // HTTP handled the mutation in another process; refresh the CLI config cache.
+    $appConfig->clearCache(true);
+    $check('credential removal clears the secret and keeps parameters', $status === 200
+        && (json_decode($body, true)['connection']['hasPassword'] ?? null) === false
+        && $appConfig->getValueString('librefinance_akaunting', 'db_password', '', true) === '');
+    [$status, $body] = $http('POST', '/connection/test', [], $admin);
+    $check('operations are refused after credential removal', $status === 409);
+    [$status, $body] = $http('POST', '/connection/remove', ['scope' => 'all'], $admin);
+    // HTTP handled the mutation in another process; refresh the CLI config cache.
+    $appConfig->clearCache(true);
+    $check('connection removal clears everything', $status === 200 && array_key_exists('connection', json_decode($body, true) ?? [])
+        && json_decode($body, true)['connection'] === null
+        && !$appConfig->hasKey('librefinance_akaunting', 'db_host', true));
+    $check('source unchanged by the installed HTTP workflow', $fingerprint() === $beforeHttp);
+
+    // ---- Native core review, plan, apply and replay of the adapter-exported envelope ------------------------
+    // Public LibreFinance /api/spaces routes only. The envelope is the adapter's own export; nothing is hand-built.
+    // Accepting the envelope is not an import: only the explicit, confirmed apply creates destination records.
+    $failedBeforeNative = count($failed);
+    $core = static function (string $method, string $path, ?array $json, array $auth) use ($origin): array {
+        $curl = curl_init($origin . '/index.php/apps/librefinance/api' . $path);
+        curl_setopt_array($curl, [CURLOPT_CUSTOMREQUEST => $method, CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER => ['Accept: application/json', 'Content-Type: application/json', 'OCS-APIRequest: true'],
+            CURLOPT_CONNECTTIMEOUT => 10, CURLOPT_TIMEOUT => 120, CURLOPT_PROXY => '', CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_HTTPAUTH => CURLAUTH_BASIC, CURLOPT_USERPWD => $auth[0] . ':' . $auth[1]]);
+        if ($json !== null) {
+            curl_setopt($curl, CURLOPT_POSTFIELDS, json_encode($json, JSON_THROW_ON_ERROR));
+        }
+        $body = curl_exec($curl);
+        $decoded = is_string($body) ? json_decode($body, true) : null;
+        return [(int)curl_getinfo($curl, CURLINFO_RESPONSE_CODE), is_array($decoded) ? $decoded : [], is_string($body) ? $body : ''];
+    };
+    $root->exec('INSERT INTO `' . FIXTURE_PREFIX . "categories` (`id`,`company_id`,`code`,`name`,`type`,`color`,`enabled`) VALUES (10,1,'EXP','Expenses','expense','#000000',1)");
+    try {
+        // Independently seeded positive contact; the original deleted and foreign contacts remain negative controls.
+        $root->exec('INSERT INTO `' . FIXTURE_PREFIX . "contacts` (`id`,`company_id`,`type`,`name`,`email`,`tax_number`,`currency_code`,`enabled`,`created_at`,`updated_at`) VALUES (10,1,'vendor','Active Synthetic Vendor','active@example.invalid','12.345/0001-00','BRL',1,'2026-01-01 00:00:00','2026-01-02 00:00:00')");
+        // Independently seeded commercial rows (synthetic): a simple partly paid bill that every row-level proof
+        // supports (NB-30) and a bill whose tax row is non-zero (NB-31) that must stay withheld.
+        $seed = static function (string $table, array $row) use ($root): void {
+            $root->prepare('INSERT INTO `' . FIXTURE_PREFIX . $table . '` (`' . implode('`,`', array_keys($row)) . '`) VALUES ('
+                . implode(',', array_fill(0, count($row), '?')) . ')')->execute(array_values($row));
+        };
+        $stamp = ['created_at' => '2026-01-01 00:00:00', 'updated_at' => '2026-01-02 00:00:00'];
+        $document = ['company_id' => '1', 'type' => 'bill', 'status' => 'partial', 'issued_at' => '2026-03-01 00:00:00',
+            'due_at' => '2026-03-31 00:00:00', 'currency_code' => 'BRL', 'currency_rate' => '1', 'contact_id' => '10',
+            'category_id' => '10', 'parent_id' => '0'] + $stamp;
+        $seed('documents', ['id' => '30', 'document_number' => 'NB-30', 'amount' => '30.0000'] + $document);
+        $seed('documents', ['id' => '31', 'document_number' => 'NB-31', 'amount' => '5.0000', 'status' => 'received'] + $document);
+        $line = ['company_id' => '1', 'type' => 'bill', 'quantity' => '1', 'tax' => '0', 'discount_type' => 'normal',
+            'discount_rate' => '0'] + $stamp;
+        $seed('document_items', ['id' => '30', 'document_id' => '30', 'name' => 'Native line 1', 'price' => '10.0000', 'total' => '10.0000'] + $line);
+        $seed('document_items', ['id' => '31', 'document_id' => '30', 'name' => 'Native line 2', 'price' => '20.0000', 'total' => '20.0000'] + $line);
+        $seed('document_items', ['id' => '32', 'document_id' => '31', 'name' => 'Native line 3', 'price' => '5.0000', 'total' => '5.0000'] + $line);
+        foreach ([['30', '30', 'sub_total', '30.0000'], ['31', '30', 'tax', '0.0000'], ['32', '30', 'total', '30.0000'],
+            ['33', '31', 'sub_total', '5.0000'], ['34', '31', 'tax', '1.0000'], ['35', '31', 'total', '5.0000']] as [$tid, $doc, $code, $amount]) {
+            $seed('document_totals', ['id' => $tid, 'company_id' => '1', 'type' => 'bill', 'document_id' => $doc, 'code' => $code,
+                'name' => 'Synthetic ' . $code, 'amount' => $amount, 'sort_order' => '1'] + $stamp);
+        }
+        $seed('transactions', ['id' => '30', 'company_id' => '1', 'type' => 'expense', 'number' => 'T-30',
+            'paid_at' => '2026-03-05 00:00:00', 'amount' => '12.5', 'currency_code' => 'BRL', 'currency_rate' => '1',
+            'account_id' => '1', 'document_id' => '30', 'category_id' => '10', 'payment_method' => 'offline-payments.cash.1',
+            'parent_id' => '0', 'reconciled' => '0'] + $stamp);
+        // Qualified source balance and independently declared catalog prices, with original negative rows retained.
+        $seed('accounts', ['id' => '30', 'company_id' => '1', 'type' => 'bank',
+            'name' => 'Native Synthetic Bank', 'number' => 'NBANK-30', 'currency_code' => 'BRL',
+            'opening_balance' => '100.50', 'enabled' => '1'] + $stamp);
+        $seed('items', ['id' => '30', 'company_id' => '1', 'type' => 'product',
+            'name' => 'Native Synthetic Item', 'sku' => 'NITEM-30', 'sale_price' => '12.50',
+            'purchase_price' => '8.20', 'enabled' => '1'] + $stamp);
+        $seed('items', ['id' => '31', 'company_id' => '1', 'type' => 'product',
+            'name' => 'Native Ambiguous Item', 'sku' => 'NITEM-31', 'sale_price' => '0.12345',
+            'purchase_price' => '0.1', 'enabled' => '1'] + $stamp);
+        foreach ([['31', 'income', '20.00'], ['32', 'expense', '3.25']] as [$tid, $type, $amount]) {
+            $seed('transactions', ['id' => $tid, 'company_id' => '1', 'type' => $type,
+                'number' => 'T-' . $tid, 'paid_at' => '2026-03-01 00:00:00', 'amount' => $amount,
+                'currency_code' => 'BRL', 'currency_rate' => '1', 'account_id' => '30',
+                'parent_id' => '0', 'reconciled' => '0'] + $stamp);
+        }
+        $evidence = [['company' => 1, 'country' => 'BR', 'region' => '', 'currency' => 'BRL', 'precision' => 2,
+            'catalogCurrency' => 'BRL', 'catalogPrecision' => 2]];
+        [$status, $body] = $http('POST', '/connection', $form, $admin);
+        $check('administrator saves the native fixture connection without declared evidence', $status === 200 && !$leaks($body));
+        [$status, $body] = $http('POST', '/connection/preview', [], $admin);
+        $withoutRevision = (string)(json_decode($body, true)['revision'] ?? '');
+        $check('administrator previews the native fixture without declared evidence',
+            $status === 200 && $withoutRevision !== '' && !$leaks($body));
+        [$status, $withoutDownload] = $http('POST', '/connection/export', ['revision' => $withoutRevision], $admin);
+        $without = json_decode($withoutDownload, true, 8, JSON_THROW_ON_ERROR);
+        $withheld = $status === 200 && !$leaks($withoutDownload);
+        foreach (['bills', 'accounts', 'items'] as $resource) {
+            $row = array_values(array_filter($records($without, $resource, 'akaunting-test:1'),
+                static fn(array $r): bool => $r['id'] === '30'))[0] ?? [];
+            $withheld = $withheld && ($row['id'] ?? null) === '30' && !isset($row['fields']['layout']);
+        }
+        $check('real HTTP export without declared evidence withholds the positive fixture identities', $withheld);
+
+        [$status, $body] = $http('POST', '/connection', ['evidence' => $evidence, 'password' => ''] + $form, $admin);
+        $savedConnection = json_decode($body, true)['connection'] ?? [];
+        $check('administrator saves document and independent catalog evidence through the real route',
+            $status === 200 && ($savedConnection['evidence'] ?? null) === $evidence
+            && ($savedConnection['hasPassword'] ?? null) === true && !$leaks($body));
+        [$status, $body] = $http('GET', '/connection', null, $admin);
+        $stored = json_decode($body, true)['connection'] ?? [];
+        $check('administrator reloads the same persisted evidence and revision without the password',
+            $status === 200 && ($stored['evidence'] ?? null) === $evidence
+            && ($stored['revision'] ?? null) === ($savedConnection['revision'] ?? null) && !$leaks($body));
+        [$status, $body] = $http('POST', '/connection/preview', [], $admin);
+        $nativePreview = json_decode($body, true);
+        $nativeRevision = (string)($nativePreview['revision'] ?? '');
+        $check('positive HTTP preview uses the newly stored connection revision and grants no apply authority',
+            $status === 200 && $nativeRevision !== '' && $nativeRevision !== $withoutRevision
+            && $nativeRevision === ($stored['revision'] ?? null)
+            && ($nativePreview['inspection']['status'] ?? null) === 'complete'
+            && ($nativePreview['inspection']['applyAuthorized'] ?? null) === false && !$leaks($body));
+        [$status, $body] = $http('POST', '/connection/export', ['revision' => $withoutRevision], $admin);
+        $check('previous revision cannot export after evidence changes', $status === 409 && !$leaks($body));
+        [$status, $bundleJson] = $http('POST', '/connection/export', ['revision' => $nativeRevision], $admin);
+        $nativeResult = json_decode($bundleJson, true, 8, JSON_THROW_ON_ERROR);
+        $check('positive mapping uses the exact administrator download, not an in-process conversion',
+            $status === 200 && is_array($nativeResult) && isset($nativeResult['manifest'], $nativeResult['chunks'])
+            && !$leaks($bundleJson));
+        $nbBill = array_values(array_filter($records($nativeResult, 'bills', 'akaunting-test:1'),
+            static fn(array $r): bool => $r['id'] === '30'))[0] ?? [];
+        $check('adapter exports the supported bill as the pinned bill layout with exact money at the declared precision',
+            ($nbBill['fields']['layout'] ?? null) === 'librefinance.neutral.bill.v1'
+            && ($nbBill['fields']['country'] ?? null) === 'BR'
+            && array_column($nbBill['money'] ?? [], 'minor', 'role') === ['total' => '3000', 'subtotal' => '3000', 'tax' => '0', 'paid' => '1250']
+            && ($nbBill['fields']['observed']['amount'] ?? null) === '30.0000');
+        $nbTax = array_values(array_filter($records($nativeResult, 'bills', 'akaunting-test:1'),
+            static fn(array $r): bool => $r['id'] === '31'))[0] ?? [];
+        $check('adapter withholds the bill with a non-zero tax row and keeps its raw fields',
+            !array_key_exists('layout', $nbTax['fields'] ?? []) && in_array('tax_not_zero', $nbTax['fields']['qualification']['withheld'] ?? [], true)
+            && ($nbTax['fields']['observed']['document_number'] ?? null) === 'NB-31');
+        $nativeAccount = array_values(array_filter($records($nativeResult, 'accounts', 'akaunting-test:1'),
+            static fn(array $r): bool => $r['id'] === '30'))[0] ?? [];
+        $nativeItem = array_values(array_filter($records($nativeResult, 'items', 'akaunting-test:1'),
+            static fn(array $r): bool => $r['id'] === '30'))[0] ?? [];
+        $ambiguousItem = array_values(array_filter($records($nativeResult, 'items', 'akaunting-test:1'),
+            static fn(array $r): bool => $r['id'] === '31'))[0] ?? [];
+        $check('source account qualifies with exact derived balance and remains unattested',
+            ($nativeAccount['fields']['layout'] ?? null) === 'librefinance.neutral.account.v1'
+            && array_column($nativeAccount['money'] ?? [], 'minor', 'role') === ['opening_balance' => '10050', 'current_balance' => '11725']
+            && ($nativeAccount['fields']['evidence']['account']['source_attested'] ?? null) === false);
+        $check('source item qualifies with exact declared catalog prices while overprecision stays withheld',
+            ($nativeItem['fields']['layout'] ?? null) === 'librefinance.neutral.item.v1'
+            && array_column($nativeItem['money'] ?? [], 'minor', 'role') === ['unit_price' => '1250', 'sale_price' => '1250', 'purchase_price' => '820']
+            && !isset($ambiguousItem['fields']['layout'])
+            && in_array('catalog_price_ambiguous', $ambiguousItem['fields']['qualification']['withheld'] ?? [], true));
+        // Keep the original HTTP download bytes for every native core request.
+        $sourceWs = 'akaunting-test:1';
+        $digest = hash('sha256', $nativeResult['manifest']);
+        [$status, $space] = $core('POST', '/spaces', ['name' => 'Synthetic akaunting native import', 'kind' => 'organization', 'currency' => 'BRL'], $admin);
+        $spaceId = (int)($space['id'] ?? 0);
+        $check('isolated synthetic destination workspace created', $status === 201 && $spaceId > 0);
+        $base = '/spaces/' . $spaceId;
+        $req = static fn(array $extra = []): array => ['bundleJson' => $bundleJson, 'sourceWorkspaceId' => $sourceWs] + $extra;
+        [, , $journalsBefore] = $core('GET', $base . '/journals', null, $admin);
+        [$status] = $core('POST', $base . '/neutral-import/review', $req(), $admin);
+        $check('review without a verified source binding is refused', $status === 422);
+        [$status] = $core('POST', $base . '/source-bindings', $req(['sourceCompanyId' => $sourceWs,
+            'evidenceDigest' => str_repeat('0', 64), 'expectedRevision' => 0]), $admin);
+        $check('binding with a wrong manifest digest is refused', $status === 422);
+        [$status] = $core('POST', $base . '/neutral-import/review', $req(), $user);
+        $check('an outside ordinary user cannot review in a foreign workspace', $status === 404);
+        [$status] = $core('POST', $base . '/source-bindings', $req(['sourceCompanyId' => $sourceWs,
+            'evidenceDigest' => $digest, 'expectedRevision' => 0]), $admin);
+        $check('source binding confirmed with the SHA-256 of the exported manifest text', $status === 200);
+        [$status, $review] = $core('POST', $base . '/neutral-import/review', $req(), $admin);
+        $recordsReview = $review['records'] ?? [];
+        $categoryRow = $recordsReview['categories'] ?? ['verified' => 0, 'mapped' => 0, 'withheld' => 0];
+        $check('review is read-only and maps the qualified categories', $status === 200 && ($review['writes'] ?? null) === false
+            && ($review['source']['bindingVerified'] ?? null) === true && $categoryRow['mapped'] >= 1
+            && $categoryRow['mapped'] + $categoryRow['withheld'] === $categoryRow['verified']);
+        $contactRow = $recordsReview['contacts'] ?? [];
+        $check('native review maps exactly the active contact and withholds the deleted contact',
+            ($contactRow['verified'] ?? null) === 2 && ($contactRow['mapped'] ?? null) === 1
+            && ($contactRow['withheld'] ?? null) === 1);
+        $unqualified = true;
+        foreach (['invoices', 'invoice_lines'] as $resource) {
+            $row = $recordsReview[$resource] ?? ['mapped' => 0];
+            $unqualified = $unqualified && ($row['mapped'] ?? 0) === 0;
+        }
+        $check('resources lacking required evidence are withheld, never mapped', $unqualified);
+        $accountRow = $recordsReview['accounts'] ?? [];
+        $itemRow = $recordsReview['items'] ?? [];
+        $check('native review maps exactly one supported account and withholds the mismatched source currency',
+            ($accountRow['verified'] ?? null) === 2 && ($accountRow['mapped'] ?? null) === 1
+            && ($accountRow['withheld'] ?? null) === 1);
+        $check('native review maps supported catalog prices and withholds at least the overprecision row',
+            ($itemRow['verified'] ?? null) === 3 && ($itemRow['mapped'] ?? 0) >= 1
+            && ($itemRow['withheld'] ?? 0) >= 1
+            && $itemRow['mapped'] + $itemRow['withheld'] === 3);
+        $billRow = $recordsReview['bills'] ?? [];
+        $lineRow = $recordsReview['bill_lines'] ?? [];
+        $check('native review maps exactly the one proven bill and its two lines; the USD, foreign-contact and taxed bills stay withheld',
+            ($billRow['verified'] ?? null) === 4 && ($billRow['mapped'] ?? null) === 1 && ($billRow['withheld'] ?? null) === 3
+            && ($lineRow['verified'] ?? null) === 4 && ($lineRow['mapped'] ?? null) === 2 && ($lineRow['withheld'] ?? null) === 2);
+        $mappingHash = (string)($review['mappingHash'] ?? '');
+        $batchCount = count($review['batches'] ?? []);
+        $check('review offers deterministic batches and a mapping hash', $mappingHash !== '' && $batchCount >= 1);
+        $bind = static fn(int $index, array $extra = []): array => $req($extra + ['batchIndex' => $index, 'mappingHash' => $mappingHash]);
+        [$status, $plan0] = $core('POST', $base . '/neutral-import/plan', $bind(0), $admin);
+        $planHash0 = (string)($plan0['plan']['planHash'] ?? '');
+        $check('plan of the first batch is ready and writes nothing', $status === 200 && ($plan0['plan']['ready'] ?? null) === true
+            && ($plan0['plan']['writes'] ?? null) === false && $planHash0 !== '');
+        [$status] = $core('POST', $base . '/neutral-import/apply', $bind(0, ['planHash' => $planHash0, 'confirmed' => false]), $admin);
+        $check('apply without confirmation is refused', $status === 422);
+        [$status] = $core('POST', $base . '/neutral-import/apply', $bind(0, ['planHash' => $planHash0, 'confirmed' => true,
+            'mappingHash' => str_repeat('0', 64)]), $admin);
+        $check('a stale mapping hash is refused', $status === 409);
+        [$status] = $core('POST', $base . '/neutral-import/apply', $bind(0, ['planHash' => $planHash0, 'confirmed' => true]), $user);
+        $check('an ordinary outside user cannot apply', $status === 404 || $status === 403);
+        $applyAll = static function () use ($core, $base, $bind, $batchCount, $admin): array {
+            $created = 0;
+            $replayed = 0;
+            $ok = true;
+            for ($index = 0; $index < $batchCount; $index++) {
+                [$status, $plan] = $core('POST', $base . '/neutral-import/plan', $bind($index), $admin);
+                $hash = (string)($plan['plan']['planHash'] ?? '');
+                if ($status !== 200 || ($plan['plan']['ready'] ?? null) !== true || $hash === '') {
+                    $ok = false;
+                    continue;
+                }
+                $offset = 0;
+                for ($guard = 0; $guard < 1000; $guard++) {
+                    [$status, $applied] = $core('POST', $base . '/neutral-import/apply',
+                        $bind($index, ['planHash' => $hash, 'confirmed' => true, 'limit' => 100, 'offset' => $offset]), $admin);
+                    if ($status !== 200) {
+                        $ok = false;
+                        break;
+                    }
+                    $created += (int)($applied['created'] ?? 0);
+                    $replayed += (int)($applied['replayed'] ?? 0);
+                    if (($applied['complete'] ?? false) === true) {
+                        break;
+                    }
+                    $offset = (int)($applied['nextOffset'] ?? 0);
+                }
+            }
+            return [$ok, $created, $replayed];
+        };
+        [$ok, $created, ] = $applyAll();
+        $mappedTotal = 0;
+        foreach ($recordsReview as $resource => $row) {
+            // Bill lines are embedded in their bill: the destination creates one record per bill.
+            if (!in_array($resource, ['bill_lines', 'invoice_lines'], true)) {
+                $mappedTotal += (int)($row['mapped'] ?? 0);
+            }
+        }
+        $check('every dependency-ordered batch applies after explicit confirmation and creates exactly the mapped records',
+            $ok && $created >= 1 && $created === $mappedTotal);
+        [$ok, $createdAgain, $replayed] = $applyAll();
+        $check('replay is idempotent: zero duplicates, every record replayed by source identity', $ok && $createdAgain === 0
+            && $replayed === $created);
+        [$status, $destinationContacts] = $core('GET', $base . '/contacts', null, $admin);
+        $named = array_values(array_filter($destinationContacts['contacts'] ?? [],
+            static fn(array $row): bool => ($row['name'] ?? '') === 'Active Synthetic Vendor'));
+        $check('the active source contact exists exactly once in the native destination after replay',
+            $status === 200 && count($named) === 1 && ($named[0]['kind'] ?? null) === 'vendor'
+            && ($named[0]['email'] ?? null) === 'active@example.invalid'
+            && !in_array('Acme Synthetic', array_column($destinationContacts['contacts'] ?? [], 'name'), true)
+            && !in_array('Other Customer', array_column($destinationContacts['contacts'] ?? [], 'name'), true));
+        [$status, $destinationItems] = $core('GET', $base . '/items', null, $admin);
+        $namedItems = array_values(array_filter($destinationItems['items'] ?? [],
+            static fn(array $row): bool => ($row['sku'] ?? '') === 'NITEM-30'));
+        $check('qualified item exists exactly once with exact prices after native replay',
+            $status === 200 && count($namedItems) === 1 && ($namedItems[0]['unit_price_minor'] ?? null) === 1250
+            && ($namedItems[0]['sale_price_minor'] ?? null) === 1250 && ($namedItems[0]['purchase_price_minor'] ?? null) === 820
+            && !in_array('NITEM-31', array_column($destinationItems['items'] ?? [], 'sku'), true));
+        [$status, $snapshots] = $core('GET', $base . '/source-accounts?sourceCompanyId=' . rawurlencode($sourceWs)
+            . '&sourceSystem=akaunting', null, $admin);
+        $check('qualified source account is stored once as an unreconciled snapshot, never a ledger balance',
+            $status === 200 && ($snapshots['sourceSystem'] ?? null) === 'akaunting'
+            && ($snapshots['sourceCompanyId'] ?? null) === $sourceWs
+            && count($snapshots['accounts'] ?? []) === 1
+            && ($snapshots['accounts'][0]['sourceId'] ?? null) === '30'
+            && ($snapshots['accounts'][0]['openingBalanceMinor'] ?? null) === 10050
+            && ($snapshots['accounts'][0]['sourceCurrentBalanceMinor'] ?? null) === 11725
+            && ($snapshots['accounts'][0]['ledgerBalanceMinor'] ?? null) === 0
+            && ($snapshots['accounts'][0]['balanceReconciled'] ?? null) === false);
+        $allMapped = $batchCount >= 1;
+        for ($index = 0; $index < $batchCount; $index++) {
+            [$status, $replan] = $core('POST', $base . '/neutral-import/plan', $bind($index), $admin);
+            $allMapped = $allMapped && $status === 200
+                && ($replan['plan']['counts']['mapped'] ?? -1) === ($replan['plan']['total'] ?? -2);
+        }
+        $check('after apply every batch, including the proven bill, plans as already mapped (zero duplicates)', $allMapped);
+        [, , $journalsAfter] = $core('GET', $base . '/journals', null, $admin);
+        $check('the native import posted no journal entries', $journalsBefore !== '' && $journalsAfter === $journalsBefore);
+    } finally {
+        foreach (['transactions' => '30,31,32', 'accounts' => '30', 'items' => '30,31', 'document_totals' => '30,31,32,33,34,35', 'document_items' => '30,31,32',
+            'documents' => '30,31'] as $table => $ids) {
+            $root->exec('DELETE FROM `' . FIXTURE_PREFIX . $table . '` WHERE `id` IN (' . $ids . ') AND `company_id`=1');
+        }
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'contacts` WHERE `id`=10 AND `company_id`=1');
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'categories` WHERE `id`=10');
+    }
+    $check('source unchanged by the native mapping workflow', $fingerprint() === $beforeHttp);
+    $nativeExecuted = count($failed) === $failedBeforeNative;
+} catch (Throwable $e) {
+    // Class and location only: a driver message could carry connection details.
+    $failed[] = 'exception ' . get_class($e) . ' at line ' . $e->getLine();
+} finally {
+    try {
+        if ($root instanceof PDO) {
+            foreach ($fixture['drop'](FIXTURE_PREFIX) as $sql) {
+                $root->exec($sql);
+            }
+            $root->exec("DROP USER IF EXISTS '" . READER . "'@'%'");
+        }
+        Server::get(ConnectionSettings::class)->clear();
+    } catch (Throwable) {
+        $failed[] = 'cleanup';
+    }
+}
+
+if ($failed !== []) {
+    fwrite(STDERR, 'FAILED: ' . implode('; ', $failed) . "\n");
+    exit(1);
+}
+if ($nativeExecuted) {
+    // Printed only after the installed review, plan, apply and replay assertions above all passed.
+    echo "LF_AKAUNTING_NATIVE_MAPPING_PASS\n";
+}
+echo "ALL CHECKS PASSED: $passed\n";

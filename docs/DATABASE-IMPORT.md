@@ -1,0 +1,192 @@
+<!--
+SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+
+# Direct Akaunting MySQL import
+
+An administrator can generate the existing neutral bundle (`librefinance.interchange.v1`, source system
+`akaunting`) straight from an Akaunting MySQL database, without a dump, REST export or export module. The
+result is a downloadable JSON document `{manifest, chunks, artifacts}` (exact byte strings) that is supplied to
+LibreFinance core's existing import review, mapping and confirmation. This app never writes to LibreFinance and
+never writes to the source. The offline REST provider (`akaunting-3.3.2-public-rest-json`) is unchanged.
+
+## Prerequisites
+
+- A MySQL server reachable from the Nextcloud server. A private tunnel, if needed, is set up **outside**
+  Nextcloud by the administrator; the app has no SSH, URL, DSN, socket or file option, and `localhost` is
+  refused (it would select a local socket) — use an explicit address.
+- **Transport protection is enforced.** A non-loopback host must be reached over TLS with server certificate
+  verification: set the system config value `librefinance_akaunting_db_ca_file` (in `config.php`, not the
+  form) to a readable CA bundle file; the connection is refused with `source_tls_unavailable` otherwise, and
+  with `source_tls_required` if the session turns out not to be encrypted. A host in `127.0.0.0/8` is accepted
+  without TLS only as the local end of a tunnel you configure and protect yourself; the app cannot verify
+  that a tunnel exists and never automates one.
+- Saving replaces the whole connection as one revisioned sensitive record. A blank password is kept only
+  when host, port, database and username are unchanged; any other change needs the password again. The
+  preview returns the connection `revision`, and the export is refused (`revision_mismatch`) unless it
+  names the revision that was previewed. Over-long text values are never transferred (the server returns
+  only their length and SHA-256), extraction fails with `database_bundle_limit` above 8,388,608 buffered
+  bytes, and the final envelope must also fit core's 8,388,608-byte bundle limit (as stated by the pinned
+  handoff; not read from core here). `created_at`/`updated_at` must be `TIMESTAMP` columns (a `DATETIME`
+  has no stated zone and is rejected), and tables with a composite primary key are rejected.
+- **CA preflight** (before enabling a non-loopback host): the file named by `librefinance_akaunting_db_ca_file`
+  must be an absolute path readable by the web server user, contain the PEM CA that signed the MySQL server
+  certificate, and the certificate must match the host name you enter. The lab runner
+  `tests/import/mysql-integration.php` stops with `BLOCKED` (exit 2) when `LF_AKAUNTING_SOURCE_CA_FILE` is unset or
+  unreadable; in the app, **test connection** reports `source_tls_unavailable` / `source_tls_required` without
+  echoing any value. No certificate or CA is stored in this repository.
+- PHP `pdo_mysql`, MySQL 8.0 or newer, InnoDB tables (needed for the consistent snapshot). MariaDB is not
+  qualified.
+- A **dedicated SELECT-only** account:
+
+  ```sql
+  CREATE USER 'lf_reader'@'<nextcloud host>' IDENTIFIED BY '<generated secret>';
+  GRANT SELECT ON `<database>`.* TO 'lf_reader'@'<nextcloud host>';
+  ```
+
+  No other privilege is needed or wanted. The extractor additionally runs only `SELECT`, in one
+  `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY` that is always rolled back. (Narrower grants on the
+  extracted tables listed below also work; `settings` is never read.)
+- The administrator chooses the source instance ID (a stable, non-secret label such as `acme-prod`; it is part of
+  every record origin, so never change it between imports of the same source) and the authorized company IDs.
+
+## Build
+
+Run `make build` before packaging or installing from a source checkout. The
+admin asset is generated from `src/admin.js`; do not commit `js/` output.
+No JavaScript package installation or runtime Node service is required.
+
+## Configuration
+
+Administration settings → LibreFinance → *Akaunting direct MySQL import*. Fields: host, port, database,
+username, password, optional table prefix, instance ID, authorized company IDs. Values are validated field by
+field; the password is stored with `IAppConfig::setValueString(..., sensitive: true)`, is never returned by any
+route or form (leave the field empty to keep it) and is never logged. Buttons: save, **test connection**,
+**list companies** (identities only, no names or domains), **inventory source size**, preview, download bundle, **remove credential**,
+remove connection. All routes are administrator-only and require the CSRF request token.
+
+## What is read
+
+Only explicit columns, always filtered by `company_id` (companies: by `id`), with keyset paging on the primary
+key (100 rows per page), of: `accounts`, `categories`, `items`, `contacts`, `documents`, `document_items`,
+`transactions`, `taxes`, `document_totals`, `document_item_taxes`. Every value is read as text (`CAST(col AS CHAR)`).
+
+Mapping to neutral resources: `accounts`, `categories`, `items`, `contacts`, `bills`/`bill_lines` (documents of
+type `bill`), `invoices`/`invoice_lines` (type `invoice`), `other_documents`/`other_document_lines` (any other
+document type, kind `source_only`), `settlements` (from `transactions`). Record IDs are the native IDs and the
+workspace is `<instance>:<company>`, the same origin identities as the REST converter. `fields.layout`
+(pinned `NeutralRecordLayout`) and canonical fields are set **only** when required evidence is present and already
+canonical: categories (upper-case code, type `income`/`expense`, state active/archived, no unresolved parent) and
+contacts (type `customer`/`vendor`, valid optional email/tax id, no extra references). Raw evidence stays under
+`fields.observed`. Accounts and items qualify only with the source evidence described below; unsupported records
+carry `fields.qualification.withheld` reasons and stay evidence for core's review. Settlements and
+other documents have no layout. Whether core's installed mapping accepts the extra evidence keys beside the
+canonical fields is verified only by the installed lab, not offline.
+
+### Bills and invoices (declared document evidence)
+
+The source proves neither a document's legal country nor its currency precision (`contacts.country` belongs to the
+counterparty), so the administrator declares them per authorized company, one line per company in the settings
+panel: `company:COUNTRY:CURRENCY:precision[:REGION]`, e.g. `1:BR:BRL:2`. They are nonsecret, validated
+(`COUNTRY` two upper-case letters, `CURRENCY` three, precision 0–4), stored with the connection and never
+defaulted. Without a line for a company its bills, invoices and lines stay withheld
+(`country_not_in_source`).
+
+With a line, a bill or invoice and its lines are offered under the pinned layouts only when **all** of these hold
+(otherwise the whole document and its lines are withheld with named reasons in
+`fields.qualification.withheld` and the report's `withheldReasons`, and the raw columns stay in
+`fields.observed`):
+
+- active (not deleted), document currency equals the declared currency, canonical number and status (status
+  `cancelled` is not offered), valid issue and due dates, issue date not after the extraction cutoff;
+- exact total at the declared precision (no digit lost: `30.0050` at precision 2 is ambiguous), positive;
+- exactly one live `sub_total` row and one live `total` row that agree with the document amount and each other;
+  tax and discount proven zero (zero or absent rows, zero rates, no line-tax rows); any other total code withholds;
+- 1–20 live lines of quantity `1` with exact positive price, zero tax and discount, line total equal to price, and
+  prices summing to the subtotal;
+- a live, enabled counterparty of the matching type (vendor for bills, customer for invoices) that itself qualifies;
+- `paid` is the exact sum of live, plain (no transfer, split or child), same-currency payments of the matching flow
+  (`expense` for bills, `income` for invoices) linked to the document and dated within the cutoff. The display
+  status is not proof: `paid` requires paid = total and `partial` requires 0 < paid < total; paid above total
+  withholds.
+
+Facts the source cannot prove stay unproven: the destination's fiscal treatment of the declared country/region,
+tax rules for taxed documents, multi-quantity or discounted lines and foreign-currency documents are withheld, not
+guessed.
+
+### Accounts and catalog prices
+
+Accounts require a declared currency/precision matching the source account currency. Their balance snapshot is
+opening balance plus live ordinary income minus live ordinary expense, from the complete company transaction
+snapshot. Splits, transfer shapes, currency conversion, ambiguous amounts and same-day/future or invalid dates
+withhold the account. The UTC cutoff day, transaction count and hash of the contributing identities are recorded.
+The destination account code is derived from the source identity (AKA-<id>), not presumed to be a bank number.
+The snapshot is diagnostic source evidence, not independent attestation or a posted ledger balance.
+
+Catalog currency and precision are declared independently of the document currency. The settings line may append
+a catalog currency and precision after the region (an empty region is allowed), for example
+1:BR:BRL:2::BRL:2. Both are required together; absent declarations never default. A product or service with an
+explicit canonical SKU and exact nonnegative sale price uses that price as the unit price; an available purchase
+price must also be exact. Overprecision or unsupported records stay withheld. No currency conversion is applied.
+Original row values remain available for review. The installed mapping must still pass review, explicit
+confirmation, application and idempotent replay before any claim of supported migration.
+
+The three auxiliary tax and document-total resources are carried as source-only records with scoped
+references, raw values and numeric storage evidence. They do not establish canonical tax, subtotal,
+discount or payment semantics and cannot be applied as financial records on their own.
+
+Not extracted, reported as unavailable (never as empty): `item_taxes`, `transfers`, `reconciliations`, `media` (attachments), `currencies`, `settings`.
+
+## Schema qualification
+
+Observed schema (names and types only): `docs` below is summarized from the sanitized column metadata of MySQL
+9.5.0 (`akaunting-direct-mysql-schema-v1`). Before any row is read the app requires, for every extracted table
+and `companies`, each selected column with an accepted type (for example ids `int [unsigned]`, flags
+`tinyint(1)`, timestamps `timestamp`/`datetime`, money `double(15,4)`, `double(15,8)`, `double`), an `id`
+primary key and the InnoDB engine. Any difference rejects the whole extraction with
+`database_schema_mismatch` and the list of `table.column:reason` names.
+
+## Monetary precision
+
+Akaunting stores amounts as binary `DOUBLE`, so decimal intent is **not proven by the schema**. The app keeps
+the server's textual rendering of every amount under `fields.observed`, and emits a money row (scale 4, minor
+units) only when the text is a plain decimal with at most 4 fractional and 15 significant digits **and** a
+three-letter currency exists in the row or its parent document. Otherwise no money row is emitted, the value is
+listed under `fields.absent` (`ambiguous_amount` or `currency_unavailable`) and counted in
+`report.ambiguityCount`. Item prices have no currency in the row and are therefore preserved as text only.
+Non-money numbers (quantity, rates) are preserved as text. Timestamps use a UTC session; `datetime` columns
+(issue/due/paid dates) are preserved as raw text because their zone is not recorded.
+
+## Limits and honesty
+
+Inventory source size reads the selected companies in pages of at most 100 rows within one consistent
+read-only transaction, keeping only counters. It has no whole-source row or byte cap and returns counts by
+company/table, total selected records, transferred value bytes and cutoff, without record values or apply
+authorization. It reports `exceeds_input_limits` when the source is definitely too large for a single
+legacy bundle, otherwise `requires_preview` (the encoded bundle can be larger than the input values).
+A failed/interrupted scan returns no completed inventory. Connection and request timeouts still apply.
+
+Over-long (>4096 bytes) or non-UTF-8 text is omitted with its length and SHA-256, never truncated. Dangling or
+cross-company references are not linked (`unresolved_reference`). The existing single-envelope collector and
+core v1 import transport still reject oversized bundles instead of truncating. The core validator caps each
+bundle at 10,000 records, 256 chunks and 16 MiB, and the import API caps the JSON envelope at 8 MiB.
+The new streaming reader does not remove those transport limits. Do not label pages as complete collections:
+full large-source import requires staged conversion and cross-page reference verification in core. Inventory
+is not financial equivalence, and `requires_preview` is not a guarantee that the envelope fits.
+`complete` means complete relative to the declared resources above; the bundle is never attested and never
+authorizes an apply.
+
+## Tests
+
+- PHPUnit (offline, no Nextcloud, no MySQL): `tests/php/Unit/Import/Database/*`,
+  `tests/php/Unit/Import/Interchange/AkauntingDatabaseBundleConverterTest.php`.
+- Installed lab, synthetic MySQL fixture service and synthetic actors: `php tests/import/mysql-integration.php`
+  (see the header of that file for the required environment) and `php tests/integration.php enabled|disabled`.
+
+## Known gaps
+
+- The LibreFinance settings section ID (`librefinance`) and the way core's import UI accepts a bundle file are
+  not visible in the pinned public handoff and are unverified here.
+- Taxes, document totals, transfers, reconciliations and attachments are not extracted.
+- Only a MySQL 8 server with InnoDB is qualified.

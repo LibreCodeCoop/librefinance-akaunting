@@ -1,0 +1,782 @@
+<?php
+/**
+ * SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+declare(strict_types=1);
+
+namespace OCA\LibreFinanceAkaunting\Tests\Unit\Import\Interchange;
+
+use DomainException;
+use OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema;
+use OCA\LibreFinanceAkaunting\Import\Interchange\AkauntingDatabaseBundleConverter;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+
+final class AkauntingDatabaseBundleConverterTest extends TestCase {
+    private const CUTOFF = '2026-12-02T23:23:01Z';
+
+    /** @return array<string,?string> */
+    private static function row(string $table, array $values): array {
+        $row = [];
+        foreach (array_keys(DatabaseSchema::tables()[$table]['columns']) as $column) {
+            $row[$column] = null;
+        }
+        if (array_key_exists('enabled', $row)) {
+            $row['enabled'] = '1';
+        }
+        $row['company_id'] = '1';
+        return $values + $row;
+    }
+
+    /** @return array<string,mixed> */
+    private static function extraction(array $companies): array {
+        $full = [];
+        foreach ($companies as $company => $tables) {
+            foreach (DatabaseSchema::order() as $table) {
+                $full[$company][$table] = $tables[$table] ?? [];
+            }
+        }
+        return ['cutoff' => self::CUTOFF, 'companies' => $full,
+            'storage' => ['documents.amount' => 'double(15,4)', 'document_items.price' => 'double(15,4)'],
+            'unavailable' => DatabaseSchema::UNAVAILABLE];
+    }
+
+    /** @return list<array<string,mixed>> */
+    private static function records(array $result, string $resource, string $workspace = 'synthetic-alpha:1'): array {
+        $out = [];
+        foreach (json_decode($result['manifest'], true)['chunks'] as $d) {
+            if ($d['resource'] === $resource && $d['workspaceId'] === $workspace) {
+                $out = array_merge($out, json_decode($result['chunks'][$d['id']], true)['records']);
+            }
+        }
+        return $out;
+    }
+
+    private static function sample(string $amount = '10.1'): array {
+        return self::extraction([1 => [
+            'accounts' => [self::row('accounts', ['id' => '1', 'name' => 'Cash', 'currency_code' => 'USD',
+                'opening_balance' => '5', 'created_at' => '2026-01-01 00:00:00', 'updated_at' => '2026-01-02 00:00:00'])],
+            'categories' => [self::row('categories', ['id' => '1', 'name' => 'Sales', 'type' => 'income']),
+                self::row('categories', ['id' => '2', 'name' => 'Sub', 'type' => 'income', 'parent_id' => '1',
+                    'enabled' => '0'])],
+            'contacts' => [self::row('contacts', ['id' => '1', 'name' => 'Acme', 'deleted_at' => '2026-02-01 00:00:00'])],
+            'documents' => [self::row('documents', ['id' => '1', 'type' => 'bill', 'document_number' => 'B-1',
+                'amount' => $amount, 'currency_code' => 'USD', 'contact_id' => '1', 'category_id' => '1',
+                'issued_at' => '2026-03-01 00:00:00'])],
+            'document_items' => [self::row('document_items', ['id' => '1', 'document_id' => '1', 'name' => 'Line',
+                'price' => '10.1', 'total' => '10.1'])],
+            'transactions' => [self::row('transactions', ['id' => '1', 'type' => 'expense', 'amount' => '10.1',
+                'currency_code' => 'USD', 'account_id' => '1', 'document_id' => '1'])],
+        ]]);
+    }
+
+    public function testConvertsSupportedResourcesWithStableOriginsAndExactMoney(): void {
+        $result = (new AkauntingDatabaseBundleConverter())->convert(self::sample(), 'synthetic-alpha');
+        $this->assertSame('complete', $result['inspection']['status']);
+        $this->assertFalse($result['inspection']['applyAuthorized']);
+        $this->assertFalse($result['inspection']['sourceAttested']);
+        $this->assertSame(7, $result['report']['records']);
+        $bill = self::records($result, 'bills')[0];
+        $this->assertSame('1', $bill['id']);
+        $this->assertSame([['role' => 'amount', 'minor' => '101000', 'currency' => 'USD', 'scale' => 4]], $bill['money']);
+        $this->assertSame('10.1', $bill['fields']['observed']['amount']);
+        $this->assertSame('double(15,4)', $bill['fields']['evidence']['numeric_storage']['amount']);
+        $this->assertSame('commercial_document', $bill['kind']);
+        $line = self::records($result, 'bill_lines')[0];
+        $this->assertSame('USD', $line['money'][0]['currency']);
+        $this->assertContains(['workspaceId' => 'synthetic-alpha:1', 'resource' => 'bills', 'id' => '1',
+            'role' => 'document', 'type' => 'parent'], $line['references']);
+        $settlement = self::records($result, 'settlements')[0];
+        $this->assertSame('settlement', $settlement['kind']);
+        $states = array_column(self::records($result, 'categories'), 'state', 'id');
+        $this->assertSame(['1' => 'active', '2' => 'archived'], $states);
+        $this->assertSame('deleted', self::records($result, 'contacts')[0]['state']);
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+    }
+
+    public function testAmbiguousFloatRenderingIsNotEmittedAsMoney(): void {
+        $result = (new AkauntingDatabaseBundleConverter())->convert(self::sample('0.30000000000000004'), 'synthetic-alpha');
+        $bill = self::records($result, 'bills')[0];
+        $this->assertSame([], $bill['money']);
+        $this->assertSame('ambiguous_amount', $bill['fields']['absent']['amount']);
+        $this->assertSame('0.30000000000000004', $bill['fields']['observed']['amount']);
+        $this->assertSame(1, $result['report']['ambiguityCount']);
+        $this->assertSame('amount', $result['report']['ambiguities'][0]['column']);
+        foreach (['1e-5', '12345678901.12345', '1,5', ' 1'] as $text) {
+            $r = (new AkauntingDatabaseBundleConverter())->convert(self::sample($text), 'synthetic-alpha');
+            $this->assertSame([], self::records($r, 'bills')[0]['money'], $text);
+        }
+        $r = (new AkauntingDatabaseBundleConverter())->convert(self::sample('-0.0000'), 'synthetic-alpha');
+        $this->assertSame('0', self::records($r, 'bills')[0]['money'][0]['minor']);
+    }
+
+    public function testRepeatableAndCompanyScopedWorkspaces(): void {
+        $a = (new AkauntingDatabaseBundleConverter())->convert(self::sample(), 'synthetic-alpha');
+        $b = (new AkauntingDatabaseBundleConverter())->convert(self::sample(), 'synthetic-alpha');
+        $this->assertSame($a['manifest'], $b['manifest']);
+        $this->assertSame($a['chunks'], $b['chunks']);
+        $this->assertSame(['synthetic-alpha:1'], array_column(json_decode($a['manifest'], true)['workspaces'], 'id'));
+        $other = (new AkauntingDatabaseBundleConverter())->convert(self::sample(), 'synthetic-beta');
+        $this->assertNotSame($a['manifest'], $other['manifest']);
+    }
+
+    public function testDanglingAndCrossCompanyReferencesAreReportedNotLinked(): void {
+        $x = self::sample();
+        $x['companies'][1]['documents'][0]['contact_id'] = '99';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha');
+        $bill = self::records($result, 'bills')[0];
+        $this->assertSame('unresolved_reference', $bill['fields']['absent']['contact_id']);
+        $this->assertSame('99', $bill['fields']['observed']['contact_id']);
+        $this->assertSame(1, $result['report']['unresolvedReferences']);
+    }
+
+    public function testOversizeTextIsOmittedWithDigestNotTruncated(): void {
+        $x = self::sample();
+        $long = str_repeat('a', 5000);
+        $x['companies'][1]['documents'][0]['notes'] = $long;
+        $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha'), 'bills')[0];
+        $this->assertArrayNotHasKey('notes', $bill['fields']['observed']);
+        $this->assertSame('omitted_length_5000_sha256_' . hash('sha256', $long), $bill['fields']['absent']['notes']);
+    }
+
+    public function testServerOmissionMarkerIsReportedWithLengthAndDigest(): void {
+        $x = self::sample();
+        $digest = hash('sha256', 'synthetic');
+        $x['companies'][1]['documents'][0]['notes'] = "\0lfa-omitted:5000000:" . $digest;
+        $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha'), 'bills')[0];
+        $this->assertArrayNotHasKey('notes', $bill['fields']['observed']);
+        $this->assertSame('omitted_length_5000000_sha256_' . $digest, $bill['fields']['absent']['notes']);
+    }
+
+    /** @return array<string,mixed> */
+    private static function quoteHeavy(int $count): array {
+        $x = self::sample();
+        $rows = [];
+        for ($i = 1; $i <= $count; $i++) {
+            // Quotes are escaped once in a chunk and again inside the envelope string: the envelope roughly
+            // doubles while the raw chunk bytes stay below the limit.
+            $rows[] = self::row('contacts', ['id' => (string)$i, 'name' => 'C', 'address' => str_repeat('"', 4000)]);
+        }
+        $x['companies'][1]['contacts'] = $rows;
+        return $x;
+    }
+
+    public function testEnvelopeOverCoreLimitFailsWithBundleLimitEvenWhenChunksFit(): void {
+        $limit = AkauntingDatabaseBundleConverter::MAX_ENVELOPE_BYTES;
+        $small = (new AkauntingDatabaseBundleConverter())->convert(self::quoteHeavy(300), 'synthetic-alpha');
+        $chunkBytes = array_sum(array_map('strlen', $small['chunks']));
+        $envelopeBytes = strlen(AkauntingDatabaseBundleConverter::envelope($small));
+        // At 700 rows the summed chunk bytes stay under the limit but the envelope exceeds it, so only the
+        // envelope guard (not the chunk accumulation check) can reject the bundle.
+        $this->assertLessThan($limit, (int)($chunkBytes / 300 * 700));
+        $this->assertGreaterThan($limit, (int)($envelopeBytes / 300 * 700));
+        $this->expectExceptionMessage('database_bundle_limit');
+        (new AkauntingDatabaseBundleConverter())->convert(self::quoteHeavy(700), 'synthetic-alpha');
+    }
+
+    public function testShortValueResemblingTheMarkerStaysObservedWhenEscapedByTheExtractor(): void {
+        $x = self::sample();
+        $lookalike = "\0lfa-omitted:5000:" . str_repeat('a', 64);
+        $x['companies'][1]['documents'][0]['notes'] = DatabaseSchema::LITERAL_MARKER . $lookalike;
+        $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha'), 'bills')[0];
+        $this->assertSame($lookalike, $bill['fields']['observed']['notes']);
+        $this->assertArrayNotHasKey('notes', $bill['fields']['absent']);
+    }
+
+    public function testInvalidTimestampsAreUnqualifiedNotInvented(): void {
+        $x = self::sample();
+        $x['companies'][1]['accounts'][0]['created_at'] = '0000-00-00 00:00:00';
+        $x['companies'][1]['accounts'][0]['updated_at'] = '2099-01-01 00:00:00';
+        $account = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha'), 'accounts')[0];
+        $this->assertNull($account['createdAt']);
+        $this->assertNull($account['updatedAt']);
+        $this->assertSame('timestamp_unqualified', $account['fields']['absent']['created_at']);
+    }
+
+    public function testEmptyResourcesAreDeclaredEmptyNeverUnavailable(): void {
+        $result = (new AkauntingDatabaseBundleConverter())->convert(self::sample(), 'synthetic-alpha');
+        $declared = array_column(json_decode($result['manifest'], true)['workspaces'][0]['resources'], 'status', 'resource');
+        $this->assertSame('empty', $declared['invoices']);
+        $this->assertSame('complete', $declared['bills']);
+        $this->assertContains('item_taxes', $result['report']['unavailable']);
+        $this->assertArrayNotHasKey('item_taxes', $declared);
+        $this->assertSame('empty', $declared['taxes']);
+        $this->assertSame('empty', $declared['document_totals']);
+        $this->assertSame('empty', $declared['document_item_taxes']);
+    }
+
+    public function testTransferLegsSplitsAndChildrenAreSourceOnlyWithoutMoney(): void {
+        $x = self::sample();
+        $base = ['currency_code' => 'USD', 'account_id' => '1', 'amount' => '100.0000'];
+        $x['companies'][1]['transactions'] = [
+            self::row('transactions', ['id' => '1', 'type' => 'expense', 'parent_id' => '0'] + $base),
+            self::row('transactions', ['id' => '2', 'type' => 'income-transfer', 'parent_id' => '0'] + $base),
+            self::row('transactions', ['id' => '3', 'type' => 'expense-transfer', 'parent_id' => '0'] + $base),
+            self::row('transactions', ['id' => '4', 'type' => 'income', 'parent_id' => '0', 'split_id' => '1'] + $base),
+            self::row('transactions', ['id' => '5', 'type' => 'income', 'parent_id' => '1'] + $base),
+            self::row('transactions', ['id' => '6', 'type' => 'unknown-type', 'parent_id' => '0'] + $base),
+        ];
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha');
+        $byId = array_column(self::records($result, 'settlements'), null, 'id');
+        $this->assertSame('settlement', $byId['1']['kind']);
+        $this->assertSame('1000000', $byId['1']['money'][0]['minor']);
+        foreach (['2', '3', '4', '5', '6'] as $id) {
+            $this->assertSame('source_only', $byId[$id]['kind'], $id);
+            $this->assertSame([], $byId[$id]['money'], $id);
+            $this->assertSame('100.0000', $byId[$id]['fields']['observed']['amount'], $id);
+        }
+        $this->assertSame('unsupported_transfer_leg', $byId['2']['fields']['absent']['amount']);
+        $this->assertSame('unsupported_split_or_child', $byId['4']['fields']['absent']['amount']);
+        $this->assertSame('unsupported_transaction_type', $byId['6']['fields']['absent']['amount']);
+        $this->assertSame(5, $result['report']['ambiguityCount']);
+        $this->assertSame('complete', $result['inspection']['status']);
+    }
+
+    public function testCategoryAndContactWithRequiredEvidenceCarryCanonicalLayoutAndRawEvidence(): void {
+        $x = self::sample();
+        $x['companies'][1]['categories'] = [
+            self::row('categories', ['id' => '1', 'code' => 'EXP', 'name' => 'Expenses', 'type' => 'expense']),
+            self::row('categories', ['id' => '2', 'code' => 'exp', 'name' => 'Lower', 'type' => 'expense']),
+            self::row('categories', ['id' => '3', 'code' => 'ITM', 'name' => 'Item', 'type' => 'item']),
+            self::row('categories', ['id' => '4', 'code' => 'SUB', 'name' => 'Child', 'type' => 'expense', 'parent_id' => '1']),
+            self::row('categories', ['id' => '5', 'code' => 'ORP', 'name' => 'Orphan', 'type' => 'expense', 'parent_id' => '99']),
+        ];
+        $x['companies'][1]['contacts'] = [
+            self::row('contacts', ['id' => '1', 'name' => 'Acme', 'type' => 'vendor', 'email' => 'a@example.test',
+                'tax_number' => '12.345/0001-00']),
+            self::row('contacts', ['id' => '2', 'name' => 'Emp', 'type' => 'employee']),
+            self::row('contacts', ['id' => '3', 'name' => 'Bad', 'type' => 'customer', 'email' => 'not-an-email']),
+        ];
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha');
+        $this->assertSame('complete', $result['inspection']['status']);
+        $cat = array_column(self::records($result, 'categories'), null, 'id');
+        $this->assertSame('librefinance.neutral.category.v1', $cat['1']['fields']['layout']);
+        $this->assertSame(['EXP', 'Expenses', 'expense'],
+            [$cat['1']['fields']['code'], $cat['1']['fields']['name'], $cat['1']['fields']['category_kind']]);
+        $this->assertSame('EXP', $cat['1']['fields']['observed']['code']);
+        $this->assertSame('1', $cat['4']['references'][0]['id']);
+        $this->assertArrayHasKey('layout', $cat['4']['fields']);
+        foreach (['2', '3', '5'] as $id) {
+            $this->assertArrayNotHasKey('layout', $cat[$id]['fields'], $id);
+            $this->assertNull($cat[$id]['fields']['qualification']['layout']);
+        }
+        $contact = array_column(self::records($result, 'contacts'), null, 'id');
+        $this->assertSame('vendor', $contact['1']['fields']['contact_kind']);
+        $this->assertSame('12.345/0001-00', $contact['1']['fields']['tax_id']);
+        $this->assertArrayNotHasKey('layout', $contact['2']['fields']);
+        $this->assertArrayNotHasKey('layout', $contact['3']['fields']);
+        $this->assertSame(2, $result['report']['qualified']['categories']);
+    }
+
+    public function testAccountsItemsAndBillsStayWithheldWithoutManufacturedEvidence(): void {
+        $result = (new AkauntingDatabaseBundleConverter())->convert(self::sample(), 'synthetic-alpha');
+        foreach (['accounts', 'bills', 'bill_lines'] as $resource) {
+            $record = self::records($result, $resource)[0];
+            $this->assertArrayNotHasKey('layout', $record['fields'], $resource);
+            $this->assertNotEmpty($record['fields']['qualification']['withheld'], $resource);
+        }
+        $this->assertSame(0, $result['report']['qualified']['accounts']);
+    }
+
+    public function testBillReasonsUseExactAuxiliaryEvidenceAndStayWithheldWithoutCountryOrPaid(): void {
+        $x = self::sample();
+        $x['companies'][1]['contacts'] = [self::row('contacts', ['id' => '1', 'name' => 'Acme', 'type' => 'vendor'])];
+        $x['companies'][1]['document_totals'] = [
+            self::row('document_totals', ['id' => '1', 'type' => 'bill', 'document_id' => '1', 'code' => 'sub_total', 'amount' => '10.1']),
+            self::row('document_totals', ['id' => '2', 'type' => 'bill', 'document_id' => '1', 'code' => 'tax', 'amount' => '0.30000000000000004']),
+        ];
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha');
+        $bill = self::records($result, 'bills')[0];
+        $withheld = $bill['fields']['qualification']['withheld'];
+        $this->assertNotContains('subtotal_not_in_source', $withheld);
+        $this->assertNotContains('subtotal_ambiguous', $withheld);
+        $this->assertContains('tax_ambiguous', $withheld);
+        $this->assertNotContains('supplier_unproven', $withheld);
+        $this->assertContains('country_not_in_source', $withheld);
+        $this->assertContains('paid_not_proven', $withheld);
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertSame('0.30000000000000004', self::records($result, 'document_totals')[1]['fields']['observed']['amount']);
+    }
+
+    public function testLineTaxOfAnotherDocumentIsNotLinkedToTheLine(): void {
+        $x = self::sample();
+        $x['companies'][1]['documents'][] = self::row('documents', ['id' => '2', 'type' => 'bill',
+            'document_number' => 'B-2', 'currency_code' => 'USD', 'contact_id' => '1', 'category_id' => '1']);
+        $x['companies'][1]['taxes'] = [self::row('taxes', ['id' => '1', 'name' => 'T', 'rate' => '5', 'type' => 'normal'])];
+        $x['companies'][1]['document_item_taxes'] = [
+            self::row('document_item_taxes', ['id' => '1', 'type' => 'bill', 'document_id' => '1', 'document_item_id' => '1',
+                'tax_id' => '1', 'name' => 'T', 'rate' => '5', 'amount' => '0.5']),
+            self::row('document_item_taxes', ['id' => '2', 'type' => 'bill', 'document_id' => '2', 'document_item_id' => '1',
+                'tax_id' => '1', 'name' => 'T', 'rate' => '5', 'amount' => '0.5']),
+        ];
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha');
+        $byId = array_column(self::records($result, 'document_item_taxes'), null, 'id');
+        $this->assertContains('document_item', array_column($byId['1']['references'], 'role'));
+        $this->assertNotContains('document_item', array_column($byId['2']['references'], 'role'));
+        $this->assertNotContains('document', array_column($byId['2']['references'], 'role'));
+        $this->assertSame('document_mismatch', $byId['2']['fields']['absent']['document_item_id']);
+        $this->assertSame('2', $byId['2']['fields']['observed']['document_id']);
+    }
+
+    public function testInvalidStateAndInstanceFailClosedWithoutValues(): void {
+        $x = self::sample();
+        $x['companies'][1]['accounts'][0]['enabled'] = '2';
+        try {
+            (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha');
+            $this->fail('state accepted');
+        } catch (DomainException $e) {
+            $this->assertSame('database_invalid_state', $e->getMessage());
+        }
+        $this->expectExceptionMessage('database_invalid_instance');
+        (new AkauntingDatabaseBundleConverter())->convert(self::sample(), 'bad:instance');
+    }
+
+    /** @return list<array{company:int,country:string,region:string,currency:string,precision:int}> */
+    private static function evidence(array $override = []): array {
+        return [$override + ['company' => 1, 'country' => 'BR', 'region' => '', 'currency' => 'USD', 'precision' => 2]];
+    }
+
+    /** A simple partly paid bill with every row-level proof the positive path needs (synthetic values). */
+    private static function positive(string $kind = 'bill'): array {
+        $x = self::sample();
+        $partner = $kind === 'bill' ? 'vendor' : 'customer';
+        $flow = $kind === 'bill' ? 'expense' : 'income';
+        $x['companies'][1]['contacts'] = [self::row('contacts', ['id' => '1', 'name' => 'Acme', 'type' => $partner])];
+        $x['companies'][1]['documents'] = [self::row('documents', ['id' => '1', 'type' => $kind,
+            'document_number' => 'DOC-1', 'status' => 'partial', 'issued_at' => '2026-03-01 00:00:00',
+            'due_at' => '2026-03-31 00:00:00', 'amount' => '30.0000', 'currency_code' => 'USD',
+            'contact_id' => '1', 'category_id' => '1'])];
+        $line = ['type' => $kind . '-item', 'document_id' => '1', 'quantity' => '1', 'tax' => '0.0000',
+            'discount_rate' => '0.0000', 'discount_type' => 'normal'];
+        $x['companies'][1]['document_items'] = [
+            self::row('document_items', ['id' => '1', 'name' => 'Line 1', 'price' => '10.0000', 'total' => '10.0000'] + $line),
+            self::row('document_items', ['id' => '2', 'name' => 'Line 2', 'price' => '20.0000', 'total' => '20.0000'] + $line),
+        ];
+        $x['companies'][1]['document_totals'] = [
+            self::row('document_totals', ['id' => '1', 'type' => $kind, 'document_id' => '1', 'code' => 'sub_total', 'amount' => '30.0000']),
+            self::row('document_totals', ['id' => '2', 'type' => $kind, 'document_id' => '1', 'code' => 'tax', 'amount' => '0.0000']),
+            self::row('document_totals', ['id' => '3', 'type' => $kind, 'document_id' => '1', 'code' => 'total', 'amount' => '30.0000']),
+        ];
+        $x['companies'][1]['transactions'] = [
+            self::row('transactions', ['id' => '1', 'type' => $flow, 'amount' => '12.5000', 'currency_code' => 'USD',
+                'account_id' => '1', 'document_id' => '1', 'paid_at' => '2026-03-05 00:00:00', 'parent_id' => '0']),
+            // A deleted payment in another currency is not part of the proven paid amount.
+            self::row('transactions', ['id' => '2', 'type' => $flow, 'amount' => '99.0000', 'currency_code' => 'EUR',
+                'account_id' => '1', 'document_id' => '1', 'paid_at' => '2026-03-06 00:00:00', 'parent_id' => '0',
+                'deleted_at' => '2026-03-07 00:00:00']),
+        ];
+        return $x;
+    }
+
+    public function testSimpleBillIsQualifiedWithDeclaredEvidenceAndProvenPaidAmount(): void {
+        $result = (new AkauntingDatabaseBundleConverter())->convert(self::positive(), 'synthetic-alpha', self::evidence());
+        $this->assertSame('complete', $result['inspection']['status']);
+        $bill = self::records($result, 'bills')[0];
+        $this->assertSame('librefinance.neutral.bill.v1', $bill['fields']['layout']);
+        $this->assertSame(['DOC-1', '2026-03-01', '2026-03-31', 'partial', 'BR'],
+            [$bill['fields']['number'], $bill['fields']['issue_on'], $bill['fields']['due_on'],
+                $bill['fields']['status'], $bill['fields']['country']]);
+        $this->assertArrayNotHasKey('region', $bill['fields']);
+        $this->assertSame([['role' => 'total', 'minor' => '3000', 'currency' => 'USD', 'scale' => 2],
+            ['role' => 'subtotal', 'minor' => '3000', 'currency' => 'USD', 'scale' => 2],
+            ['role' => 'tax', 'minor' => '0', 'currency' => 'USD', 'scale' => 2],
+            ['role' => 'paid', 'minor' => '1250', 'currency' => 'USD', 'scale' => 2]], $bill['money']);
+        $this->assertSame([['workspaceId' => 'synthetic-alpha:1', 'resource' => 'contacts', 'id' => '1',
+            'role' => 'supplier', 'type' => 'reference']], $bill['references']);
+        $this->assertSame('30.0000', $bill['fields']['observed']['amount']);
+        $this->assertSame('administrator_declared', $bill['fields']['evidence']['document']['jurisdiction']);
+        $this->assertSame(['1'], $bill['fields']['evidence']['document']['payments']);
+        $lines = self::records($result, 'bill_lines');
+        $this->assertCount(2, $lines);
+        $this->assertSame('librefinance.neutral.bill_line.v1', $lines[0]['fields']['layout']);
+        $this->assertSame('1', $lines[0]['fields']['quantity']);
+        $this->assertSame('none', $lines[0]['fields']['tax_evidence']);
+        $this->assertSame('Line 1', $lines[0]['fields']['description']);
+        $this->assertSame([['role' => 'unit_price', 'minor' => '1000', 'currency' => 'USD', 'scale' => 2],
+            ['role' => 'discount', 'minor' => '0', 'currency' => 'USD', 'scale' => 2]], $lines[0]['money']);
+        $this->assertSame([['workspaceId' => 'synthetic-alpha:1', 'resource' => 'bills', 'id' => '1',
+            'role' => 'bill', 'type' => 'parent']], $lines[0]['references']);
+        $this->assertSame(1, $result['report']['qualified']['bills']);
+        $this->assertSame(2, $result['report']['qualified']['bill_lines']);
+        $this->assertFalse($result['inspection']['applyAuthorized']);
+        $again = (new AkauntingDatabaseBundleConverter())->convert(self::positive(), 'synthetic-alpha', self::evidence());
+        $this->assertSame($result['manifest'], $again['manifest']);
+    }
+
+    public function testSimpleInvoiceUsesTheCustomerRoleAndRegion(): void {
+        $result = (new AkauntingDatabaseBundleConverter())->convert(self::positive('invoice'), 'synthetic-alpha',
+            self::evidence(['region' => 'SP']));
+        $invoice = self::records($result, 'invoices')[0];
+        $this->assertSame('librefinance.neutral.invoice.v1', $invoice['fields']['layout']);
+        $this->assertSame('SP', $invoice['fields']['region']);
+        $this->assertSame('customer', $invoice['references'][0]['role']);
+        $this->assertSame('invoice', self::records($result, 'invoice_lines')[0]['references'][0]['role']);
+    }
+
+    public function testCommercialLayoutsQualifyInTheCoreValidator(): void {
+        foreach (['bill', 'invoice'] as $kind) {
+            $result = (new AkauntingDatabaseBundleConverter())->convert(self::positive($kind),
+                'synthetic-alpha', self::evidence());
+            $manifest = json_decode($result['manifest'], true, 512, JSON_THROW_ON_ERROR);
+            $resources = [];
+            foreach ($manifest['workspaces'] as $workspace) {
+                foreach ($workspace['resources'] as $resource) {
+                    $resources[$workspace['id'] . '/' . $resource['resource']] = $resource['status'];
+                }
+            }
+            $entries = [];
+            foreach ($manifest['chunks'] as $chunk) {
+                $scope = $chunk['workspaceId'] . '/' . $chunk['resource'];
+                foreach (json_decode($result['chunks'][$chunk['id']], true, 512, JSON_THROW_ON_ERROR)['records'] as $record) {
+                    $entries[$scope . '/' . $record['id']] = [
+                        'workspaceId' => $chunk['workspaceId'], 'resource' => $chunk['resource'],
+                        'id' => $record['id'], 'version' => $record['version'],
+                        'sha256' => hash('sha256', json_encode($record, JSON_THROW_ON_ERROR)),
+                        'state' => $record['state'], 'record' => $record,
+                    ];
+                }
+            }
+            $validator = new \OCA\LibreFinance\Import\Interchange\NeutralRecordLayoutValidator();
+            $qualified = $validator->qualify($entries, $resources, []);
+            $documents = array_values(array_filter($qualified['items'],
+                static fn(array $item): bool => $item['resource'] === $kind . 's'));
+            $lines = array_values(array_filter($qualified['items'],
+                static fn(array $item): bool => $item['resource'] === $kind . '_lines'));
+            $this->assertCount(1, $documents);
+            $this->assertCount(2, $lines);
+            $this->assertTrue($documents[0]['qualified'], json_encode($documents[0]['reasons'], JSON_THROW_ON_ERROR));
+            foreach ($lines as $line) {
+                $this->assertTrue($line['qualified'], json_encode($line['reasons'], JSON_THROW_ON_ERROR));
+                $this->assertSame('1', $line['values']['quantity']);
+            }
+            // The versioned contract must reject a JSON integer, not silently coerce it.
+            $badKey = $lines[0]['key'];
+            $entries[$badKey]['record']['fields']['quantity'] = 1;
+            $rejected = array_column($validator->qualify($entries, $resources, [])['items'], null, 'key');
+            $this->assertContains('field_invalid:quantity', $rejected[$badKey]['reasons']);
+            $this->assertContains('line_unqualified', $rejected[$documents[0]['key']]['reasons']);
+        }
+    }
+
+    private static function masterData(): array {
+        return self::extraction([1 => [
+            'accounts' => [self::row('accounts', ['id' => '1', 'type' => 'bank', 'name' => 'Bank',
+                'number' => 'A-1', 'currency_code' => 'USD', 'opening_balance' => '100.50'])],
+            'items' => [self::row('items', ['id' => '1', 'type' => 'product', 'name' => 'Widget',
+                'sku' => 'CAT-1', 'sale_price' => '12.50', 'purchase_price' => '8.20'])],
+            'transactions' => [
+                self::row('transactions', ['id' => '1', 'type' => 'income', 'account_id' => '1',
+                    'currency_code' => 'USD', 'currency_rate' => '1', 'amount' => '20.00',
+                    'paid_at' => '2026-01-01 00:00:00']),
+                self::row('transactions', ['id' => '2', 'type' => 'expense', 'account_id' => '1',
+                    'currency_code' => 'USD', 'currency_rate' => '1', 'amount' => '3.25',
+                    'paid_at' => '2026-01-02 00:00:00']),
+            ],
+        ]]);
+    }
+
+    public function testAccountAndCatalogHaveIndependentExactPositiveLayouts(): void {
+        $x = self::masterData();
+        $ev = self::evidence(['catalogCurrency' => 'EUR', 'catalogPrecision' => 2]);
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', $ev);
+        $account = self::records($result, 'accounts')[0];
+        $item = self::records($result, 'items')[0];
+        $this->assertSame('librefinance.neutral.account.v1', $account['fields']['layout']);
+        $this->assertSame('AKA-1', $account['fields']['code']);
+        $this->assertSame(substr(self::CUTOFF, 0, 10), $account['fields']['balance_as_of']);
+        $this->assertSame(['opening_balance' => '10050', 'current_balance' => '11725'], array_column($account['money'], 'minor', 'role'));
+        $this->assertFalse($account['fields']['evidence']['account']['source_attested']);
+        $this->assertSame(2, $account['fields']['evidence']['account']['transaction_count']);
+        $this->assertSame(hash('sha256', json_encode(['1', '2'], JSON_THROW_ON_ERROR)), $account['fields']['evidence']['account']['transaction_ids_sha256']);
+        $this->assertSame('librefinance.neutral.item.v1', $item['fields']['layout']);
+        $this->assertSame(['unit_price' => '1250', 'sale_price' => '1250', 'purchase_price' => '820'],
+            array_column($item['money'], 'minor', 'role'));
+        $this->assertSame(['EUR', 'EUR', 'EUR'], array_column($item['money'], 'currency'));
+        $this->assertSame($result['chunks'], (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', $ev)['chunks']);
+        $entries = [];
+        $resources = [];
+        foreach (['accounts' => $account, 'items' => $item] as $resource => $record) {
+            $key = 'synthetic-alpha:1/' . $resource;
+            $resources[$key] = 'complete';
+            $entries[$key . '/1'] = ['workspaceId' => 'synthetic-alpha:1', 'resource' => $resource, 'id' => '1',
+                'version' => $record['version'], 'sha256' => hash('sha256', json_encode($record, JSON_THROW_ON_ERROR)),
+                'state' => $record['state'], 'record' => $record];
+        }
+        $v = new \OCA\LibreFinance\Import\Interchange\NeutralRecordLayoutValidator();
+        $qualified = $v->qualify($entries, $resources, []);
+        foreach ($qualified['items'] as $r) {
+            $this->assertTrue($r['qualified'], json_encode($r['reasons'], JSON_THROW_ON_ERROR));
+        }
+        $this->assertCount(2, $qualified['items']);
+        $x['companies'][1]['transactions'][1]['amount'] = '4.25';
+        $changed = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', $ev), 'accounts')[0];
+        $this->assertSame('11625', array_column($changed['money'], 'minor', 'role')['current_balance']);
+        $this->assertNotSame($account['version'], $changed['version']);
+    }
+
+    public function testMasterDataWithholdsUnprovenCurrencyDatesTransfersAndPrecision(): void {
+        $ev = self::evidence(['catalogCurrency' => 'EUR', 'catalogPrecision' => 2]);
+        foreach ([
+            ['currency_code' => 'EUR'],
+            ['type' => 'income-transfer'],
+            ['paid_at' => substr(self::CUTOFF, 0, 10) . ' 00:00:00'],
+            ['amount' => '20.001'],
+            ['currency_rate' => '1.5'],
+            ['split_id' => '5'],
+        ] as $override) {
+            $x = self::masterData();
+            $x['companies'][1]['transactions'][0] = $override + $x['companies'][1]['transactions'][0];
+            $r = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', $ev);
+            $this->assertArrayNotHasKey('layout', self::records($r, 'accounts')[0]['fields']);
+            $this->assertArrayHasKey('layout', self::records($r, 'items')[0]['fields']);
+        }
+        $x = self::masterData();
+        $x['companies'][1]['items'][0]['sale_price'] = '0.30000000000000004';
+        $r = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', $ev);
+        $this->assertArrayNotHasKey('layout', self::records($r, 'items')[0]['fields']);
+        $r = (new AkauntingDatabaseBundleConverter())->convert(self::masterData(), 'synthetic-alpha', self::evidence());
+        $this->assertArrayNotHasKey('layout', self::records($r, 'items')[0]['fields']);
+        $this->assertArrayHasKey('layout', self::records($r, 'accounts')[0]['fields']);
+    }
+
+    public function testDocumentsStayWithheldWithoutDeclaredEvidenceForTheirCompany(): void {
+        foreach ([[], self::evidence(['company' => 2])] as $evidence) {
+            $result = (new AkauntingDatabaseBundleConverter())->convert(self::positive(), 'synthetic-alpha', $evidence);
+            $bill = self::records($result, 'bills')[0];
+            $this->assertArrayNotHasKey('layout', $bill['fields']);
+            $this->assertContains('country_not_in_source', $bill['fields']['qualification']['withheld']);
+            $this->assertSame('amount', $bill['money'][0]['role']);
+        }
+    }
+
+    /** @return iterable<string,array{callable(array):array,string,array}> */
+    public static function withheldCases(): iterable {
+        yield 'evidence currency differs' => [static fn(array $x): array => $x, 'currency_evidence_mismatch', ['currency' => 'EUR']];
+        yield 'precision would lose a digit' => [static function (array $x): array {
+            $x['companies'][1]['documents'][0]['amount'] = '30.0050';
+            return $x;
+        }, 'total_ambiguous', []];
+        yield 'float rendering' => [static function (array $x): array {
+            $x['companies'][1]['documents'][0]['amount'] = '30.000000000000004';
+            return $x;
+        }, 'total_ambiguous', []];
+        yield 'tax is not zero' => [static function (array $x): array {
+            $x['companies'][1]['document_totals'][1]['amount'] = '1.0000';
+            return $x;
+        }, 'tax_not_zero', []];
+        yield 'two subtotal rows' => [static function (array $x): array {
+            $x['companies'][1]['document_totals'][] = self::row('document_totals', ['id' => '4', 'type' => 'bill',
+                'document_id' => '1', 'code' => 'sub_total', 'amount' => '30.0000']);
+            return $x;
+        }, 'subtotal_ambiguous', []];
+        yield 'unknown total code' => [static function (array $x): array {
+            $x['companies'][1]['document_totals'][] = self::row('document_totals', ['id' => '4', 'type' => 'bill',
+                'document_id' => '1', 'code' => 'shipping', 'amount' => '0.0000']);
+            return $x;
+        }, 'total_code_unsupported', []];
+        yield 'document discount' => [static function (array $x): array {
+            $x['companies'][1]['documents'][0]['discount_rate'] = '5.0000';
+            return $x;
+        }, 'discount_not_zero', []];
+        yield 'line quantity two' => [static function (array $x): array {
+            $x['companies'][1]['document_items'][0]['quantity'] = '2';
+            return $x;
+        }, 'line_quantity_not_one', []];
+        yield 'lines do not sum to the subtotal' => [static function (array $x): array {
+            $x['companies'][1]['document_items'][1]['price'] = '19.0000';
+            $x['companies'][1]['document_items'][1]['total'] = '19.0000';
+            return $x;
+        }, 'lines_subtotal_mismatch', []];
+        yield 'line tax row' => [static function (array $x): array {
+            $x['companies'][1]['document_item_taxes'] = [self::row('document_item_taxes', ['id' => '1', 'type' => 'bill',
+                'document_id' => '1', 'document_item_id' => '1', 'name' => 'T', 'rate' => '5.0000', 'amount' => '0.5000'])];
+            return $x;
+        }, 'tax_evidence_present', []];
+        yield 'payment in another currency' => [static function (array $x): array {
+            $x['companies'][1]['transactions'][0]['currency_code'] = 'EUR';
+            return $x;
+        }, 'paid_currency_mismatch', []];
+        yield 'payment of the wrong flow' => [static function (array $x): array {
+            $x['companies'][1]['transactions'][0]['type'] = 'income';
+            return $x;
+        }, 'paid_ambiguous', []];
+        yield 'payment with inexact amount' => [static function (array $x): array {
+            $x['companies'][1]['transactions'][0]['amount'] = '12.5000000001';
+            return $x;
+        }, 'paid_ambiguous', []];
+        yield 'split payment' => [static function (array $x): array {
+            $x['companies'][1]['transactions'][0]['split_id'] = '7';
+            return $x;
+        }, 'paid_ambiguous', []];
+        yield 'payment after the cutoff' => [static function (array $x): array {
+            $x['companies'][1]['transactions'][0]['paid_at'] = '2099-01-01 00:00:00';
+            return $x;
+        }, 'paid_date_unqualified', []];
+        yield 'paid exceeds total' => [static function (array $x): array {
+            $x['companies'][1]['transactions'][0]['amount'] = '31.0000';
+            return $x;
+        }, 'paid_exceeds_total', []];
+        yield 'status paid contradicts the payments' => [static function (array $x): array {
+            $x['companies'][1]['documents'][0]['status'] = 'paid';
+            return $x;
+        }, 'status_contradicts_paid', []];
+        yield 'status partial without payments' => [static function (array $x): array {
+            $x['companies'][1]['transactions'] = [];
+            return $x;
+        }, 'status_contradicts_paid', []];
+        yield 'cancelled' => [static function (array $x): array {
+            $x['companies'][1]['documents'][0]['status'] = 'cancelled';
+            return $x;
+        }, 'status_not_importable', []];
+        yield 'deleted counterparty' => [static function (array $x): array {
+            $x['companies'][1]['contacts'][0]['deleted_at'] = '2026-02-01 00:00:00';
+            return $x;
+        }, 'supplier_unproven', []];
+        yield 'counterparty of the other type' => [static function (array $x): array {
+            $x['companies'][1]['contacts'][0]['type'] = 'customer';
+            return $x;
+        }, 'supplier_unproven', []];
+        yield 'unqualified counterparty' => [static function (array $x): array {
+            $x['companies'][1]['contacts'][0]['email'] = 'not-an-email';
+            return $x;
+        }, 'supplier_unproven', []];
+        yield 'document number not canonical' => [static function (array $x): array {
+            $x['companies'][1]['documents'][0]['document_number'] = 'doc-1';
+            return $x;
+        }, 'number_unqualified', []];
+        yield 'issued after the cutoff' => [static function (array $x): array {
+            $x['companies'][1]['documents'][0]['issued_at'] = '2099-01-01 00:00:00';
+            return $x;
+        }, 'issue_after_cutoff', []];
+        yield 'no lines' => [static function (array $x): array {
+            $x['companies'][1]['document_items'] = [];
+            return $x;
+        }, 'lines_not_in_source', []];
+    }
+
+    #[DataProvider('withheldCases')]
+    public function testAnyDoubtWithholdsTheDocumentAndItsLinesAndKeepsRawFields(callable $mutate, string $reason, array $evidence): void {
+        $result = (new AkauntingDatabaseBundleConverter())->convert($mutate(self::positive()), 'synthetic-alpha',
+            self::evidence($evidence));
+        $this->assertSame('complete', $result['inspection']['status']);
+        $bill = self::records($result, 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertContains($reason, $bill['fields']['qualification']['withheld']);
+        $this->assertArrayHasKey($reason, $result['report']['withheldReasons']['bills']);
+        $this->assertArrayHasKey('document_number', (array)$bill['fields']['observed']);
+        $this->assertArrayHasKey('amount', (array)$bill['fields']['observed']);
+        foreach (self::records($result, 'bill_lines') as $line) {
+            $this->assertArrayNotHasKey('layout', $line['fields']);
+            $this->assertContains('document_not_qualified', $line['fields']['qualification']['withheld']);
+        }
+    }
+
+    public function testPaymentOnTheCutoffDayIsNotProvenAndNeverCountedAsPaid(): void {
+        $x = self::positive();
+        $x['companies'][1]['transactions'][0]['paid_at'] = '2026-12-02 23:45:00';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $bill = self::records($result, 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertContains('paid_date_unqualified', $bill['fields']['qualification']['withheld']);
+        $this->assertSame('amount', $bill['money'][0]['role']);
+    }
+
+    public function testManyPaymentsConvertWithCountAndDigestInsteadOfIds(): void {
+        $x = self::positive();
+        $rows = [];
+        for ($i = 1; $i <= 65; $i++) {
+            $rows[] = self::row('transactions', ['id' => (string)$i, 'type' => 'expense', 'amount' => '0.0100',
+                'currency_code' => 'USD', 'account_id' => '1', 'document_id' => '1',
+                'paid_at' => '2026-03-05 00:00:00', 'parent_id' => '0']);
+        }
+        $x['companies'][1]['transactions'] = $rows;
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $this->assertSame('complete', $result['inspection']['status']);
+        $bill = self::records($result, 'bills')[0];
+        $this->assertSame('librefinance.neutral.bill.v1', $bill['fields']['layout']);
+        $this->assertSame('65', array_column($bill['money'], 'minor', 'role')['paid']);
+        $doc = $bill['fields']['evidence']['document'];
+        $ids = array_map('strval', range(1, 65));
+        $this->assertSame([], $doc['payments']);
+        $this->assertSame(65, $doc['payments_count']);
+        $this->assertSame(hash('sha256', json_encode($ids)), $doc['payments_sha256']);
+    }
+
+    public function testInvalidDeclaredEvidenceFailsClosedWithoutValues(): void {
+        foreach ([self::evidence(['country' => 'br']), self::evidence(['currency' => 'US']),
+            self::evidence(['precision' => 5]), self::evidence(['region' => 'sp'])] as $bad) {
+            try {
+                (new AkauntingDatabaseBundleConverter())->convert(self::positive(), 'synthetic-alpha', $bad);
+                $this->fail('evidence accepted');
+            } catch (DomainException $e) {
+                $this->assertSame('database_invalid_evidence', $e->getMessage());
+            }
+        }
+    }
+
+    public function testTwentyDigitIdsConvertExactlyAndNonpositiveIdsAreRejected(): void {
+        $x = self::sample();
+        $x['companies'][1]['accounts'][0]['id'] = '10000000000000000000';
+        $x['companies'][1]['transactions'][0]['account_id'] = '10000000000000000000';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha');
+        $this->assertSame('10000000000000000000', self::records($result, 'accounts')[0]['id']);
+        foreach (['0', '-1', '100000000000000000000'] as $bad) {
+            $x['companies'][1]['accounts'][0]['id'] = $bad;
+            try {
+                (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha');
+                $this->fail('identity accepted');
+            } catch (DomainException $e) {
+                $this->assertSame('database_invalid_identity', $e->getMessage());
+            }
+        }
+    }
+
+    public function testNonCanonicalTextIsWithheldAndKeepsTheObservedValue(): void {
+        foreach (['Acme ', ' Acme', "Ac\u{0007}me"] as $name) {
+            $x = self::positive();
+            $x['companies'][1]['contacts'][0]['name'] = $name;
+            $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+            $contact = self::records($result, 'contacts')[0];
+            $this->assertArrayNotHasKey('layout', $contact['fields']);
+            $this->assertContains('name_unqualified', $contact['fields']['qualification']['withheld']);
+            $this->assertSame($name, $contact['fields']['observed']['name']);
+            $bill = self::records($result, 'bills')[0];
+            $this->assertArrayNotHasKey('layout', $bill['fields']);
+            $this->assertContains('supplier_unproven', $bill['fields']['qualification']['withheld']);
+        }
+        $x = self::positive();
+        $x['companies'][1]['document_items'][0]['name'] = 'Line 1 ';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $this->assertArrayNotHasKey('layout', self::records($result, 'bills')[0]['fields']);
+        $this->assertSame('Line 1 ', self::records($result, 'bill_lines')[0]['fields']['observed']['name']);
+    }
+
+    public function testAmountAboveTheNativeMoneyBoundIsWithheldNotAborted(): void {
+        $x = self::positive();
+        $x['companies'][1]['documents'][0]['amount'] = '1000000000.0000';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence(['precision' => 4]));
+        $this->assertSame('complete', $result['inspection']['status']);
+        $bill = self::records($result, 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertContains('total_ambiguous', $bill['fields']['qualification']['withheld']);
+        $this->assertSame('1000000000.0000', $bill['fields']['observed']['amount']);
+        $x = self::positive();
+        $x['companies'][1]['transactions'][0]['amount'] = '1000000000.0000';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence(['precision' => 4]));
+        $this->assertArrayNotHasKey('layout', self::records($result, 'bills')[0]['fields']);
+    }
+
+    public function testTotalRowsOfAnotherDocumentTypeWithholdTheDocument(): void {
+        $x = self::positive();
+        foreach ($x['companies'][1]['document_totals'] as $i => $t) {
+            $x['companies'][1]['document_totals'][$i]['type'] = 'invoice';
+        }
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $bill = self::records($result, 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertContains('total_type_conflict', $bill['fields']['qualification']['withheld']);
+        $this->assertCount(3, self::records($result, 'document_totals'));
+        $this->assertSame('invoice', self::records($result, 'document_totals')[0]['fields']['observed']['type']);
+    }
+}
