@@ -859,10 +859,18 @@ final class AkauntingDatabaseBundleConverter {
         if ($number === null || preg_match('~^[A-Z0-9_./:-]{2,80}$~D', $number) !== 1) {
             $why[] = 'number_unqualified';
         }
-        $status = $row['status'] ?? null;
-        if (!is_string($status) || preg_match('/^[a-z0-9_ -]{1,32}$/D', $status) !== 1) {
+        $sourceStatus = $row['status'] ?? null;
+        $status = match ($sourceStatus) {
+            'open', 'partial', 'paid' => $sourceStatus,
+            'received' => $bill ? 'open' : null,
+            'sent' => $bill ? null : 'open',
+            default => null,
+        };
+        if (!is_string($sourceStatus) || preg_match('/^[a-z0-9_ -]{1,32}$/D', $sourceStatus) !== 1) {
             $why[] = 'status_unqualified';
-        } elseif ($status === 'cancelled') {
+        } elseif ($status === null) {
+            // Drafts, cancelled documents and unknown lifecycle states remain
+            // source evidence. Never issue them as open financial obligations.
             $why[] = 'status_not_importable';
         }
         $issue = $this->day($row['issued_at'] ?? null);
@@ -1014,7 +1022,7 @@ final class AkauntingDatabaseBundleConverter {
             $why[] = 'paid_exceeds_total';
         } elseif ($total !== null && is_string($status)) {
             // Display status is never proof of settlement, but it must not contradict the proven amount.
-            if ($status === 'paid' && $paid !== (int)$total) {
+            if (($status === 'paid' && $paid !== (int)$total) || ($status === 'open' && $paid !== 0)) {
                 $why[] = 'status_contradicts_paid';
             } elseif ($status === 'partial' && ($paid === 0 || $paid === (int)$total)) {
                 $why[] = 'status_contradicts_paid';

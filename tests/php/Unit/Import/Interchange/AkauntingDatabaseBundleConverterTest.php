@@ -842,6 +842,31 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         }
     }
 
+    public function testNativeOpenStatusesAreMappedOnlyWithProvenZeroPayments(): void {
+        foreach (['bill' => 'received', 'invoice' => 'sent'] as $kind => $status) {
+            $x = self::positive($kind);
+            $x['companies'][1]['documents'][0]['status'] = $status;
+            $x['companies'][1]['transactions'] = [];
+            $converter = new AkauntingDatabaseBundleConverter();
+            $resource = $kind === 'bill' ? 'bills' : 'invoices';
+            $row = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), $resource)[0];
+            self::assertSame('open', $row['fields']['status']);
+            self::assertSame($status, $row['fields']['observed']['status']);
+            self::assertSame('0', array_column($row['money'], 'minor', 'role')['paid']);
+            // An otherwise identical open source with a nonzero proven payment
+            // is contradictory, not a new partial status invented by the importer.
+            $x['companies'][1]['transactions'] = self::positive($kind)['companies'][1]['transactions'];
+            $row = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), $resource)[0];
+            self::assertArrayNotHasKey('layout', $row['fields']);
+            self::assertContains('status_contradicts_paid', $row['fields']['qualification']['withheld']);
+            $x['companies'][1]['documents'][0]['status'] = 'draft';
+            $x['companies'][1]['transactions'] = [];
+            $row = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), $resource)[0];
+            self::assertArrayNotHasKey('layout', $row['fields']);
+            self::assertContains('status_not_importable', $row['fields']['qualification']['withheld']);
+        }
+    }
+
     public function testPaymentOnTheCutoffDayIsNotProvenAndNeverCountedAsPaid(): void {
         $x = self::positive();
         $x['companies'][1]['transactions'][0]['paid_at'] = '2026-12-02 23:45:00';
