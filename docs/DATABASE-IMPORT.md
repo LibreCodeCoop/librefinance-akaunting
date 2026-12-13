@@ -103,8 +103,8 @@ With a line, a bill or invoice and its lines are offered under the pinned layout
 - exact total at the declared precision (no digit lost: `30.0050` at precision 2 is ambiguous), positive;
 - exactly one live `sub_total` row and one live `total` row that agree with the document amount and each other;
   tax and discount proven zero (zero or absent rows, zero rates, no line-tax rows); any other total code withholds;
-- 1–20 live lines of quantity `1` with exact positive price, zero tax and discount, line total equal to price, and
-  prices summing to the subtotal;
+- 1–20 live lines of positive whole quantity (up to 100,000), exact positive unit price, zero tax and discount,
+  line total equal to quantity × unit price within the native amount limit, and line totals summing to the subtotal;
 - a live, enabled counterparty of the matching type (vendor for bills, customer for invoices) that itself qualifies;
 - `paid` is the exact sum of live, plain (no transfer, split or child), same-currency payments of the matching flow
   (`expense` for bills, `income` for invoices) linked to the document and dated within the cutoff. The display
@@ -112,7 +112,7 @@ With a line, a bill or invoice and its lines are offered under the pinned layout
   withholds.
 
 Facts the source cannot prove stay unproven: the destination's fiscal treatment of the declared country/region,
-tax rules for taxed documents, multi-quantity or discounted lines and foreign-currency documents are withheld, not
+tax rules for taxed documents, fractional quantities, discounted lines and foreign-currency documents are withheld, not
 guessed.
 
 ### Accounts and catalog prices

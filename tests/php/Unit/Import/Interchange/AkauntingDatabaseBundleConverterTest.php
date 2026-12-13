@@ -379,6 +379,9 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
                 'document_id' => '1', 'paid_at' => '2026-03-05 00:00:00', 'parent_id' => '0',
             ]);
         }
+        $multiQuantity = self::positive();
+        $multiQuantity['companies'][1]['document_items'][0]['quantity'] = '2.0000';
+        $multiQuantity['companies'][1]['document_items'][0]['price'] = '5.0000';
         $taxed = self::positive();
         $taxed['companies'][1]['document_item_taxes'][] = self::row('document_item_taxes', [
             'id' => '1', 'document_id' => '2', 'document_item_id' => '1', 'amount' => '0.0000',
@@ -389,6 +392,7 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             [self::positive('invoice'), self::evidence()],
             [self::masterData(), self::evidence(['catalogCurrency' => 'EUR', 'catalogPrecision' => 2])],
             [$multi, self::evidence()],
+            [$multiQuantity, self::evidence()],
             [$taxed, self::evidence()],
         ] as $case => [$extraction, $ev]) {
             $converter = new AkauntingDatabaseBundleConverter();
@@ -513,6 +517,29 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertFalse($result['inspection']['applyAuthorized']);
         $again = (new AkauntingDatabaseBundleConverter())->convert(self::positive(), 'synthetic-alpha', self::evidence());
         $this->assertSame($result['manifest'], $again['manifest']);
+    }
+
+    public function testExactWholeQuantitiesPreserveUnitPricesAndDocumentTotals(): void {
+        foreach (['bill', 'invoice'] as $kind) {
+            $x = self::positive($kind);
+            $x['companies'][1]['document_items'][0]['quantity'] = '2.0000';
+            $x['companies'][1]['document_items'][0]['price'] = '5.0000';
+            $x['companies'][1]['document_items'][1]['quantity'] = '4';
+            $x['companies'][1]['document_items'][1]['price'] = '5.0000';
+            $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+            $document = self::records($result, $kind . 's')[0];
+            $this->assertSame('librefinance.neutral.' . $kind . '.v1', $document['fields']['layout'] ?? null);
+            $this->assertSame('3000', array_column($document['money'], 'minor', 'role')['total']);
+            $this->assertSame('1250', array_column($document['money'], 'minor', 'role')['paid']);
+            $lines = self::records($result, $kind . '_lines');
+            $this->assertSame(['2', '4'], array_column(array_column($lines, 'fields'), 'quantity'));
+            foreach ($lines as $line) {
+                $this->assertSame('500', array_column($line['money'], 'minor', 'role')['unit_price']);
+            }
+            $this->assertSame('2.0000', $lines[0]['fields']['observed']['quantity']);
+            $this->assertSame('10.0000', $lines[0]['fields']['observed']['total']);
+            $this->assertSame('complete', $result['inspection']['status']);
+        }
     }
 
     public function testSimpleInvoiceUsesTheCustomerRoleAndRegion(): void {
@@ -690,10 +717,21 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             $x['companies'][1]['documents'][0]['discount_rate'] = '5.0000';
             return $x;
         }, 'discount_not_zero', []];
-        yield 'line quantity two' => [static function (array $x): array {
+        yield 'line quantity two with inconsistent total' => [static function (array $x): array {
             $x['companies'][1]['document_items'][0]['quantity'] = '2';
             return $x;
-        }, 'line_quantity_not_one', []];
+        }, 'line_total_mismatch', []];
+        foreach (['0', '-1', '1.5', '100001', '1e3'] as $quantity) {
+            yield 'invalid whole quantity ' . $quantity => [static function (array $x) use ($quantity): array {
+                $x['companies'][1]['document_items'][0]['quantity'] = $quantity;
+                return $x;
+            }, 'line_quantity_unqualified', []];
+        }
+        yield 'line gross exceeds native limit' => [static function (array $x): array {
+            $x['companies'][1]['document_items'][0]['quantity'] = '100000';
+            $x['companies'][1]['document_items'][0]['price'] = '1000000.0000';
+            return $x;
+        }, 'line_gross_out_of_range', []];
         yield 'lines do not sum to the subtotal' => [static function (array $x): array {
             $x['companies'][1]['document_items'][1]['price'] = '19.0000';
             $x['companies'][1]['document_items'][1]['total'] = '19.0000';

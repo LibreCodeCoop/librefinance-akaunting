@@ -688,7 +688,7 @@ try {
         $seed('documents', ['id' => '31', 'document_number' => 'NB-31', 'amount' => '5.0000', 'status' => 'received'] + $document);
         $line = ['company_id' => '1', 'type' => 'bill', 'quantity' => '1', 'tax' => '0', 'discount_type' => 'normal',
             'discount_rate' => '0'] + $stamp;
-        $seed('document_items', ['id' => '30', 'document_id' => '30', 'name' => 'Native line 1', 'price' => '10.0000', 'total' => '10.0000'] + $line);
+        $seed('document_items', ['id' => '30', 'document_id' => '30', 'name' => 'Native line 1', 'quantity' => '2.0000', 'price' => '5.0000', 'total' => '10.0000'] + $line);
         $seed('document_items', ['id' => '31', 'document_id' => '30', 'name' => 'Native line 2', 'price' => '20.0000', 'total' => '20.0000'] + $line);
         $seed('document_items', ['id' => '32', 'document_id' => '31', 'name' => 'Native line 3', 'price' => '5.0000', 'total' => '5.0000'] + $line);
         foreach ([['30', '30', 'sub_total', '30.0000'], ['31', '30', 'tax', '0.0000'], ['32', '30', 'total', '30.0000'],
@@ -766,6 +766,13 @@ try {
             && ($nbBill['fields']['country'] ?? null) === 'BR'
             && array_column($nbBill['money'] ?? [], 'minor', 'role') === ['total' => '3000', 'subtotal' => '3000', 'tax' => '0', 'paid' => '1250']
             && ($nbBill['fields']['observed']['amount'] ?? null) === '30.0000');
+        $nbLine = array_values(array_filter($records($nativeResult, 'bill_lines', 'akaunting-test:1'),
+            static fn(array $r): bool => $r['id'] === '30'))[0] ?? [];
+        $check('export preserves the exact whole quantity and unit price of the supported bill line',
+            ($nbLine['fields']['layout'] ?? null) === 'librefinance.neutral.bill_line.v1'
+            && ($nbLine['fields']['quantity'] ?? null) === '2'
+            && array_column($nbLine['money'] ?? [], 'minor', 'role') === ['unit_price' => '500', 'discount' => '0']
+            && ($nbLine['fields']['observed']['total'] ?? null) === '10.0000');
         $nbTax = array_values(array_filter($records($nativeResult, 'bills', 'akaunting-test:1'),
             static fn(array $r): bool => $r['id'] === '31'))[0] ?? [];
         $check('adapter withholds the bill with a non-zero tax row and keeps its raw fields',

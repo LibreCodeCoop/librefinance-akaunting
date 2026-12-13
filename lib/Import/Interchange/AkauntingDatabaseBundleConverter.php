@@ -830,7 +830,7 @@ final class AkauntingDatabaseBundleConverter {
      * doubt withholds the whole document with named reasons and keeps the raw columns:
      * - exact total (documents.amount), exactly one live `sub_total` and `total` row that agree, tax and
      *   discount proven zero (zero or absent rows, no line-tax rows, zero rates), no other total code;
-     * - 1..20 live lines of quantity 1 whose own tax/discount are zero and whose totals sum to the subtotal;
+     * - 1..20 live lines of exact supported whole quantity, with zero tax/discount and totals summing to the subtotal;
      * - a live, enabled, qualified counterparty of the matching contact type;
      * - paid is the exact sum of live, plain, same-currency payments of the opposite flow linked to the
      *   document and dated within the cutoff; the display status must not contradict it.
@@ -957,7 +957,7 @@ final class AkauntingDatabaseBundleConverter {
                         $why[] = 'line_' . $reason;
                     }
                 } else {
-                    $sum += (int)$e['price'];
+                    $sum += (int)$e['gross'];
                     $lineIds[] = (string)$line['id'];
                 }
             }
@@ -1036,7 +1036,7 @@ final class AkauntingDatabaseBundleConverter {
     }
 
     /**
-     * A line of a qualified document: quantity 1, positive exact price, zero tax and discount, no line-tax rows.
+     * A line of a qualified document: exact whole quantity, positive exact price, zero tax and discount, no line-tax rows.
      *
      * @return array{0:?array<string,mixed>,1:list<string>,2:?array<string,mixed>}
      */
@@ -1067,7 +1067,7 @@ final class AkauntingDatabaseBundleConverter {
         foreach (['unit_price' => $e['price'], 'discount' => '0'] as $role => $minor) {
             $money[] = ['role' => $role, 'minor' => $minor, 'currency' => $ev['currency'], 'scale' => $ev['precision']];
         }
-        return [['layout' => $layout['id'], 'description' => $row['name'], 'quantity' => '1', 'tax_evidence' => 'none'], [],
+        return [['layout' => $layout['id'], 'description' => $row['name'], 'quantity' => $e['quantity'], 'tax_evidence' => 'none'], [],
             ['money' => $money,
                 'references' => [['workspaceId' => $parent['workspaceId'], 'resource' => $parent['resource'],
                     'id' => $parent['id'], 'role' => $resource === 'bill_lines' ? 'bill' : 'invoice', 'type' => 'parent']],
@@ -1076,15 +1076,24 @@ final class AkauntingDatabaseBundleConverter {
                     'payment_ids_sha256' => hash('sha256', '[]')]]];
     }
 
-    /** @return array{reasons:list<string>,price:?string} */
+    /** @return array{reasons:list<string>,price:?string,quantity:?string,gross:?string} */
     private function lineEvidence(array $line, int $p, array $context): array {
         $why = [];
         $name = $line['name'] ?? null;
         if (!is_string($name) || $name === '' || strlen($name) > 255 || preg_match('//u', $name) !== 1) {
             $why[] = 'description_unqualified';
         }
-        if (!is_string($line['quantity'] ?? null) || preg_match('/^1(?:\.0+)?$/D', $line['quantity']) !== 1) {
-            $why[] = 'quantity_not_one';
+        $quantity = null;
+        $rawQuantity = $line['quantity'] ?? null;
+        // Match the native neutral import / TaxCalculator whole-quantity domain.
+        // Preserve the exact observed source value; canonicalize only the proven integer.
+        if (is_string($rawQuantity)
+            && preg_match('/^([0-9]{1,12})(?:\.0{1,8})?$/D', $rawQuantity, $match) === 1
+            && ($digits = ltrim($match[1], '0')) !== ''
+            && strlen($digits) <= 6 && (int)$digits <= 100000) {
+            $quantity = (int)$digits;
+        } else {
+            $why[] = 'quantity_unqualified';
         }
         $price = $this->scaled($line['price'] ?? null, $p);
         if ($price === null) {
@@ -1107,14 +1116,25 @@ final class AkauntingDatabaseBundleConverter {
                 $why[] = 'discount_not_zero';
             }
         }
+        $gross = null;
+        if ($quantity !== null && $price !== null) {
+            // The destination limits the whole gross, not merely the unit price.
+            // Check before multiplication; never coerce an overflowing amount.
+            if (strlen($price) > 13 || (int)$price > intdiv(NeutralRecordLayout::MAX_AMOUNT, $quantity)) {
+                $why[] = 'gross_out_of_range';
+            } else {
+                $gross = (string)($quantity * (int)$price);
+            }
+        }
         $total = $this->scaled($line['total'] ?? null, $p);
-        if ($total === null || ($price !== null && $total !== $price)) {
+        if ($total === null || ($gross !== null && $total !== $gross)) {
             $why[] = 'total_mismatch';
         }
         if (isset($context['taxLines'][(string)($line['id'] ?? '')])) {
             $why[] = 'tax_evidence_present';
         }
-        return ['reasons' => $why, 'price' => $why === [] ? $price : null];
+        return ['reasons' => $why, 'price' => $why === [] ? $price : null,
+            'quantity' => $why === [] ? (string)$quantity : null, 'gross' => $why === [] ? $gross : null];
     }
 
     /**
