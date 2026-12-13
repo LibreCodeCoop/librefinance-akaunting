@@ -26,6 +26,14 @@ final class DatabaseConnectionTest extends TestCase {
         $this->assertSame('mysql:host=source.invalid;port=3306;dbname=synthetic_db;charset=utf8mb4', DatabaseConnection::dsn($c));
     }
 
+    public function testCompanyRangeMatchesTheUnsignedIdsTheListingCanShow(): void {
+        // companies.id is INT UNSIGNED: an ID above the signed 32-bit limit is listed, so it must be savable.
+        $c = DatabaseConnection::validate(self::input(['companies' => ['2147483648', '4294967295']]));
+        $this->assertSame([2147483648, 4294967295], $c['companies']);
+        $this->expectExceptionMessage('invalid_companies');
+        DatabaseConnection::validate(self::input(['companies' => ['4294967296']]));
+    }
+
     #[DataProvider('invalid')]
     public function testInvalidFieldsAreRejectedWithStableCode(string $field, mixed $value, string $code): void {
         $this->expectException(InvalidArgumentException::class);

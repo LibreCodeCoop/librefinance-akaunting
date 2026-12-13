@@ -26,6 +26,9 @@ use Throwable;
  * - Stops with `database_bundle_limit` instead of silently truncating at the core bundle limit.
  */
 final class AkauntingDatabaseExtractor {
+    /** True after a driver failure (e.g. a read timeout): the session is discarded, not rolled back. */
+    private bool $broken = false;
+
     public function __construct(private PDO $pdo, private string $prefix = '') {
         if (preg_match('/^[A-Za-z0-9_]{0,32}$/D', $prefix) !== 1) {
             throw new InvalidArgumentException('invalid_prefix');
@@ -177,10 +180,17 @@ final class AkauntingDatabaseExtractor {
     }
 
     private function begin(): void {
+        $this->broken = false;
         $this->pdo->exec('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
     }
 
     private function end(): void {
+        if ($this->broken) {
+            // After a failed or timed-out round trip the session is unusable: do not issue another
+            // potentially blocking statement. Nothing was written, and the server discards the open
+            // read-only transaction when the caller drops the connection.
+            return;
+        }
         try {
             $this->pdo->exec('ROLLBACK');
         } catch (Throwable) {
@@ -196,9 +206,14 @@ final class AkauntingDatabaseExtractor {
         if (!str_starts_with($sql, 'SELECT ')) {
             throw new DomainException('database_write_refused');
         }
-        $statement = $this->pdo->prepare($sql);
-        $statement->execute($params);
-        $rows = $statement->fetchAll(PDO::FETCH_ASSOC);
+        try {
+            $statement = $this->pdo->prepare($sql);
+            $statement->execute($params);
+            $rows = $statement->fetchAll(PDO::FETCH_ASSOC);
+        } catch (\PDOException $e) {
+            $this->broken = true;
+            throw $e;
+        }
         return is_array($rows) ? $rows : [];
     }
 }

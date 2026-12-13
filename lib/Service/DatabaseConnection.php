@@ -20,6 +20,7 @@ use PDOException;
  */
 final class DatabaseConnection {
     public const CONNECT_TIMEOUT = 5;
+    public const READ_TIMEOUT = 30;
     public const MAX_COMPANIES = 20;
 
     /**
@@ -68,7 +69,8 @@ final class DatabaseConnection {
             if (is_string($company) && preg_match('/^[1-9][0-9]{0,9}$/D', $company) === 1) {
                 $company = (int)$company;
             }
-            if (!is_int($company) || $company < 1 || $company > 2147483647) {
+            if (!is_int($company) || $company < 1 || $company > 4294967295) {
+                // Same range as the INT UNSIGNED `companies.id` that the company listing can show.
                 throw new InvalidArgumentException('invalid_companies');
             }
             $ids[$company] = $company;
@@ -137,6 +139,9 @@ final class DatabaseConnection {
             throw new DomainException('source_driver_unavailable');
         }
         $transport = self::transportOptions($config, $caFile);
+        // The MySQL session variables do not bound how long PHP waits on the socket; mysqlnd's own read
+        // deadline does (PDO::ATTR_TIMEOUT covers only connecting).
+        @ini_set('mysqlnd.net_read_timeout', (string)self::READ_TIMEOUT);
         try {
             $pdo = new PDO(self::dsn($config), $config['username'], $password, $transport + [
                 PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,

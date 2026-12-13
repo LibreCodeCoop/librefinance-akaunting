@@ -18,9 +18,28 @@
 		data.companies = String(data.companies || '').split(',').map((s) => s.trim()).filter((s) => s !== '')
 		return data
 	}
-	const post = async (path, body) => fetch(url(path), { method: 'POST', headers: headers(), body: JSON.stringify(body || {}) })
+	// A network failure resolves to null so the previous result never stays on screen as if current.
+	const post = async (path, body) => {
+		try {
+			return await fetch(url(path), { method: 'POST', headers: headers(), body: JSON.stringify(body || {}) })
+		} catch (e) {
+			return null
+		}
+	}
+	const parse = async (response) => {
+		try {
+			const body = await response.clone().json()
+			return body !== null && typeof body === 'object' ? body : {}
+		} catch (e) {
+			return {}
+		}
+	}
 	const json = async (response) => {
-		const body = await response.json()
+		if (response === null) {
+			show({ error: 'network_error' })
+			return
+		}
+		const body = await parse(response)
 		show(response.ok ? body : { error: body.error || 'request_failed', problems: body.problems })
 	}
 
@@ -31,7 +50,9 @@
 		event.preventDefault()
 		reviewedRevision = ''
 		const response = await post('/connection', fields())
-		form.elements.password.value = ''
+		if (response !== null) {
+			form.elements.password.value = ''
+		}
 		await json(response)
 	})
 	const submit = form.querySelector('[data-lfa-submit]')
@@ -49,7 +70,7 @@
 				return
 			}
 			const response = await post('/connection/export', { revision: reviewedRevision })
-			if (!response.ok) {
+			if (response === null || !response.ok) {
 				await json(response)
 				return
 			}
@@ -71,8 +92,8 @@
 		if (map[action]) {
 			const response = await post(map[action][0], map[action][1])
 			if (action === 'preview') {
-				const body = await response.clone().json().catch(() => ({}))
-				reviewedRevision = response.ok && typeof body.revision === 'string' ? body.revision : ''
+				const body = response === null ? {} : await parse(response)
+				reviewedRevision = response !== null && response.ok && typeof body.revision === 'string' ? body.revision : ''
 			} else {
 				reviewedRevision = ''
 			}
