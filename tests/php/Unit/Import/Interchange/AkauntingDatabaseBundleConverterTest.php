@@ -369,6 +369,116 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         return $x;
     }
 
+    public function testIndexedPagesPreserveTheFullConverterRecordContract(): void {
+        $multi = self::positive();
+        $multi['companies'][1]['transactions'] = [];
+        for ($i = 1; $i <= 101; ++$i) {
+            $multi['companies'][1]['transactions'][] = self::row('transactions', [
+                'id' => (string)$i, 'type' => 'expense', 'amount' => '0.0100',
+                'currency_code' => 'USD', 'currency_rate' => '1', 'account_id' => '1',
+                'document_id' => '1', 'paid_at' => '2026-03-05 00:00:00', 'parent_id' => '0',
+            ]);
+        }
+        $taxed = self::positive();
+        $taxed['companies'][1]['document_item_taxes'][] = self::row('document_item_taxes', [
+            'id' => '1', 'document_id' => '2', 'document_item_id' => '1', 'amount' => '0.0000',
+        ]);
+        foreach ([
+            [self::sample(), []],
+            [self::positive(), self::evidence()],
+            [self::positive('invoice'), self::evidence()],
+            [self::masterData(), self::evidence(['catalogCurrency' => 'EUR', 'catalogPrecision' => 2])],
+            [$multi, self::evidence()],
+            [$taxed, self::evidence()],
+        ] as $case => [$extraction, $ev]) {
+            $converter = new AkauntingDatabaseBundleConverter();
+            $whole = $converter->convert($extraction, 'synthetic-alpha', $ev);
+            $source = $extraction['companies'][1];
+            $lookup = static function (string $table, string $column, array $ids) use ($source): iterable {
+                $rows = array_values(array_filter($source[$table] ?? [], static fn(array $r): bool =>
+                    in_array((string)$r[$column], $ids, true) && $r['company_id'] === '1'));
+                usort($rows, static fn(array $a, array $b): int =>
+                    [(int)$a[$column], (int)$a['id']] <=> [(int)$b[$column], (int)$b['id']]);
+                yield from $rows;
+            };
+            $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0,
+                'numericStorage' => $extraction['storage']];
+            $pages = [];
+            $evidence = $ev[0] ?? null;
+            if ($evidence !== null) unset($evidence['company']);
+            foreach (DatabaseSchema::order() as $table) {
+                // Single-record pages force every parent and transaction proof
+                // to be resolved from the complete indexed source, not the page.
+                foreach (array_chunk($source[$table], 1) as $part) {
+                    $mapped = $converter->convertPage(1, $table, $part, $lookup, 'synthetic-alpha:1',
+                        self::CUTOFF, $report, $evidence);
+                    foreach ($mapped as $resource => $records) {
+                        foreach ($records as $record) {
+                            $pages[$resource][$record['id']] = json_decode(json_encode($record, JSON_THROW_ON_ERROR),
+                                true, 32, JSON_THROW_ON_ERROR);
+                        }
+                    }
+                }
+            }
+            foreach ($converter->resources() as $resource) {
+                $expected = array_column(self::records($whole, $resource), null, 'id');
+                $this->assertSame($expected, $pages[$resource] ?? [], 'fixture ' . $case . ', ' . $resource);
+            }
+        }
+    }
+
+    public function testIndexedAccountProofTraversesLongRelationshipWithoutRetainingRows(): void {
+        $x = self::masterData();
+        $account = $x['companies'][1]['accounts'][0];
+        $seen = 0;
+        $hash = hash_init('sha256');
+        hash_update($hash, '[');
+        $lookup = static function (string $table, string $column, array $ids) use (&$seen, $hash): iterable {
+            if ($table !== 'transactions' || $column !== 'account_id' || $ids !== ['1']) return;
+            for ($i = 1; $i <= 11200; ++$i) {
+                hash_update($hash, ($i === 1 ? '' : ',') . json_encode((string)$i, JSON_THROW_ON_ERROR));
+                ++$seen;
+                yield self::row('transactions', ['id' => (string)$i, 'account_id' => '1',
+                    'type' => 'income', 'amount' => '0.01', 'currency_code' => 'USD',
+                    'currency_rate' => '1', 'paid_at' => '2026-01-01 00:00:00']);
+            }
+        };
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0,
+            'numericStorage' => $x['storage']];
+        $ev = self::evidence()[0];
+        unset($ev['company']);
+        $record = (new AkauntingDatabaseBundleConverter())->convertPage(1, 'accounts', [$account],
+            $lookup, 'synthetic-alpha:1', self::CUTOFF, $report, $ev)['accounts'][0];
+        hash_update($hash, ']');
+        $this->assertSame(11200, $seen);
+        $this->assertSame('21250', array_column($record['money'], 'minor', 'role')['current_balance']);
+        $this->assertSame(11200, $record['fields']->evidence->account->transaction_count);
+        $this->assertSame(hash_final($hash), $record['fields']->evidence->account->transaction_ids_sha256);
+    }
+
+    public function testManyPaymentsKeepExactTotalAndBoundedEvidence(): void {
+        $x = self::positive();
+        $ids = [];
+        $x['companies'][1]['transactions'] = [];
+        for ($i = 1; $i <= 101; ++$i) {
+            $ids[] = (string)$i;
+            $x['companies'][1]['transactions'][] = self::row('transactions', [
+                'id' => (string)$i, 'type' => 'expense', 'amount' => '0.0100',
+                'currency_code' => 'USD', 'currency_rate' => '1', 'account_id' => '1',
+                'document_id' => '1', 'paid_at' => '2026-03-05 00:00:00', 'parent_id' => '0',
+            ]);
+        }
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $bill = self::records($result, 'bills')[0];
+        $this->assertSame('librefinance.neutral.bill.v1', $bill['fields']['layout']);
+        $this->assertSame('101', array_column($bill['money'], 'minor', 'role')['paid']);
+        $this->assertSame(101, $bill['fields']['evidence']['document']['payment_count']);
+        $this->assertSame(hash('sha256', json_encode($ids, JSON_THROW_ON_ERROR)),
+            $bill['fields']['evidence']['document']['payment_ids_sha256']);
+        $this->assertCount(101, self::records($result, 'settlements'));
+        $this->assertArrayNotHasKey('payments', $bill['fields']['evidence']['document']);
+    }
+
     public function testSimpleBillIsQualifiedWithDeclaredEvidenceAndProvenPaidAmount(): void {
         $result = (new AkauntingDatabaseBundleConverter())->convert(self::positive(), 'synthetic-alpha', self::evidence());
         $this->assertSame('complete', $result['inspection']['status']);
@@ -386,7 +496,8 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             'role' => 'supplier', 'type' => 'reference']], $bill['references']);
         $this->assertSame('30.0000', $bill['fields']['observed']['amount']);
         $this->assertSame('administrator_declared', $bill['fields']['evidence']['document']['jurisdiction']);
-        $this->assertSame(['1'], $bill['fields']['evidence']['document']['payments']);
+        $this->assertSame(1, $bill['fields']['evidence']['document']['payment_count']);
+        $this->assertSame(hash('sha256', '["1"]'), $bill['fields']['evidence']['document']['payment_ids_sha256']);
         $lines = self::records($result, 'bill_lines');
         $this->assertCount(2, $lines);
         $this->assertSame('librefinance.neutral.bill_line.v1', $lines[0]['fields']['layout']);

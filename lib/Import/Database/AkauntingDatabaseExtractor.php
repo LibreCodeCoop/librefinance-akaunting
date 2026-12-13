@@ -116,11 +116,12 @@ final class AkauntingDatabaseExtractor {
      * If it throws, the read-only source transaction ends and no completion receipt is returned.
      *
      * @param list<int> $companyIds
-     * @param callable(int,string,list<array<string,?string>>,int):void $consumePage
+     * @param callable(int,string,list<array<string,?string>>,int,callable):void $consumePage
+     * @param ?callable(string,array,list<string>):void $onStart
      * @return array{cutoff:string,counts:array<int,array<string,int>>,records:int,valueBytes:int,
      *     storage:array<string,string>,unavailable:list<string>}
      */
-    public function scan(array $companyIds, callable $consumePage): array {
+    public function scan(array $companyIds, callable $consumePage, ?callable $onStart = null): array {
         if ($companyIds === [] || array_filter($companyIds, static fn($c): bool => !is_int($c) || $c < 1) !== []
             || count(array_unique($companyIds)) !== count($companyIds)) {
             throw new DomainException('database_company_scope_invalid');
@@ -129,6 +130,9 @@ final class AkauntingDatabaseExtractor {
         try {
             $qualified = $this->assertQualified();
             $cutoff = (string)$this->run("SELECT DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%dT%H:%i:%sZ') AS `c`", [])[0]['c'];
+            if ($onStart !== null) {
+                $onStart($cutoff, $qualified['storage'], DatabaseSchema::UNAVAILABLE);
+            }
             $total = 0;
             $bytes = 0;
             $counts = [];
@@ -140,16 +144,7 @@ final class AkauntingDatabaseExtractor {
                 }
                 foreach (DatabaseSchema::order() as $table) {
                     $counts[$company][$table] = 0;
-                    $list = DatabaseSchema::columns($table);
-                    // Over-long values are replaced server-side by a length + SHA-256 marker, so a huge
-                    // LONGTEXT is never transferred or buffered; the converter reports it as omitted.
-                    $select = implode(', ', array_map(static function (string $c): string {
-                        $cast = 'CAST(`' . $c . '` AS CHAR CHARACTER SET utf8mb4)';
-                        return 'IF(LENGTH(' . $cast . ') > ' . DatabaseSchema::MAX_VALUE_BYTES
-                            . ", CONCAT(CHAR(0 USING utf8mb4), 'lfa-omitted:', LENGTH(" . $cast . "), ':', SHA2(" . $cast
-                            . ', 256)), IF(LEFT(' . $cast . ', 1) = CHAR(0 USING utf8mb4), CONCAT(CHAR(0 USING utf8mb4), '
-                            . "'lfa-literal:', " . $cast . '), ' . $cast . ')) AS `' . $c . '`';
-                    }, $list));
+                    $select = $this->projection($table);
                     $sql = 'SELECT ' . $select . ' FROM ' . $this->table($table)
                         . ' AS `src` WHERE `src`.`company_id` = ? AND `src`.`id` > ? ORDER BY `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE;
                     $last = '0';
@@ -173,7 +168,16 @@ final class AkauntingDatabaseExtractor {
                             $last = $id;
                         }
                         if ($page !== []) {
-                            $consumePage($company, $table, $page, $pageBytes);
+                            // Dependency reads use this very transaction and company. The
+                            // capability expires even if the consumer throws or retains it.
+                            $lease = (object)['active' => true];
+                            $lookup = fn(string $relatedTable, string $column, array $ids): iterable
+                                => $this->related($company, $relatedTable, $column, $ids, $lease);
+                            try {
+                                $consumePage($company, $table, $page, $pageBytes, $lookup);
+                            } finally {
+                                $lease->active = false;
+                            }
                             $counts[$company][$table] += count($page);
                             $total += count($page);
                             $bytes += $pageBytes;
@@ -200,6 +204,71 @@ final class AkauntingDatabaseExtractor {
                 ? 'exceeds_input_limits' : 'requires_preview',
             'sourceAttested' => false, 'applyAuthorized' => false,
         ];
+    }
+
+    /** The same explicit, size-bounded source projection for sequential and dependency reads. */
+    private function projection(string $table): string {
+        $list = DatabaseSchema::columns($table);
+        return implode(', ', array_map(static function (string $c): string {
+            $cast = 'CAST(`' . $c . '` AS CHAR CHARACTER SET utf8mb4)';
+            return 'IF(LENGTH(' . $cast . ') > ' . DatabaseSchema::MAX_VALUE_BYTES
+                . ", CONCAT(CHAR(0 USING utf8mb4), 'lfa-omitted:', LENGTH(" . $cast . "), ':', SHA2(" . $cast
+                . ', 256)), IF(LEFT(' . $cast . ', 1) = CHAR(0 USING utf8mb4), CONCAT(CHAR(0 USING utf8mb4), '
+                . "'lfa-literal:', " . $cast . '), ' . $cast . ')) AS `' . $c . '`';
+        }, $list));
+    }
+
+    /**
+     * Related rows for a bounded set of positive IDs, ordered by foreign key
+     * and then primary key. No LIMIT on the complete relationship.
+     * The caller may consume the iterator only during its scan callback.
+     */
+    private function related(int $company, string $table, string $column, array $ids, \stdClass $lease): iterable {
+        $allowed = ['transactions' => ['account_id', 'document_id'],
+            'document_items' => ['document_id'], 'document_totals' => ['document_id'],
+            'document_item_taxes' => ['document_id', 'document_item_id']];
+        if (!isset(DatabaseSchema::tables()[$table]) || ($column !== 'id' && !in_array($column, $allowed[$table] ?? [], true))
+            || !array_is_list($ids) || count($ids) > DatabaseSchema::PAGE) {
+            throw new DomainException('database_invalid_related_scope');
+        }
+        if ($ids === []) return;
+        foreach ($ids as $id) {
+            if (!is_string($id) || preg_match('/^[1-9][0-9]{0,19}$/D', $id) !== 1) {
+                throw new DomainException('database_invalid_related_scope');
+            }
+        }
+        $ids = array_values(array_unique($ids));
+        $allowedIds = array_fill_keys($ids, true);
+        $key = '`src`.`' . $column . '`';
+        $sql = 'SELECT ' . $this->projection($table) . ' FROM ' . $this->table($table)
+            . ' AS `src` WHERE `src`.`company_id` = ? AND ' . $key . ' IN ('
+            . implode(', ', array_fill(0, count($ids), '?')) . ') AND ('
+            . $key . ' > ? OR (' . $key . ' = ? AND `src`.`id` > ?)) ORDER BY '
+            . $key . ' ASC, `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE;
+        $lastKey = '0';
+        $lastId = '0';
+        do {
+            if (!$lease->active) throw new DomainException('database_related_snapshot_closed');
+            $page = $this->run($sql, [$company, ...$ids, $lastKey, $lastKey, $lastId]);
+            foreach ($page as $row) {
+                if (!$lease->active) throw new DomainException('database_related_snapshot_closed');
+                $fk = (string)$row[$column];
+                $id = (string)$row['id'];
+                if ((string)$row['company_id'] !== (string)$company || !isset($allowedIds[$fk])
+                    || preg_match('/^[1-9][0-9]{0,19}$/D', $id) !== 1
+                    || self::compareId($fk, $lastKey) < 0
+                    || ($fk === $lastKey && self::compareId($id, $lastId) <= 0)) {
+                    throw new DomainException('database_scope_violation');
+                }
+                $lastKey = $fk;
+                $lastId = $id;
+                yield $row;
+            }
+        } while (count($page) === DatabaseSchema::PAGE);
+    }
+
+    private static function compareId(string $a, string $b): int {
+        return strlen($a) <=> strlen($b) ?: strcmp($a, $b);
     }
 
     private function assertQualified(): array {

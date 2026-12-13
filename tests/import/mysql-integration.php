@@ -350,6 +350,43 @@ try {
         $throws(fn() => $scanner->scan([2], static function (): void {
             throw new DomainException('synthetic_consumer_interrupted');
         }), 'synthetic_consumer_interrupted'));
+    $streamCount = 0;
+    $streamHash = hash_init('sha256');
+    $streamScope = true;
+    $streamBegan = false;
+    $streamResult = (new AkauntingDatabaseBundleConverter())->stream($scanner, [2], 'akaunting-test', [],
+        static function (string $cutoff, array $storage, array $unavailable) use (&$streamBegan): void {
+            $streamBegan = $cutoff !== '' && $storage !== [];
+        },
+        static function (int $company, string $resource, array $page) use (&$streamCount, $streamHash, &$streamScope): void {
+            $streamScope = $streamScope && $company === 2 && count($page) <= 10;
+            if ($resource !== 'contacts') return;
+            foreach ($page as $record) {
+                ++$streamCount;
+                hash_update($streamHash, $record['id'] . "\n");
+            }
+        });
+    $expectedStreamHash = hash_init('sha256');
+    foreach ([['6'], range(1000, 2199), range(3000, 13000)] as $group) {
+        foreach ($group as $id) hash_update($expectedStreamHash, (string)$id . "\n");
+    }
+    $check('actual PDO streaming conversion crosses both old limits without accumulating a bundle',
+        $streamBegan && $streamScope && $streamCount === 11202
+        && $streamResult['report']['records'] === $streamResult['source']['records']
+        && hash_final($streamHash) === hash_final($expectedStreamHash));
+    $expiredLookup = null;
+    $relatedScope = true;
+    $scanner->scan([2], static function (int $company, string $table, array $page, int $bytes, callable $lookup)
+        use (&$expiredLookup, &$relatedScope): void {
+        if ($expiredLookup !== null) return;
+        $expiredLookup = $lookup;
+        $related = iterator_to_array($lookup('contacts', 'id', ['6', '1000']), false);
+        $relatedScope = $company === 2 && array_column($related, 'id') === ['6', '1000']
+            && array_column($related, 'company_id') === ['2', '2'];
+    });
+    $check('actual PDO related lookup stays in company and expires after snapshot callback',
+        $relatedScope && $expiredLookup !== null
+        && $throws(fn() => iterator_to_array($expiredLookup('contacts', 'id', ['6'])), 'database_related_snapshot_closed'));
     $largeInventory = $scanner->inventory([2]);
     $check('inventory completes beyond both limits after interrupted scan and includes only metadata',
         $largeInventory['counts'] === $scan['counts'] && $largeInventory['valueBytes'] === $scan['valueBytes']
