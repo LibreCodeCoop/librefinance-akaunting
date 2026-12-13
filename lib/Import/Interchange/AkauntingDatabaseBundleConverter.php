@@ -187,7 +187,8 @@ final class AkauntingDatabaseBundleConverter {
         foreach (DatabaseSchema::order() as $table) {
             $cfg = DatabaseSchema::tables()[$table];
             foreach ($tables[$table] ?? [] as $row) {
-                if (preg_match('/^[0-9]{1,19}$/D', (string)$row['id']) !== 1) {
+                // Positive decimal id of at most 20 digits, the same range the extractor accepts (BIGINT UNSIGNED).
+                if (preg_match('/^[1-9][0-9]{0,19}$/D', (string)$row['id']) !== 1) {
                     $this->fail('database_invalid_identity');
                 }
                 $resource = match ($table) {
@@ -221,7 +222,7 @@ final class AkauntingDatabaseBundleConverter {
         foreach ($tables['document_totals'] ?? [] as $t) {
             // Only totals that belong to a document of this company and carry the same document type.
             $totals[(string)($t['document_id'] ?? '')][] = ['code' => $t['code'] ?? null, 'amount' => $t['amount'] ?? null,
-                'deleted' => ($t['deleted_at'] ?? null) !== null];
+                'type' => $t['type'] ?? null, 'deleted' => ($t['deleted_at'] ?? null) !== null];
         }
         $contactActive = [];
         foreach ($tables['contacts'] ?? [] as $c) {
@@ -490,8 +491,10 @@ final class AkauntingDatabaseBundleConverter {
             $v = $row[$column] ?? null;
             return is_string($v) && $v !== '' ? $v : null;
         };
-        $name = $text('name');
-        if ($name === null || strlen($name) > 150 || preg_match('//u', $name) !== 1) {
+        $name = $this->canonicalText($row['name'] ?? null, 150);
+        if ($name === null) {
+            // Empty, over-long, non-UTF-8, control characters or surrounding whitespace: the core layout copies
+            // values as-is, so a non-canonical name is withheld (the original stays in fields.observed).
             return [null, ['name_unqualified']];
         }
         if ($resource === 'categories') {
@@ -559,7 +562,8 @@ final class AkauntingDatabaseBundleConverter {
         if (!is_string($currency) || preg_match('/^[A-Z]{3}$/D', $currency) !== 1) {
             $reasons[] = 'currency_unavailable';
         }
-        $rows = $context['totals'][(string)($row['id'] ?? '')] ?? [];
+        $rows = array_values(array_filter($context['totals'][(string)($row['id'] ?? '')] ?? [],
+            static fn(array $t): bool => ($t['type'] ?? null) === ($row['type'] ?? null)));
         foreach (['sub_total' => 'subtotal', 'tax' => 'tax'] as $code => $name) {
             $matching = array_values(array_filter($rows, static fn(array $t): bool => $t['code'] === $code));
             if ($matching === []) {
@@ -648,6 +652,12 @@ final class AkauntingDatabaseBundleConverter {
         $rows = array_values(array_filter($context['totals'][$id] ?? [], static fn(array $t): bool => !$t['deleted']));
         $byCode = [];
         foreach ($rows as $t) {
+            // A total row must carry the same document type as its document; otherwise it is another
+            // document's evidence and the document is withheld (the raw rows stay preserved).
+            if (($t['type'] ?? null) !== ($row['type'] ?? null)) {
+                $why[] = 'total_type_conflict';
+                continue;
+            }
             if (!in_array($t['code'], ['sub_total', 'total', 'tax', 'discount', 'item_discount'], true)) {
                 $why[] = 'total_code_unsupported';
                 continue;
@@ -755,7 +765,9 @@ final class AkauntingDatabaseBundleConverter {
             $paid += (int)$amount;
             $paymentIds[] = (string)$tx['id'];
         }
-        if ($total !== null && $paid > (int)$total) {
+        if ($paid > NeutralRecordLayout::MAX_AMOUNT) {
+            $why[] = 'paid_out_of_range';
+        } elseif ($total !== null && $paid > (int)$total) {
             $why[] = 'paid_exceeds_total';
         } elseif ($total !== null && is_string($status)) {
             // Display status is never proof of settlement, but it must not contradict the proven amount.
@@ -828,7 +840,7 @@ final class AkauntingDatabaseBundleConverter {
     private function lineEvidence(array $line, int $p, array $context): array {
         $why = [];
         $name = $line['name'] ?? null;
-        if (!is_string($name) || $name === '' || strlen($name) > 255 || preg_match('//u', $name) !== 1) {
+        if ($this->canonicalText($name, 255) === null) {
             $why[] = 'description_unqualified';
         }
         if (!is_string($line['quantity'] ?? null) || preg_match('/^1(?:\.0+)?$/D', $line['quantity']) !== 1) {
@@ -879,7 +891,7 @@ final class AkauntingDatabaseBundleConverter {
         if ($layout === null || !in_array($state, $layout['states'], true)) {
             return [null, ['state_not_qualified']];
         }
-        if (!is_string($name) || $name === '' || strlen($name) > 150 || preg_match('//u', $name) !== 1
+        if ($this->canonicalText($name, 150) === null
             || !in_array($kind, ['bank', 'cash'], true)) {
             return [null, ['account_identity_unqualified']];
         }
@@ -931,7 +943,7 @@ final class AkauntingDatabaseBundleConverter {
             $fields['number'] = $number;
         }
         $bank = $row['bank_name'] ?? null;
-        if (is_string($bank) && $bank !== '' && strlen($bank) <= 150 && preg_match('//u', $bank) === 1) {
+        if ($this->canonicalText($bank, 150) !== null) {
             $fields['bank_name'] = $bank;
         }
         $money = [];
@@ -955,7 +967,7 @@ final class AkauntingDatabaseBundleConverter {
             return [null, ['state_not_qualified']];
         }
         if (!is_string($sku) || preg_match('/^[A-Z0-9._-]{1,48}$/D', $sku) !== 1
-            || !is_string($name) || $name === '' || strlen($name) > 160 || preg_match('//u', $name) !== 1
+            || $this->canonicalText($name, 160) === null
             || !in_array($kind, ['product', 'service'], true)) {
             return [null, ['catalog_identity_unqualified']];
         }
@@ -970,7 +982,7 @@ final class AkauntingDatabaseBundleConverter {
         $fields = ['layout' => $layout['id'], 'sku' => $sku, 'name' => $name,
             'item_kind' => $kind, 'enabled' => $state === 'active'];
         $desc = $row['description'] ?? null;
-        if (is_string($desc) && $desc !== '' && strlen($desc) <= 4000 && preg_match('//u', $desc) === 1) {
+        if ($this->canonicalText($desc, 4000, true) !== null) {
             $fields['description'] = $desc;
         }
         $values = ['unit_price' => $sale, 'sale_price' => $sale];
@@ -1020,13 +1032,28 @@ final class AkauntingDatabaseBundleConverter {
             return null;
         }
         $drop = 4 - $precision;
-        if ($drop === 0 || $minor === '0') {
-            return $minor;
+        if ($drop !== 0 && $minor !== '0') {
+            if (strlen($minor) <= $drop || substr($minor, -$drop) !== str_repeat('0', $drop)) {
+                return null;
+            }
+            $minor = substr($minor, 0, -$drop);
         }
-        if (strlen($minor) <= $drop || substr($minor, -$drop) !== str_repeat('0', $drop)) {
+        // Native money bound of the core layouts (NeutralRecordLayout::MAX_AMOUNT): a larger amount is never
+        // emitted as a qualified money row, so the record is withheld instead of aborting the whole preview.
+        return strlen($minor) > 13 || (int)$minor > NeutralRecordLayout::MAX_AMOUNT ? null : $minor;
+    }
+
+    /**
+     * Text a core layout may copy as-is: non-empty, within the byte bound, valid UTF-8, no control characters
+     * (unless multiline) and no leading or trailing whitespace. Never trims or rewrites; null means withhold.
+     */
+    private function canonicalText(mixed $value, int $max, bool $multiline = false): ?string {
+        if (!is_string($value) || $value === '' || strlen($value) > $max || preg_match('//u', $value) !== 1
+            || preg_match('/^[\s\p{Z}]|[\s\p{Z}]$/uD', $value) === 1
+            || (!$multiline && preg_match('/\p{Cc}/u', $value) === 1)) {
             return null;
         }
-        return substr($minor, 0, -$drop);
+        return $value;
     }
 
     private function day(mixed $value): ?string {

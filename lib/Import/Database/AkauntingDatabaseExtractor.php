@@ -61,11 +61,15 @@ final class AkauntingDatabaseExtractor {
             do {
                 $page = $this->run('SELECT CAST(`id` AS CHAR) AS `id`, CAST(`enabled` AS CHAR) AS `enabled`, '
                     . 'CAST(`deleted_at` AS CHAR) AS `deleted_at` FROM ' . $this->table('companies')
-                    . ' AS `src` WHERE `src`.`id` > ? ORDER BY `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE, [$last]);
+                    . ' AS `src` WHERE `src`.`id` > CAST(? AS DECIMAL(20,0)) ORDER BY `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE, [$last]);
                 foreach ($page as $row) {
-                    $rows[] = ['id' => (int)$row['id'], 'enabled' => $row['enabled'] === '1',
-                        'deleted' => $row['deleted_at'] !== null];
                     $last = $row['id'];
+                    // Only identities a connection can select (1..4294967295, the DatabaseConnection company
+                    // range) are listed; the cursor still advances over any other id.
+                    if (preg_match('/^[1-9][0-9]{0,9}$/D', $row['id']) === 1 && (int)$row['id'] <= 4294967295) {
+                        $rows[] = ['id' => (int)$row['id'], 'enabled' => $row['enabled'] === '1',
+                            'deleted' => $row['deleted_at'] !== null];
+                    }
                 }
                 if (count($rows) > 1000) {
                     throw new DomainException('database_bundle_limit');
@@ -150,8 +154,16 @@ final class AkauntingDatabaseExtractor {
                             . ', 256)), IF(LEFT(' . $cast . ', 1) = CHAR(0 USING utf8mb4), CONCAT(CHAR(0 USING utf8mb4), '
                             . "'lfa-literal:', " . $cast . '), ' . $cast . ')) AS `' . $c . '`';
                     }, $list));
+                    // Keyset paging starts above zero, so a zero or negative id (signed columns allow it) would be
+                    // skipped silently and the resource reported complete. Refuse it explicitly instead.
+                    if ($this->run('SELECT 1 AS `x` FROM ' . $this->table($table)
+                        . ' AS `src` WHERE `src`.`company_id` = ? AND `src`.`id` <= 0 LIMIT 1', [$company]) !== []) {
+                        throw new DomainException('database_invalid_identity');
+                    }
+                    // The cursor is compared as an exact DECIMAL, never as a float, so 20-digit ids stay exact.
                     $sql = 'SELECT ' . $select . ' FROM ' . $this->table($table)
-                        . ' AS `src` WHERE `src`.`company_id` = ? AND `src`.`id` > ? ORDER BY `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE;
+                        . ' AS `src` WHERE `src`.`company_id` = ? AND `src`.`id` > CAST(? AS DECIMAL(20,0))'
+                        . ' ORDER BY `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE;
                     $last = '0';
                     do {
                         $page = $this->run($sql, [$company, $last]);
