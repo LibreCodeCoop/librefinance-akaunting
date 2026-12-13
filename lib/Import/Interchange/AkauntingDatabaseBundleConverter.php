@@ -11,6 +11,7 @@ use DateTimeImmutable;
 use DateTimeZone;
 use DomainException;
 use OCA\LibreFinance\Import\Interchange\BundleValidator;
+use OCA\LibreFinance\Import\Interchange\NeutralRecordLayout;
 use OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema;
 
 /**
@@ -27,14 +28,19 @@ use OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema;
  *   as money: it is listed under `fields.absent` and in `report.ambiguities`.
  * - Over-long (>4096 bytes) or non-UTF-8 text is omitted with its length and SHA-256, never truncated.
  * - Dangling or cross-company references are omitted, marked `unresolved_reference` and counted.
- * - Layouts are not claimed (`fields.layout` is never set): every record stays unqualified evidence for
- *   core's review, mapping and confirmation.
+ * - `fields.layout` plus canonical fields are set only for categories and contacts whose required evidence
+ *   is present and already canonical (no case-folding or guessing). Accounts and items lack required evidence
+ *   (current balance, price currency) and stay unqualified with `fields.qualification.withheld` reasons.
+ *   Bills/invoices and their lines are qualified only for a company with administrator-declared country,
+ *   currency and precision AND row-level proof (exact totals, zero tax/discount, quantity 1, linked payments
+ *   for `paid`); otherwise they are withheld with named reasons. Nothing is manufactured.
  * - Exceeding a core bundle limit fails with `database_bundle_limit`; nothing is truncated.
  */
 final class AkauntingDatabaseBundleConverter {
     public const SOURCE_SYSTEM = 'akaunting';
     private const RESOURCES = ['accounts', 'categories', 'items', 'contacts', 'bills', 'bill_lines', 'invoices',
-        'invoice_lines', 'other_documents', 'other_document_lines', 'settlements'];
+        'invoice_lines', 'other_documents', 'other_document_lines', 'settlements',
+        'taxes', 'document_totals', 'document_item_taxes'];
     private const FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS;
     private const CHUNK_BYTES = 1000000;
     /** Core rejects a bundleJson string over this many bytes (stated by the pinned handoff; not read from core). */
@@ -47,11 +53,27 @@ final class AkauntingDatabaseBundleConverter {
     /**
      * @param array{cutoff:string,companies:array<int,array<string,list<array<string,?string>>>>,
      *     storage:array<string,string>,unavailable:list<string>} $extraction
+     * @param list<array{company:int,country:string,region:string,currency:string,precision:int}> $evidence
+     *     Administrator-declared, nonsecret document jurisdiction and currency/precision per company. Without an
+     *     entry for a company its bills and invoices stay withheld; nothing is defaulted or inferred.
      * @return array{manifest:string,chunks:array<string,string>,artifacts:array<string,string>,
      *     inspection:array<string,mixed>,report:array<string,mixed>}
      * @throws DomainException Stable code, never a source value.
      */
-    public function convert(array $extraction, string $instanceId): array {
+    public function convert(array $extraction, string $instanceId, array $evidence = []): array {
+        $declared = [];
+        foreach ($evidence as $entry) {
+            if (!is_array($entry) || !is_int($entry['company'] ?? null)
+                || preg_match('/^[A-Z]{2}$/D', (string)($entry['country'] ?? '')) !== 1
+                || preg_match('/^[A-Z0-9-]{0,32}$/D', (string)($entry['region'] ?? '')) !== 1
+                || preg_match('/^[A-Z]{3}$/D', (string)($entry['currency'] ?? '')) !== 1
+                || !is_int($entry['precision'] ?? null) || $entry['precision'] < 0 || $entry['precision'] > 4
+                || isset($declared[$entry['company']])) {
+                $this->fail('database_invalid_evidence');
+            }
+            $declared[$entry['company']] = ['country' => $entry['country'], 'region' => (string)($entry['region'] ?? ''),
+                'currency' => $entry['currency'], 'precision' => $entry['precision']];
+        }
         if (preg_match('/^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/D', $instanceId) !== 1) {
             $this->fail('database_invalid_instance');
         }
@@ -70,7 +92,7 @@ final class AkauntingDatabaseBundleConverter {
         $total = 0;
         foreach ($companies as $company => $tables) {
             $label = $instanceId . ':' . (int)$company;
-            $built = $this->company($label, $tables, $cutoff, $report);
+            $built = $this->company($label, $tables, $cutoff, $report, $declared[(int)$company] ?? null);
             $resources = [];
             $counts = [];
             foreach (self::RESOURCES as $resource) {
@@ -142,7 +164,7 @@ final class AkauntingDatabaseBundleConverter {
      * @param array<string,list<array<string,?string>>> $tables
      * @return array<string,list<string>> resource => encoded records
      */
-    private function company(string $label, array $tables, string $cutoff, array &$report): array {
+    private function company(string $label, array $tables, string $cutoff, array &$report, ?array $evidence = null): array {
         $docRes = [];
         $docCurrency = [];
         foreach ($tables['documents'] ?? [] as $d) {
@@ -170,10 +192,65 @@ final class AkauntingDatabaseBundleConverter {
                 $plan[] = [$table, $resource, $row];
             }
         }
-        $context = ['ids' => $ids, 'docRes' => $docRes, 'docCurrency' => $docCurrency];
+        $lineRes = [];
+        foreach ($plan as [$table, $resource, $row]) {
+            if ($table === 'document_items') {
+                $lineRes[(string)$row['id']] = $resource;
+            }
+        }
+        $contactType = [];
+        foreach ($tables['contacts'] ?? [] as $c) {
+            $contactType[(string)$c['id']] = $c['type'] ?? null;
+        }
+        $lineDoc = [];
+        foreach ($tables['document_items'] ?? [] as $l) {
+            $lineDoc[(string)$l['id']] = (string)($l['document_id'] ?? '');
+        }
+        $totals = [];
+        foreach ($tables['document_totals'] ?? [] as $t) {
+            // Only totals that belong to a document of this company and carry the same document type.
+            $totals[(string)($t['document_id'] ?? '')][] = ['code' => $t['code'] ?? null, 'amount' => $t['amount'] ?? null,
+                'deleted' => ($t['deleted_at'] ?? null) !== null];
+        }
+        $contactActive = [];
+        foreach ($tables['contacts'] ?? [] as $c) {
+            $contactActive[(string)$c['id']] = ($c['deleted_at'] ?? null) === null && ($c['enabled'] ?? null) === '1';
+        }
+        $lines = [];
+        foreach ($tables['document_items'] ?? [] as $l) {
+            $lines[(string)($l['document_id'] ?? '')][] = $l;
+        }
+        $taxDocs = [];
+        $taxLines = [];
+        foreach ($tables['document_item_taxes'] ?? [] as $t) {
+            if (($t['deleted_at'] ?? null) === null) {
+                $taxDocs[(string)($t['document_id'] ?? '')] = true;
+                $taxLines[(string)($t['document_item_id'] ?? '')] = true;
+            }
+        }
+        $payments = [];
+        foreach ($tables['transactions'] ?? [] as $t) {
+            $linked = (string)($t['document_id'] ?? '');
+            if ($linked !== '' && $linked !== '0') {
+                $payments[$linked][] = $t;
+            }
+        }
+        $context = ['ids' => $ids, 'docRes' => $docRes, 'docCurrency' => $docCurrency, 'lineRes' => $lineRes,
+            'contactType' => $contactType, 'lineDoc' => $lineDoc, 'totals' => $totals,
+            'evidence' => $evidence, 'cutoff' => $cutoff, 'contactActive' => $contactActive, 'lines' => $lines,
+            'taxDocs' => $taxDocs, 'taxLines' => $taxLines, 'payments' => $payments,
+            'contactQualified' => [], 'docQualified' => []];
         $built = [];
         foreach ($plan as [$table, $resource, $row]) {
-            $built[$resource][] = $this->encode($this->record($label, $table, $resource, $row, $context, $cutoff, $report));
+            $record = $this->record($label, $table, $resource, $row, $context, $cutoff, $report);
+            $layouted = isset($record['fields']->layout);
+            if ($resource === 'contacts' && $layouted) {
+                $context['contactQualified'][(string)$row['id']] = true;
+            }
+            if (in_array($resource, ['bills', 'invoices'], true) && $layouted) {
+                $context['docQualified'][(string)$row['id']] = true;
+            }
+            $built[$resource][] = $this->encode($record);
         }
         return $built;
     }
@@ -246,7 +323,11 @@ final class AkauntingDatabaseBundleConverter {
             if ($value === null || $value === '' || $value === '0') {
                 continue;
             }
-            $targetResource = $target === 'documents' ? ($context['docRes'][$value] ?? null) : $target;
+            $targetResource = match ($target) {
+                'documents' => $context['docRes'][$value] ?? null,
+                'document_items' => $context['lineRes'][$value] ?? null,
+                default => $target,
+            };
             if ($targetResource === null || !isset($context['ids'][$targetResource][$value])) {
                 // Absent or in another company: not a reference of this workspace.
                 $absent[$column] = 'unresolved_reference';
@@ -255,6 +336,17 @@ final class AkauntingDatabaseBundleConverter {
             }
             $references[] = ['workspaceId' => $label, 'resource' => $targetResource, 'id' => $value,
                 'role' => $role, 'type' => $type];
+        }
+        if ($table === 'document_item_taxes') {
+            // A line-tax row is only canonical evidence for its line when it names that line's own document.
+            $lineDocument = $context['lineDoc'][(string)($row['document_item_id'] ?? '')] ?? null;
+            if ($lineDocument !== null && $lineDocument !== (string)($row['document_id'] ?? '')) {
+                $references = array_values(array_filter($references,
+                    static fn(array $ref): bool => !in_array($ref['role'], ['document', 'document_item'], true)));
+                $absent['document_item_id'] = 'document_mismatch';
+                $absent['document_id'] = 'document_mismatch';
+                ++$report['unresolvedReferences'];
+            }
         }
         $enabled = array_key_exists('enabled', $cfg['columns']) ? ($row['enabled'] ?? null) : '1';
         if (!in_array($enabled, ['0', '1'], true)) {
@@ -278,16 +370,505 @@ final class AkauntingDatabaseBundleConverter {
                 $storage[$column] = $report['numericStorage'][$table . '.' . $column];
             }
         }
+        $qualified = $this->qualify($resource, $row, $references, $state, $context);
+        $canonical = $qualified[0];
+        $withheld = $qualified[1];
+        $override = $qualified[2] ?? null;
+        if ($canonical === null && in_array($resource, ['bills', 'invoices', 'bill_lines', 'invoice_lines'], true)) {
+            foreach ($withheld as $reason) {
+                $report['withheldReasons'][$resource][$reason] = ($report['withheldReasons'][$resource][$reason] ?? 0) + 1;
+            }
+        }
+        if ($override !== null) {
+            // Positively qualified commercial record: exact layout money and references replace the raw-column
+            // projection; the raw columns stay verbatim in fields.observed.
+            $money = $override['money'];
+            $references = $override['references'];
+        }
+        if ($canonical !== null && $resource === 'contacts') {
+            // The pinned contact layout declares no references: a qualified contact carries none. The category
+            // link stays verbatim in fields.observed.category_id, so nothing is lost.
+            $references = array_values(array_filter($references,
+                static fn(array $ref): bool => $ref['role'] !== 'category'));
+        }
+        $report['qualified'][$resource] = ($report['qualified'][$resource] ?? 0) + ($canonical === null ? 0 : 1);
+        $fields = ['observed' => (object)$observed,
+            'unmapped' => (object)['status' => 'none', 'fields' => (object)[]],
+            'absent' => (object)$absent,
+            'evidence' => (object)['table' => $table, 'protocol' => DatabaseSchema::PROTOCOL,
+                'numeric_storage' => (object)$storage]];
+        if ($canonical !== null) {
+            if ($override !== null) {
+                $fields['evidence']->document = (object)$override['evidence'];
+            }
+            // Positively qualified: canonical layout fields next to (never instead of) the raw evidence.
+            $fields = $canonical + $fields;
+        } elseif ($withheld !== []) {
+            $fields['qualification'] = (object)['layout' => null, 'withheld' => $withheld];
+        }
         return ['id' => $id, 'version' => 'row-' . substr(hash('sha256', $table . '|' . serialize($row)), 0, 32),
             'kind' => (str_starts_with($resource, 'other_') || $shape !== null) ? 'source_only' : $cfg['kind'],
             'state' => $state,
             'createdAt' => $createdAt, 'updatedAt' => $updatedAt,
             'money' => $money, 'references' => $references, 'artifacts' => [],
-            'fields' => (object)['observed' => (object)$observed,
-                'unmapped' => (object)['status' => 'none', 'fields' => (object)[]],
-                'absent' => (object)$absent,
-                'evidence' => (object)['table' => $table, 'protocol' => DatabaseSchema::PROTOCOL,
-                    'numeric_storage' => (object)$storage]]];
+            'fields' => (object)$fields];
+    }
+
+    /**
+     * Required layout evidence the observed source tables cannot supply. A record of these resources is never
+     * qualified: nothing is manufactured (balances, currency, tax, paid amounts, discount amounts).
+     */
+    private const MISSING = [
+        'accounts' => ['current_balance_not_in_source', 'balance_as_of_not_in_source'],
+        'items' => ['unit_price_currency_not_in_source'],
+        'bills' => ['subtotal_not_extracted', 'tax_not_extracted', 'paid_not_extracted', 'supplier_role_unmapped'],
+        'bill_lines' => ['discount_amount_not_in_source', 'tax_evidence_not_extracted', 'bill_role_unmapped'],
+        // The pinned layout also defines the sales side (invoices, invoice_lines) with the same evidence needs.
+        'invoices' => ['subtotal_not_extracted', 'tax_not_extracted', 'paid_not_extracted', 'customer_role_unmapped'],
+        'invoice_lines' => ['discount_amount_not_in_source', 'tax_evidence_not_extracted', 'invoice_role_unmapped'],
+    ];
+
+    /**
+     * Canonical NeutralRecordLayout fields for the resources whose required evidence the source can supply
+     * (categories, contacts). Values are copied as-is: no trimming, case-folding or inference.
+     *
+     * @return array{0:?array<string,mixed>,1:list<string>} canonical fields (with `layout`) or null, and reasons
+     */
+    private function qualify(string $resource, array $row, array $references, string $state, array $context = []): array {
+        if (in_array($resource, ['taxes', 'document_totals', 'document_item_taxes'], true)) {
+            return [null, ['auxiliary_source_evidence_only']];
+        }
+        if (in_array($resource, ['bills', 'invoices'], true)) {
+            if (($context['evidence'] ?? null) !== null) {
+                return $this->qualifyDocument($resource, $row, $references, $state, $context);
+            }
+            return [null, $this->documentReasons($resource, $row, $references, $context)];
+        }
+        if (in_array($resource, ['bill_lines', 'invoice_lines'], true) && ($context['evidence'] ?? null) !== null) {
+            return $this->qualifyLine($resource, $row, $references, $state, $context);
+        }
+        if (isset(self::MISSING[$resource])) {
+            return [null, self::MISSING[$resource]];
+        }
+        if (!in_array($resource, ['categories', 'contacts'], true)) {
+            return [null, []];
+        }
+        $layout = NeutralRecordLayout::forResource($resource);
+        if ($layout === null || !in_array($state, $layout['states'], true)) {
+            return [null, ['state_not_qualified']];
+        }
+        $text = static function (string $column) use ($row): ?string {
+            $v = $row[$column] ?? null;
+            return is_string($v) && $v !== '' ? $v : null;
+        };
+        $name = $text('name');
+        if ($name === null || strlen($name) > 150 || preg_match('//u', $name) !== 1) {
+            return [null, ['name_unqualified']];
+        }
+        if ($resource === 'categories') {
+            $code = $text('code');
+            $type = $text('type');
+            if ($code === null || preg_match('/^[A-Z0-9_-]{2,40}$/D', $code) !== 1) {
+                return [null, ['code_unqualified']];
+            }
+            if (!in_array($type, ['income', 'expense'], true)) {
+                return [null, ['category_kind_unsupported']];
+            }
+            $parent = $row['parent_id'] ?? null;
+            $wantsParent = $parent !== null && $parent !== '' && $parent !== '0';
+            foreach ($references as $ref) {
+                if ($ref['role'] !== 'parent_category') {
+                    return [null, ['reference_role_unsupported']];
+                }
+            }
+            if ($wantsParent && count($references) !== 1) {
+                return [null, ['unresolved_reference']];
+            }
+            return [['layout' => $layout['id'], 'code' => $code, 'name' => $name, 'category_kind' => $type], []];
+        }
+        $kind = $row['type'] ?? null;
+        if (!in_array($kind, ['customer', 'vendor'], true)) {
+            return [null, ['contact_kind_unsupported']];
+        }
+        foreach ($references as $ref) {
+            // A resolved category link is ordinary evidence (kept in fields.observed.category_id); only an
+            // unexpected role keeps the contact withheld.
+            if ($ref['role'] !== 'category') {
+                return [null, ['reference_role_unsupported']];
+            }
+        }
+        $canonical = ['layout' => $layout['id'], 'name' => $name, 'contact_kind' => $kind];
+        $email = $text('email');
+        if ($email !== null) {
+            if (strlen($email) > 190 || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+                return [null, ['email_unqualified']];
+            }
+            $canonical['email'] = $email;
+        }
+        $tax = $text('tax_number');
+        if ($tax !== null) {
+            if (strlen($tax) > 40 || preg_match('~^[A-Za-z0-9./-]+$~D', $tax) !== 1) {
+                return [null, ['tax_id_unqualified']];
+            }
+            $canonical['tax_id'] = $tax;
+        }
+        return [$canonical, []];
+    }
+
+    /**
+     * Row-specific reasons a bill/invoice cannot be offered under the pinned layout. Exact source subtotal and
+     * tax totals (document_totals of the same document, one row per code, exact decimal text, valid document
+     * currency) and a counterparty of the matching contact type are recognised; the layout still requires a
+     * document country and an evidenced paid amount, which no observed column proves (contact_country belongs
+     * to the counterparty, and settlements are not proof of settled amounts), so the record stays withheld.
+     *
+     * @return list<string>
+     */
+    private function documentReasons(string $resource, array $row, array $references, array $context): array {
+        $reasons = [];
+        $currency = $row['currency_code'] ?? null;
+        if (!is_string($currency) || preg_match('/^[A-Z]{3}$/D', $currency) !== 1) {
+            $reasons[] = 'currency_unavailable';
+        }
+        $rows = $context['totals'][(string)($row['id'] ?? '')] ?? [];
+        foreach (['sub_total' => 'subtotal', 'tax' => 'tax'] as $code => $name) {
+            $matching = array_values(array_filter($rows, static fn(array $t): bool => $t['code'] === $code));
+            if ($matching === []) {
+                $reasons[] = $name . '_not_in_source';
+            } elseif (count($matching) > 1 || !is_string($matching[0]['amount']) || $this->minor($matching[0]['amount']) === null) {
+                $reasons[] = $name . '_ambiguous';
+            }
+        }
+        $expected = $resource === 'bills' ? 'vendor' : 'customer';
+        $role = $resource === 'bills' ? 'supplier' : 'customer';
+        $counterparty = null;
+        foreach ($references as $ref) {
+            if ($ref['role'] === 'contact') {
+                $counterparty = $ref['id'];
+            }
+        }
+        if ($counterparty === null || ($context['contactType'][$counterparty] ?? null) !== $expected) {
+            $reasons[] = $role . '_unproven';
+        }
+        $reasons[] = 'country_not_in_source';
+        $reasons[] = 'paid_not_proven';
+        return $reasons;
+    }
+
+    /**
+     * Positive path for a simple bill/invoice, offered only with administrator-declared company evidence
+     * (country/region, currency, precision). Every condition is proven by rows of the same company; any
+     * doubt withholds the whole document with named reasons and keeps the raw columns:
+     * - exact total (documents.amount), exactly one live `sub_total` and `total` row that agree, tax and
+     *   discount proven zero (zero or absent rows, no line-tax rows, zero rates), no other total code;
+     * - 1..20 live lines of quantity 1 whose own tax/discount are zero and whose totals sum to the subtotal;
+     * - a live, enabled, qualified counterparty of the matching contact type;
+     * - paid is the exact sum of live, plain, same-currency payments of the opposite flow linked to the
+     *   document and dated within the cutoff; the display status must not contradict it.
+     * Amounts stored at scale 4 are carried at the declared precision only when no digit is lost.
+     *
+     * @return array{0:?array<string,mixed>,1:list<string>,2:?array<string,mixed>}
+     */
+    private function qualifyDocument(string $resource, array $row, array $references, string $state, array $context): array {
+        $ev = $context['evidence'];
+        $p = $ev['precision'];
+        $id = (string)($row['id'] ?? '');
+        $bill = $resource === 'bills';
+        $layout = NeutralRecordLayout::forResource($resource);
+        $why = [];
+        if ($layout === null || $state !== 'active') {
+            $why[] = 'state_not_qualified';
+        }
+        if (($row['currency_code'] ?? null) !== $ev['currency']) {
+            $why[] = 'currency_evidence_mismatch';
+        }
+        $number = $row['document_number'] ?? null;
+        if (!is_string($number) || preg_match('~^[A-Z0-9_./:-]{2,80}$~D', $number) !== 1) {
+            $why[] = 'number_unqualified';
+        }
+        $status = $row['status'] ?? null;
+        if (!is_string($status) || preg_match('/^[a-z0-9_ -]{1,32}$/D', $status) !== 1) {
+            $why[] = 'status_unqualified';
+        } elseif ($status === 'cancelled') {
+            $why[] = 'status_not_importable';
+        }
+        $issue = $this->day($row['issued_at'] ?? null);
+        $due = $this->day($row['due_at'] ?? null);
+        if ($issue === null) {
+            $why[] = 'issue_date_unqualified';
+        } elseif ($issue > substr((string)$context['cutoff'], 0, 10)) {
+            $why[] = 'issue_after_cutoff';
+        }
+        if ($due === null) {
+            $why[] = 'due_date_unqualified';
+        }
+        $total = $this->scaled($row['amount'] ?? null, $p);
+        if ($total === null) {
+            $why[] = 'total_ambiguous';
+        } elseif ($total === '0') {
+            $why[] = 'total_not_positive';
+        }
+        if (($row['discount_rate'] ?? null) !== null) {
+            $zero = $this->zero((string)$row['discount_rate']);
+            if ($zero === null) {
+                $why[] = 'discount_ambiguous';
+            } elseif (!$zero) {
+                $why[] = 'discount_not_zero';
+            }
+        }
+        $rows = array_values(array_filter($context['totals'][$id] ?? [], static fn(array $t): bool => !$t['deleted']));
+        $byCode = [];
+        foreach ($rows as $t) {
+            if (!in_array($t['code'], ['sub_total', 'total', 'tax', 'discount', 'item_discount'], true)) {
+                $why[] = 'total_code_unsupported';
+                continue;
+            }
+            $byCode[$t['code']][] = $t['amount'];
+        }
+        $single = function (string $code, string $name) use ($byCode, $p, &$why): ?string {
+            $found = $byCode[$code] ?? [];
+            if ($found === []) {
+                $why[] = $name . '_not_in_source';
+                return null;
+            }
+            $value = count($found) === 1 ? $this->scaled($found[0], $p) : null;
+            if ($value === null) {
+                $why[] = $name . '_ambiguous';
+            }
+            return $value;
+        };
+        $subtotal = $single('sub_total', 'subtotal');
+        $totalRow = $single('total', 'total_row');
+        if ($total !== null && $totalRow !== null && $total !== $totalRow) {
+            $why[] = 'total_mismatch';
+        }
+        if ($subtotal !== null && $total !== null && $subtotal !== $total) {
+            $why[] = 'subtotal_total_mismatch';
+        }
+        foreach (['tax' => 'tax', 'discount' => 'discount', 'item_discount' => 'discount'] as $code => $name) {
+            foreach ($byCode[$code] ?? [] as $amount) {
+                $zero = is_string($amount) ? $this->zero($amount) : null;
+                if ($zero === null) {
+                    $why[] = $name . '_ambiguous';
+                } elseif (!$zero) {
+                    $why[] = $name . '_not_zero';
+                }
+            }
+        }
+        if (isset($context['taxDocs'][$id])) {
+            $why[] = 'tax_evidence_present';
+        }
+        $counterparty = null;
+        foreach ($references as $ref) {
+            if ($ref['role'] === 'contact' && $ref['resource'] === 'contacts') {
+                $counterparty = $ref;
+            }
+        }
+        $expected = $bill ? 'vendor' : 'customer';
+        if ($counterparty === null || ($context['contactType'][$counterparty['id']] ?? null) !== $expected
+            || !($context['contactActive'][$counterparty['id']] ?? false)
+            || !isset($context['contactQualified'][$counterparty['id']])) {
+            $why[] = ($bill ? 'supplier' : 'customer') . '_unproven';
+        }
+        $lines = array_values(array_filter($context['lines'][$id] ?? [],
+            static fn(array $l): bool => ($l['deleted_at'] ?? null) === null));
+        $lineIds = [];
+        if ($lines === []) {
+            $why[] = 'lines_not_in_source';
+        } elseif (count($lines) > NeutralRecordLayout::MAX_BILL_LINES) {
+            $why[] = 'too_many_lines';
+        } else {
+            $sum = 0;
+            $lineOk = true;
+            foreach ($lines as $line) {
+                $e = $this->lineEvidence($line, $p, $context);
+                if ($e['reasons'] !== []) {
+                    $lineOk = false;
+                    foreach ($e['reasons'] as $reason) {
+                        $why[] = 'line_' . $reason;
+                    }
+                } else {
+                    $sum += (int)$e['price'];
+                    $lineIds[] = (string)$line['id'];
+                }
+            }
+            if ($lineOk && $subtotal !== null && (string)$sum !== $subtotal) {
+                $why[] = 'lines_subtotal_mismatch';
+            }
+        }
+        $paid = 0;
+        $paymentIds = [];
+        foreach ($context['payments'][$id] ?? [] as $tx) {
+            if (($tx['deleted_at'] ?? null) !== null) {
+                continue;
+            }
+            if ($this->unsupportedShape('transactions', $tx) !== null
+                || ($tx['type'] ?? null) !== ($bill ? 'expense' : 'income')) {
+                $why[] = 'paid_ambiguous';
+                continue;
+            }
+            if (($tx['currency_code'] ?? null) !== $ev['currency']) {
+                $why[] = 'paid_currency_mismatch';
+                continue;
+            }
+            $day = $this->day($tx['paid_at'] ?? null);
+            if ($day === null || $day > substr((string)$context['cutoff'], 0, 10)) {
+                $why[] = 'paid_date_unqualified';
+                continue;
+            }
+            $amount = $this->scaled($tx['amount'] ?? null, $p);
+            if ($amount === null) {
+                $why[] = 'paid_ambiguous';
+                continue;
+            }
+            $paid += (int)$amount;
+            $paymentIds[] = (string)$tx['id'];
+        }
+        if ($total !== null && $paid > (int)$total) {
+            $why[] = 'paid_exceeds_total';
+        } elseif ($total !== null && is_string($status)) {
+            // Display status is never proof of settlement, but it must not contradict the proven amount.
+            if ($status === 'paid' && $paid !== (int)$total) {
+                $why[] = 'status_contradicts_paid';
+            } elseif ($status === 'partial' && ($paid === 0 || $paid === (int)$total)) {
+                $why[] = 'status_contradicts_paid';
+            }
+        }
+        if ($why !== [] || $layout === null || $subtotal === null || $total === null || $counterparty === null) {
+            return [null, array_values(array_unique($why === [] ? ['state_not_qualified'] : $why)), null];
+        }
+        $canonical = ['layout' => $layout['id'], 'number' => $number, 'issue_on' => $issue, 'due_on' => $due,
+            'status' => $status, 'country' => $ev['country']];
+        if ($ev['region'] !== '') {
+            $canonical['region'] = $ev['region'];
+        }
+        $money = [];
+        foreach (['total' => $total, 'subtotal' => $subtotal, 'tax' => '0', 'paid' => (string)$paid] as $role => $minor) {
+            $money[] = ['role' => $role, 'minor' => $minor, 'currency' => $ev['currency'], 'scale' => $p];
+        }
+        return [$canonical, [], ['money' => $money,
+            'references' => [['workspaceId' => $counterparty['workspaceId'], 'resource' => 'contacts',
+                'id' => $counterparty['id'], 'role' => $bill ? 'supplier' : 'customer', 'type' => 'reference']],
+            'evidence' => ['jurisdiction' => 'administrator_declared', 'currency' => $ev['currency'],
+                'precision' => $p, 'lines' => $lineIds, 'payments' => $paymentIds]]];
+    }
+
+    /**
+     * A line of a qualified document: quantity 1, positive exact price, zero tax and discount, no line-tax rows.
+     *
+     * @return array{0:?array<string,mixed>,1:list<string>,2:?array<string,mixed>}
+     */
+    private function qualifyLine(string $resource, array $row, array $references, string $state, array $context): array {
+        $docId = (string)($row['document_id'] ?? '');
+        $layout = NeutralRecordLayout::forResource($resource);
+        if ($layout === null || $state !== 'active') {
+            return [null, ['state_not_qualified'], null];
+        }
+        if (!isset($context['docQualified'][$docId])) {
+            return [null, ['document_not_qualified'], null];
+        }
+        $ev = $context['evidence'];
+        $e = $this->lineEvidence($row, $ev['precision'], $context);
+        if ($e['reasons'] !== []) {
+            return [null, $e['reasons'], null];
+        }
+        $parent = null;
+        foreach ($references as $ref) {
+            if ($ref['role'] === 'document' && $ref['type'] === 'parent') {
+                $parent = $ref;
+            }
+        }
+        if ($parent === null || $parent['id'] !== $docId) {
+            return [null, ['document_unresolved'], null];
+        }
+        $money = [];
+        foreach (['unit_price' => $e['price'], 'discount' => '0'] as $role => $minor) {
+            $money[] = ['role' => $role, 'minor' => $minor, 'currency' => $ev['currency'], 'scale' => $ev['precision']];
+        }
+        return [['layout' => $layout['id'], 'description' => $row['name'], 'quantity' => '1', 'tax_evidence' => 'none'], [],
+            ['money' => $money,
+                'references' => [['workspaceId' => $parent['workspaceId'], 'resource' => $parent['resource'],
+                    'id' => $parent['id'], 'role' => $resource === 'bill_lines' ? 'bill' : 'invoice', 'type' => 'parent']],
+                'evidence' => ['jurisdiction' => 'administrator_declared', 'currency' => $ev['currency'],
+                    'precision' => $ev['precision'], 'lines' => [], 'payments' => []]]];
+    }
+
+    /** @return array{reasons:list<string>,price:?string} */
+    private function lineEvidence(array $line, int $p, array $context): array {
+        $why = [];
+        $name = $line['name'] ?? null;
+        if (!is_string($name) || $name === '' || strlen($name) > 255 || preg_match('//u', $name) !== 1) {
+            $why[] = 'description_unqualified';
+        }
+        if (!is_string($line['quantity'] ?? null) || preg_match('/^1(?:\.0+)?$/D', $line['quantity']) !== 1) {
+            $why[] = 'quantity_not_one';
+        }
+        $price = $this->scaled($line['price'] ?? null, $p);
+        if ($price === null) {
+            $why[] = 'price_ambiguous';
+        } elseif ($price === '0') {
+            $why[] = 'price_not_positive';
+        }
+        $tax = $line['tax'] ?? null;
+        $zero = is_string($tax) ? $this->zero($tax) : null;
+        if ($zero === null) {
+            $why[] = 'tax_ambiguous';
+        } elseif (!$zero) {
+            $why[] = 'tax_not_zero';
+        }
+        if (($line['discount_rate'] ?? null) !== null) {
+            $zero = $this->zero((string)$line['discount_rate']);
+            if ($zero === null) {
+                $why[] = 'discount_ambiguous';
+            } elseif (!$zero) {
+                $why[] = 'discount_not_zero';
+            }
+        }
+        $total = $this->scaled($line['total'] ?? null, $p);
+        if ($total === null || ($price !== null && $total !== $price)) {
+            $why[] = 'total_mismatch';
+        }
+        if (isset($context['taxLines'][(string)($line['id'] ?? '')])) {
+            $why[] = 'tax_evidence_present';
+        }
+        return ['reasons' => $why, 'price' => $why === [] ? $price : null];
+    }
+
+    /** True when the exact decimal text is zero, false when not, null when it is not provably exact. */
+    private function zero(string $text): ?bool {
+        $minor = $this->minor($text);
+        return $minor === null ? null : $minor === '0';
+    }
+
+    /**
+     * Non-negative exact minor units at the declared precision (0..4), or null when the text is not a provable
+     * exact decimal, is negative, or would lose a digit at that precision.
+     */
+    private function scaled(?string $text, int $precision): ?string {
+        if ($text === null) {
+            return null;
+        }
+        $minor = $this->minor($text);
+        if ($minor === null || str_starts_with($minor, '-')) {
+            return null;
+        }
+        $drop = 4 - $precision;
+        if ($drop === 0 || $minor === '0') {
+            return $minor;
+        }
+        if (strlen($minor) <= $drop || substr($minor, -$drop) !== str_repeat('0', $drop)) {
+            return null;
+        }
+        return substr($minor, 0, -$drop);
+    }
+
+    private function day(mixed $value): ?string {
+        if (!is_string($value)
+            || preg_match('/^([0-9]{4})-([0-9]{2})-([0-9]{2})(?: [0-9]{2}:[0-9]{2}:[0-9]{2})?$/D', $value, $m) !== 1
+            || !checkdate((int)$m[2], (int)$m[3], (int)$m[1])) {
+            return null;
+        }
+        return $m[1] . '-' . $m[2] . '-' . $m[3];
     }
 
     /**

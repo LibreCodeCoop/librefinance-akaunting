@@ -90,4 +90,38 @@ final class DatabaseConnectionTest extends TestCase {
         $this->assertStringNotContainsString('synthetic-secret', $text);
         $this->assertSame('unchanged', DatabaseConnection::redact('unchanged', ''));
     }
+
+    public function testEvidenceIsOptionalNormalizedAndNeverDefaulted(): void {
+        $this->assertArrayNotHasKey('evidence', DatabaseConnection::validate(self::input()));
+        $c = DatabaseConnection::validate(self::input(['evidence' => [
+            ['company' => '2', 'country' => 'BR', 'currency' => 'BRL', 'precision' => '2', 'region' => 'SP'],
+            ['company' => 1, 'country' => 'PT', 'currency' => 'EUR', 'precision' => 2],
+        ]]));
+        $this->assertSame([
+            ['company' => 1, 'country' => 'PT', 'region' => '', 'currency' => 'EUR', 'precision' => 2],
+            ['company' => 2, 'country' => 'BR', 'region' => 'SP', 'currency' => 'BRL', 'precision' => 2],
+        ], $c['evidence']);
+    }
+
+    #[DataProvider('invalidEvidence')]
+    public function testInvalidEvidenceIsRejectedWithStableCode(array $evidence): void {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('invalid_evidence');
+        DatabaseConnection::validate(self::input(['evidence' => $evidence]));
+    }
+
+    /** @return iterable<string,array{array<int,mixed>}> */
+    public static function invalidEvidence(): iterable {
+        $ok = ['company' => 1, 'country' => 'BR', 'currency' => 'BRL', 'precision' => 2];
+        yield 'company outside the authorized scope' => [[['company' => 3] + $ok]];
+        yield 'duplicate company' => [[$ok, $ok]];
+        yield 'lowercase country' => [[['country' => 'br'] + $ok]];
+        yield 'three letter country' => [[['country' => 'BRA'] + $ok]];
+        yield 'bad currency' => [[['currency' => 'brl'] + $ok]];
+        yield 'precision above storage scale' => [[['precision' => 5] + $ok]];
+        yield 'negative precision' => [[['precision' => -1] + $ok]];
+        yield 'unknown key' => [[$ok + ['sql' => 'x']]];
+        yield 'not a list' => [['a' => $ok]];
+        yield 'bad region' => [[['region' => 'sp;'] + $ok]];
+    }
 }

@@ -30,6 +30,12 @@ never writes to the source. The offline REST provider (`akaunting-3.3.2-public-r
   bytes, and the final envelope must also fit core's 8,388,608-byte bundle limit (as stated by the pinned
   handoff; not read from core here). `created_at`/`updated_at` must be `TIMESTAMP` columns (a `DATETIME`
   has no stated zone and is rejected), and tables with a composite primary key are rejected.
+- **CA preflight** (before enabling a non-loopback host): the file named by `librefinance_akaunting_db_ca_file`
+  must be an absolute path readable by the web server user, contain the PEM CA that signed the MySQL server
+  certificate, and the certificate must match the host name you enter. The lab runner
+  `tests/import/mysql-integration.php` stops with `BLOCKED` (exit 2) when `LF_AKAUNTING_SOURCE_CA_FILE` is unset or
+  unreadable; in the app, **test connection** reports `source_tls_unavailable` / `source_tls_required` without
+  echoing any value. No certificate or CA is stored in this repository.
 - PHP `pdo_mysql`, MySQL 8.0 or newer, InnoDB tables (needed for the consistent snapshot). MariaDB is not
   qualified.
 - A **dedicated SELECT-only** account:
@@ -63,17 +69,58 @@ remove connection. All routes are administrator-only and require the CSRF reques
 ## What is read
 
 Only explicit columns, always filtered by `company_id` (companies: by `id`), with keyset paging on the primary
-key (500 rows per page), of: `accounts`, `categories`, `items`, `contacts`, `documents`, `document_items`,
-`transactions`. Every value is read as text (`CAST(col AS CHAR)`).
+key (100 rows per page), of: `accounts`, `categories`, `items`, `contacts`, `documents`, `document_items`,
+`transactions`, `taxes`, `document_totals`, `document_item_taxes`. Every value is read as text (`CAST(col AS CHAR)`).
 
 Mapping to neutral resources: `accounts`, `categories`, `items`, `contacts`, `bills`/`bill_lines` (documents of
 type `bill`), `invoices`/`invoice_lines` (type `invoice`), `other_documents`/`other_document_lines` (any other
 document type, kind `source_only`), `settlements` (from `transactions`). Record IDs are the native IDs and the
-workspace is `<instance>:<company>`, the same origin identities as the REST converter. No `fields.layout` is
-claimed: all records are evidence for core's review and mapping, not pre-qualified for the normalized importer.
+workspace is `<instance>:<company>`, the same origin identities as the REST converter. `fields.layout`
+(pinned `NeutralRecordLayout`) and canonical fields are set **only** when required evidence is present and already
+canonical: categories (upper-case code, type `income`/`expense`, state active/archived, no unresolved parent) and
+contacts (type `customer`/`vendor`, valid optional email/tax id, no extra references). Raw evidence stays under
+`fields.observed`. Accounts (no current balance or as-of date) and items (prices have no currency) are never
+qualified: they carry `fields.qualification.withheld` reasons and stay evidence for core's review. Settlements and
+other documents have no layout. Whether core's installed mapping accepts the extra evidence keys beside the
+canonical fields is verified only by the installed lab, not offline.
 
-Not extracted, reported as unavailable (never as empty): `taxes`, `item_taxes`, `document_item_taxes`,
-`document_totals`, `transfers`, `reconciliations`, `media` (attachments), `currencies`, `settings`.
+### Bills and invoices (declared document evidence)
+
+The source proves neither a document's legal country nor its currency precision (`contacts.country` belongs to the
+counterparty), so the administrator declares them per authorized company, one line per company in the settings
+panel: `company:COUNTRY:CURRENCY:precision[:REGION]`, e.g. `1:BR:BRL:2`. They are nonsecret, validated
+(`COUNTRY` two upper-case letters, `CURRENCY` three, precision 0–4), stored with the connection and never
+defaulted. Without a line for a company its bills, invoices and lines stay withheld
+(`country_not_in_source`).
+
+With a line, a bill or invoice and its lines are offered under the pinned layouts only when **all** of these hold
+(otherwise the whole document and its lines are withheld with named reasons in
+`fields.qualification.withheld` and the report's `withheldReasons`, and the raw columns stay in
+`fields.observed`):
+
+- active (not deleted), document currency equals the declared currency, canonical number and status (status
+  `cancelled` is not offered), valid issue and due dates, issue date not after the extraction cutoff;
+- exact total at the declared precision (no digit lost: `30.0050` at precision 2 is ambiguous), positive;
+- exactly one live `sub_total` row and one live `total` row that agree with the document amount and each other;
+  tax and discount proven zero (zero or absent rows, zero rates, no line-tax rows); any other total code withholds;
+- 1–20 live lines of quantity `1` with exact positive price, zero tax and discount, line total equal to price, and
+  prices summing to the subtotal;
+- a live, enabled counterparty of the matching type (vendor for bills, customer for invoices) that itself qualifies;
+- `paid` is the exact sum of live, plain (no transfer, split or child), same-currency payments of the matching flow
+  (`expense` for bills, `income` for invoices) linked to the document and dated within the cutoff. The display
+  status is not proof: `paid` requires paid = total and `partial` requires 0 < paid < total; paid above total
+  withholds.
+
+Facts the source cannot prove stay unproven: the destination's fiscal treatment of the declared country/region,
+tax rules for taxed documents, multi-quantity or discounted lines and foreign-currency documents are withheld, not
+guessed. Accounts and items remain withheld until a current balance with as-of date and a priced currency are
+evidenced.
+
+The three auxiliary tax and document-total resources are carried as source-only records with scoped
+references, raw values and numeric storage evidence. They do not establish canonical tax, subtotal,
+discount or payment semantics and cannot be applied as financial records on their own.
+
+Not extracted, reported as unavailable (never as empty): `item_taxes`, `transfers`, `reconciliations`, `media` (attachments), `currencies`, `settings`.
 
 ## Schema qualification
 

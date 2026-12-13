@@ -9,6 +9,9 @@ declare(strict_types=1);
 $c = $_['connection'] ?? null;
 $v = static fn(string $key, string $default = ''): string => $c !== null ? (string)($c[$key] ?? $default) : $default;
 $companies = $c !== null ? implode(',', array_map('strval', $c['companies'] ?? [])) : '';
+$evidence = $c !== null ? implode("\n", array_map(static fn(array $e): string => implode(':', array_filter([
+    (string)$e['company'], (string)$e['country'], (string)$e['currency'], (string)$e['precision'],
+    (string)($e['region'] ?? '')], static fn(string $s): bool => $s !== '')), (array)($c['evidence'] ?? []))) : '';
 ?>
 <div id="librefinance-akaunting-db" class="section">
     <h2>Akaunting direct MySQL import</h2>
@@ -32,6 +35,10 @@ $companies = $c !== null ? implode(',', array_map('strval', $c['companies'] ?? [
         <p><label>Table prefix (optional) <input name="prefix" type="text" value="<?php p($v('prefix')); ?>"></label></p>
         <p><label>Source instance ID (stable, not secret) <input name="instanceId" type="text" value="<?php p($v('instanceId')); ?>" required></label></p>
         <p><label>Authorized company IDs (comma separated) <input name="companies" type="text" value="<?php p($companies); ?>" required></label></p>
+        <p><label>Document evidence, one line per company: <code>company:COUNTRY:CURRENCY:precision[:REGION]</code>
+            (e.g. <code>1:BR:BRL:2</code>). Declares the legal country and the currency decimals of that company's
+            bills and invoices; without a line they are withheld, never defaulted.
+            <textarea name="evidence" rows="3" cols="40"><?php p($evidence); ?></textarea></label></p>
         <p>
             <button type="submit" class="primary" data-lfa-submit disabled>Save</button>
             <button type="button" data-lfa="test">Test connection</button>

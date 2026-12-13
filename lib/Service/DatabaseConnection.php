@@ -77,8 +77,61 @@ final class DatabaseConnection {
         }
         $ids = array_values($ids);
         sort($ids);
-        return ['host' => $host, 'port' => $port, 'database' => $database, 'username' => $username,
+        $result = ['host' => $host, 'port' => $port, 'database' => $database, 'username' => $username,
             'prefix' => $prefix, 'companies' => $ids, 'instanceId' => $instance];
+        $evidence = self::evidence($input['evidence'] ?? [], $ids);
+        if ($evidence !== []) {
+            // Present only when the administrator declared it: nothing is defaulted or inferred.
+            $result['evidence'] = $evidence;
+        }
+        return $result;
+    }
+
+    /**
+     * Nonsecret, administrator-declared document evidence per authorized company: the legal country (and
+     * optional region) of its commercial documents and the currency with its decimal precision. The source
+     * tables prove none of these (a contact's country is the counterparty's, not the document's), so they are
+     * explicit input, never derived or defaulted.
+     *
+     * @param list<int> $companies
+     * @return list<array{company:int,country:string,region:string,currency:string,precision:int}>
+     * @throws InvalidArgumentException invalid_evidence
+     */
+    public static function evidence(mixed $raw, array $companies): array {
+        if ($raw === null || $raw === []) {
+            return [];
+        }
+        if (!is_array($raw) || !array_is_list($raw) || count($raw) > self::MAX_COMPANIES) {
+            throw new InvalidArgumentException('invalid_evidence');
+        }
+        $out = [];
+        foreach ($raw as $row) {
+            if (!is_array($row) || array_diff(array_keys($row), ['company', 'country', 'region', 'currency', 'precision']) !== []) {
+                throw new InvalidArgumentException('invalid_evidence');
+            }
+            $company = $row['company'] ?? null;
+            if (is_string($company) && preg_match('/^[1-9][0-9]{0,9}$/D', $company) === 1) {
+                $company = (int)$company;
+            }
+            $precision = $row['precision'] ?? null;
+            if (is_string($precision) && preg_match('/^[0-4]$/D', $precision) === 1) {
+                $precision = (int)$precision;
+            }
+            $country = $row['country'] ?? null;
+            $region = $row['region'] ?? '';
+            $currency = $row['currency'] ?? null;
+            if (!is_int($company) || !in_array($company, $companies, true) || isset($out[$company])
+                || !is_int($precision) || $precision < 0 || $precision > 4
+                || !is_string($country) || preg_match('/^[A-Z]{2}$/D', $country) !== 1
+                || !is_string($region) || ($region !== '' && preg_match('/^[A-Z0-9-]{1,32}$/D', $region) !== 1)
+                || !is_string($currency) || preg_match('/^[A-Z]{3}$/D', $currency) !== 1) {
+                throw new InvalidArgumentException('invalid_evidence');
+            }
+            $out[$company] = ['company' => $company, 'country' => $country, 'region' => $region,
+                'currency' => $currency, 'precision' => $precision];
+        }
+        ksort($out, SORT_NUMERIC);
+        return array_values($out);
     }
 
     public static function validPassword(mixed $password): bool {

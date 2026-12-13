@@ -47,11 +47,13 @@ class ConnectionController extends Controller {
     /** @param list<string> $companies */
     #[FrontpageRoute(verb: 'POST', url: '/connection')]
     public function save(string $host = '', string $port = '', string $database = '', string $username = '',
-        string $password = '', string $prefix = '', array $companies = [], string $instanceId = ''): JSONResponse {
+        string $password = '', string $prefix = '', array $companies = [], string $instanceId = '',
+        array $evidence = []): JSONResponse {
         try {
             $this->settings->save(['host' => $host, 'port' => $port, 'database' => $database,
                 'username' => $username, 'prefix' => $prefix, 'companies' => array_values($companies),
-                'instanceId' => $instanceId], $password === '' ? null : $password);
+                'instanceId' => $instanceId, 'evidence' => array_values($evidence)],
+                $password === '' ? null : $password);
         } catch (InvalidArgumentException $e) {
             return $this->error($e, Http::STATUS_BAD_REQUEST);
         } catch (Throwable) {
@@ -125,7 +127,7 @@ class ConnectionController extends Controller {
     private function build(array $config, string $password): array {
         $extraction = (new AkauntingDatabaseExtractor($this->open($config, $password), $config['prefix']))
             ->extract($config['companies']);
-        return (new AkauntingDatabaseBundleConverter())->convert($extraction, $config['instanceId']);
+        return (new AkauntingDatabaseBundleConverter())->convert($extraction, $config['instanceId'], $config['evidence'] ?? []);
     }
 
     /** @param callable(array<string,mixed>,string):(JSONResponse|DataDownloadResponse) $action

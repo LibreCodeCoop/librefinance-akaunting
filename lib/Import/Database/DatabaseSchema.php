@@ -35,7 +35,7 @@ final class DatabaseSchema {
     public const LITERAL_MARKER = "\0lfa-literal:";
 
     /** Tables that exist in the observed layout but are deliberately not extracted. */
-    public const UNAVAILABLE = ['taxes', 'item_taxes', 'document_item_taxes', 'document_totals',
+    public const UNAVAILABLE = ['item_taxes',
         'transfers', 'reconciliations', 'media', 'currencies', 'settings'];
 
     private const TYPES = [
@@ -111,6 +111,22 @@ final class DatabaseSchema {
                 'refs' => ['document_id' => ['documents', 'document', 'parent'],
                     'item_id' => ['items', 'item', 'reference'],
                     'category_id' => ['categories', 'category', 'reference']]],
+            // Auxiliary source evidence; no canonical fiscal or payment semantics are inferred.
+            'taxes' => ['resource' => 'taxes', 'kind' => 'source_only', 'scope' => 'company_id',
+                'columns' => ['id' => 'id', 'company_id' => 'id', 'name' => 'text', 'rate' => 'm4',
+                    'type' => 'text', 'enabled' => 'bool'] + $stamps,
+                'money' => [], 'refs' => []],
+            'document_totals' => ['resource' => 'document_totals', 'kind' => 'source_only', 'scope' => 'company_id',
+                'columns' => ['id' => 'id', 'company_id' => 'id', 'type' => 'text', 'document_id' => 'id',
+                    'code' => 'text', 'name' => 'text', 'amount' => 'm4', 'sort_order' => 'int'] + $stamps,
+                'money' => [], 'refs' => ['document_id' => ['documents', 'document', 'reference']]],
+            'document_item_taxes' => ['resource' => 'document_item_taxes', 'kind' => 'source_only', 'scope' => 'company_id',
+                'columns' => ['id' => 'id', 'company_id' => 'id', 'type' => 'text', 'document_id' => 'id',
+                    'document_item_id' => 'id', 'tax_id' => 'id', 'name' => 'text', 'rate' => 'm4',
+                    'amount' => 'm4'] + $stamps,
+                'money' => [], 'refs' => ['document_id' => ['documents', 'document', 'reference'],
+                    'document_item_id' => ['document_items', 'document_item', 'reference'],
+                    'tax_id' => ['taxes', 'tax', 'reference']]],
             'transactions' => ['resource' => 'settlements', 'kind' => 'settlement', 'scope' => 'company_id',
                 'columns' => ['id' => 'id', 'company_id' => 'id', 'type' => 'text', 'number' => 'text',
                     'paid_at' => 'dt', 'amount' => 'm4', 'currency_code' => 'text', 'currency_rate' => 'm8',
@@ -127,7 +143,8 @@ final class DatabaseSchema {
 
     /** Extraction order: parents before children (documents before their lines before settlements). */
     public static function order(): array {
-        return ['accounts', 'categories', 'items', 'contacts', 'documents', 'document_items', 'transactions'];
+        return ['accounts', 'categories', 'items', 'contacts', 'documents', 'document_items',
+            'taxes', 'document_totals', 'document_item_taxes', 'transactions'];
     }
 
     /** @return list<string> Stable per-table select list (explicit columns only). */

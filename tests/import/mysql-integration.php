@@ -111,6 +111,7 @@ $config = ['host' => FIXTURE_HOST, 'port' => FIXTURE_PORT, 'database' => FIXTURE
     'prefix' => FIXTURE_PREFIX, 'companies' => [1], 'instanceId' => 'akaunting-test'];
 $root = null;
 $settings = null;
+$nativeExecuted = false;
 
 $records = static function (array $result, string $resource, string $workspace): array {
     $out = [];
@@ -243,8 +244,30 @@ try {
         && $result['report']['ambiguityCount'] >= 2);
     $check('archived and deleted states preserved', array_column($records($result, 'categories', $workspace), 'state', 'id')
         === [1 => 'active', 2 => 'archived'] && ($records($result, 'contacts', $workspace)[0]['state'] ?? null) === 'deleted');
-    $check('unsupported tables are reported unavailable, never empty', in_array('taxes', $result['report']['unavailable'], true)
-        && !str_contains($result['manifest'], '"resource":"taxes"'));
+    $check('unsupported tables are reported unavailable, never empty', in_array('item_taxes', $result['report']['unavailable'], true)
+        && !str_contains($result['manifest'], '"resource":"item_taxes"'));
+    $aux = $records($result, 'document_item_taxes', $workspace)[0] ?? [];
+    $tax = $records($result, 'taxes', $workspace)[0] ?? [];
+    $total = $records($result, 'document_totals', $workspace)[0] ?? [];
+    $check('all three auxiliary source tables are extracted in company scope without foreign rows',
+        array_column($extraction['companies'][1]['taxes'], 'id') === ['10']
+        && array_column($extraction['companies'][1]['document_totals'], 'id') === ['11']
+        && array_column($extraction['companies'][1]['document_item_taxes'], 'id') === ['12']
+        && !str_contains($bundleText, 'Foreign synthetic'));
+    $check('auxiliary raw monetary values and storage survive, without canonical layout or money',
+        ($total['fields']['observed']['amount'] ?? null) === '9.5000'
+        && ($total['fields']['evidence']['numeric_storage']['amount'] ?? null) === 'double(15,4)'
+        && ($aux['fields']['observed']['amount'] ?? null) === '0.6000'
+        && ($tax['fields']['observed']['rate'] ?? null) === '7.2500'
+        && count(array_filter([$total, $aux, $tax], static fn(array $r): bool =>
+            ($r['kind'] ?? null) === 'source_only' && ($r['money'] ?? null) === []
+            && !isset($r['fields']['layout']))) === 3);
+    $check('auxiliary references use only scoped document, line and tax identities',
+        count($aux['references'] ?? []) === 3
+        && in_array(['workspaceId' => $workspace, 'resource' => 'bill_lines', 'id' => '1',
+            'role' => 'document_item', 'type' => 'reference'], $aux['references'] ?? [], true)
+        && in_array(['workspaceId' => $workspace, 'resource' => 'taxes', 'id' => '10',
+            'role' => 'tax', 'type' => 'reference'], $aux['references'] ?? [], true));
 
     $again = $convert($extract($reader, [1]));
     $check('stable origins and repeatable preview', $again['chunks'] === $result['chunks']
@@ -255,6 +278,32 @@ try {
         && !str_contains(implode('', $other['chunks']), 'Synthetic Cash'));
     $check('unknown company is refused', $throws(fn() => $extract($reader, [999]), 'database_company_not_found'));
     $check('source unchanged by extraction', $fingerprint() === $before);
+
+    // ---- Core layout qualification of the generated bundle (public BundleValidator records option) ----------
+    // An explicit upper-case code and type expense must qualify next to the raw evidence; ambiguous or
+    // incomplete evidence (accounts, items, bills, lines, deleted contact) must stay unqualified.
+    $root->exec('INSERT INTO `' . FIXTURE_PREFIX . "categories` (`id`,`company_id`,`code`,`name`,`type`,`color`,`enabled`) VALUES (10,1,'EXP','Expenses','expense','#000000',1)");
+    $withExp = $convert($extract($reader, [1]));
+    $expRecord = array_values(array_filter($records($withExp, 'categories', $workspace), static fn(array $r): bool => $r['id'] === '10'))[0] ?? [];
+    $check('expense category carries canonical layout fields and raw evidence',
+        ($expRecord['fields']['layout'] ?? null) === 'librefinance.neutral.category.v1'
+        && ($expRecord['fields']['code'] ?? null) === 'EXP' && ($expRecord['fields']['category_kind'] ?? null) === 'expense'
+        && ($expRecord['fields']['observed']['code'] ?? null) === 'EXP');
+    try {
+        $layoutPage = (new BundleValidator())->inspect($withExp['manifest'], $withExp['chunks'], [], null, null, ['limit' => 100]);
+    } catch (Throwable) {
+        $layoutPage = [];
+    }
+    $check('core qualifies the three canonical categories and no ambiguous record',
+        ($layoutPage['records']['qualifiedRecords'] ?? null) === 3 && ($layoutPage['records']['unqualifiedRecords'] ?? 0) > 0
+        && ($layoutPage['records']['applyAuthorized'] ?? null) === false);
+    $deletedContact = $records($withExp, 'contacts', $workspace)[0] ?? [];
+    $check('deleted contact and incomplete accounts/bills stay withheld without layout',
+        !isset($deletedContact['fields']['layout'])
+        && !isset(($records($withExp, 'accounts', $workspace)[0] ?? [])['fields']['layout'])
+        && !isset(($records($withExp, 'bills', $workspace)[0] ?? [])['fields']['layout']));
+    $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'categories` WHERE `id`=10');
+    $check('source unchanged after the layout probe', $fingerprint() === $before);
 
     // ---- Keyset paging and the core bundle limit -----------------------------------------------------------
     $root->exec('SET SESSION cte_max_recursion_depth = 20000');
@@ -432,6 +481,192 @@ try {
         && json_decode($body, true)['connection'] === null
         && !$appConfig->hasKey('librefinance_akaunting', 'db_host', true));
     $check('source unchanged by the installed HTTP workflow', $fingerprint() === $beforeHttp);
+
+    // ---- Native core review, plan, apply and replay of the adapter-exported envelope ------------------------
+    // Public LibreFinance /api/spaces routes only. The envelope is the adapter's own export; nothing is hand-built.
+    // Accepting the envelope is not an import: only the explicit, confirmed apply creates destination records.
+    $failedBeforeNative = count($failed);
+    $core = static function (string $method, string $path, ?array $json, array $auth) use ($origin): array {
+        $curl = curl_init($origin . '/index.php/apps/librefinance/api' . $path);
+        curl_setopt_array($curl, [CURLOPT_CUSTOMREQUEST => $method, CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER => ['Accept: application/json', 'Content-Type: application/json', 'OCS-APIRequest: true'],
+            CURLOPT_CONNECTTIMEOUT => 10, CURLOPT_TIMEOUT => 120, CURLOPT_PROXY => '', CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_HTTPAUTH => CURLAUTH_BASIC, CURLOPT_USERPWD => $auth[0] . ':' . $auth[1]]);
+        if ($json !== null) {
+            curl_setopt($curl, CURLOPT_POSTFIELDS, json_encode($json, JSON_THROW_ON_ERROR));
+        }
+        $body = curl_exec($curl);
+        $decoded = is_string($body) ? json_decode($body, true) : null;
+        return [(int)curl_getinfo($curl, CURLINFO_RESPONSE_CODE), is_array($decoded) ? $decoded : [], is_string($body) ? $body : ''];
+    };
+    $root->exec('INSERT INTO `' . FIXTURE_PREFIX . "categories` (`id`,`company_id`,`code`,`name`,`type`,`color`,`enabled`) VALUES (10,1,'EXP','Expenses','expense','#000000',1)");
+    try {
+        // Independently seeded positive contact; the original deleted and foreign contacts remain negative controls.
+        $root->exec('INSERT INTO `' . FIXTURE_PREFIX . "contacts` (`id`,`company_id`,`type`,`name`,`email`,`tax_number`,`currency_code`,`enabled`,`created_at`,`updated_at`) VALUES (10,1,'vendor','Active Synthetic Vendor','active@example.invalid','12.345/0001-00','BRL',1,'2026-01-01 00:00:00','2026-01-02 00:00:00')");
+        // Independently seeded commercial rows (synthetic): a simple partly paid bill that every row-level proof
+        // supports (NB-30) and a bill whose tax row is non-zero (NB-31) that must stay withheld.
+        $seed = static function (string $table, array $row) use ($root): void {
+            $root->prepare('INSERT INTO `' . FIXTURE_PREFIX . $table . '` (`' . implode('`,`', array_keys($row)) . '`) VALUES ('
+                . implode(',', array_fill(0, count($row), '?')) . ')')->execute(array_values($row));
+        };
+        $stamp = ['created_at' => '2026-01-01 00:00:00', 'updated_at' => '2026-01-02 00:00:00'];
+        $document = ['company_id' => '1', 'type' => 'bill', 'status' => 'partial', 'issued_at' => '2026-03-01 00:00:00',
+            'due_at' => '2026-03-31 00:00:00', 'currency_code' => 'BRL', 'currency_rate' => '1', 'contact_id' => '10',
+            'category_id' => '10', 'parent_id' => '0'] + $stamp;
+        $seed('documents', ['id' => '30', 'document_number' => 'NB-30', 'amount' => '30.0000'] + $document);
+        $seed('documents', ['id' => '31', 'document_number' => 'NB-31', 'amount' => '5.0000', 'status' => 'received'] + $document);
+        $line = ['company_id' => '1', 'type' => 'bill', 'quantity' => '1', 'tax' => '0', 'discount_type' => 'normal',
+            'discount_rate' => '0'] + $stamp;
+        $seed('document_items', ['id' => '30', 'document_id' => '30', 'name' => 'Native line 1', 'price' => '10.0000', 'total' => '10.0000'] + $line);
+        $seed('document_items', ['id' => '31', 'document_id' => '30', 'name' => 'Native line 2', 'price' => '20.0000', 'total' => '20.0000'] + $line);
+        $seed('document_items', ['id' => '32', 'document_id' => '31', 'name' => 'Native line 3', 'price' => '5.0000', 'total' => '5.0000'] + $line);
+        foreach ([['30', '30', 'sub_total', '30.0000'], ['31', '30', 'tax', '0.0000'], ['32', '30', 'total', '30.0000'],
+            ['33', '31', 'sub_total', '5.0000'], ['34', '31', 'tax', '1.0000'], ['35', '31', 'total', '5.0000']] as [$tid, $doc, $code, $amount]) {
+            $seed('document_totals', ['id' => $tid, 'company_id' => '1', 'type' => 'bill', 'document_id' => $doc, 'code' => $code,
+                'name' => 'Synthetic ' . $code, 'amount' => $amount, 'sort_order' => '1'] + $stamp);
+        }
+        $seed('transactions', ['id' => '30', 'company_id' => '1', 'type' => 'expense', 'number' => 'T-30',
+            'paid_at' => '2026-03-05 00:00:00', 'amount' => '12.5', 'currency_code' => 'BRL', 'currency_rate' => '1',
+            'account_id' => '1', 'document_id' => '30', 'category_id' => '10', 'payment_method' => 'offline-payments.cash.1',
+            'parent_id' => '0', 'reconciled' => '0'] + $stamp);
+        $evidence = [['company' => 1, 'country' => 'BR', 'region' => '', 'currency' => 'BRL', 'precision' => 2]];
+        $nativeResult = (new AkauntingDatabaseBundleConverter())->convert($extract($reader, [1]), 'akaunting-test', $evidence);
+        $nbBill = array_values(array_filter($records($nativeResult, 'bills', 'akaunting-test:1'),
+            static fn(array $r): bool => $r['id'] === '30'))[0] ?? [];
+        $check('adapter exports the supported bill as the pinned bill layout with exact money at the declared precision',
+            ($nbBill['fields']['layout'] ?? null) === 'librefinance.neutral.bill.v1'
+            && ($nbBill['fields']['country'] ?? null) === 'BR'
+            && array_column($nbBill['money'] ?? [], 'minor', 'role') === ['total' => '3000', 'subtotal' => '3000', 'tax' => '0', 'paid' => '1250']
+            && ($nbBill['fields']['observed']['amount'] ?? null) === '30.0000');
+        $nbTax = array_values(array_filter($records($nativeResult, 'bills', 'akaunting-test:1'),
+            static fn(array $r): bool => $r['id'] === '31'))[0] ?? [];
+        $check('adapter withholds the bill with a non-zero tax row and keeps its raw fields',
+            !array_key_exists('layout', $nbTax['fields'] ?? []) && in_array('tax_not_zero', $nbTax['fields']['qualification']['withheld'] ?? [], true)
+            && ($nbTax['fields']['observed']['document_number'] ?? null) === 'NB-31');
+        $bundleJson = AkauntingDatabaseBundleConverter::envelope($nativeResult);
+        $sourceWs = 'akaunting-test:1';
+        $digest = hash('sha256', $nativeResult['manifest']);
+        [$status, $space] = $core('POST', '/spaces', ['name' => 'Synthetic akaunting native import', 'kind' => 'organization', 'currency' => 'BRL'], $admin);
+        $spaceId = (int)($space['id'] ?? 0);
+        $check('isolated synthetic destination workspace created', $status === 201 && $spaceId > 0);
+        $base = '/spaces/' . $spaceId;
+        $req = static fn(array $extra = []): array => ['bundleJson' => $bundleJson, 'sourceWorkspaceId' => $sourceWs] + $extra;
+        [, , $journalsBefore] = $core('GET', $base . '/journals', null, $admin);
+        [$status] = $core('POST', $base . '/neutral-import/review', $req(), $admin);
+        $check('review without a verified source binding is refused', $status === 422);
+        [$status] = $core('POST', $base . '/source-bindings', $req(['sourceCompanyId' => $sourceWs,
+            'evidenceDigest' => str_repeat('0', 64), 'expectedRevision' => 0]), $admin);
+        $check('binding with a wrong manifest digest is refused', $status === 422);
+        [$status] = $core('POST', $base . '/neutral-import/review', $req(), $user);
+        $check('an outside ordinary user cannot review in a foreign workspace', $status === 404);
+        [$status] = $core('POST', $base . '/source-bindings', $req(['sourceCompanyId' => $sourceWs,
+            'evidenceDigest' => $digest, 'expectedRevision' => 0]), $admin);
+        $check('source binding confirmed with the SHA-256 of the exported manifest text', $status === 200);
+        [$status, $review] = $core('POST', $base . '/neutral-import/review', $req(), $admin);
+        $recordsReview = $review['records'] ?? [];
+        $categoryRow = $recordsReview['categories'] ?? ['verified' => 0, 'mapped' => 0, 'withheld' => 0];
+        $check('review is read-only and maps the qualified categories', $status === 200 && ($review['writes'] ?? null) === false
+            && ($review['source']['bindingVerified'] ?? null) === true && $categoryRow['mapped'] >= 1
+            && $categoryRow['mapped'] + $categoryRow['withheld'] === $categoryRow['verified']);
+        $contactRow = $recordsReview['contacts'] ?? [];
+        $check('native review maps exactly the active contact and withholds the deleted contact',
+            ($contactRow['verified'] ?? null) === 2 && ($contactRow['mapped'] ?? null) === 1
+            && ($contactRow['withheld'] ?? null) === 1);
+        $unqualified = true;
+        foreach (['accounts', 'items', 'invoices', 'invoice_lines'] as $resource) {
+            $row = $recordsReview[$resource] ?? ['mapped' => 0];
+            $unqualified = $unqualified && ($row['mapped'] ?? 0) === 0;
+        }
+        $check('resources lacking required evidence are withheld, never mapped', $unqualified);
+        $billRow = $recordsReview['bills'] ?? [];
+        $lineRow = $recordsReview['bill_lines'] ?? [];
+        $check('native review maps exactly the one proven bill and its two lines; the USD, foreign-contact and taxed bills stay withheld',
+            ($billRow['verified'] ?? null) === 4 && ($billRow['mapped'] ?? null) === 1 && ($billRow['withheld'] ?? null) === 3
+            && ($lineRow['verified'] ?? null) === 4 && ($lineRow['mapped'] ?? null) === 2 && ($lineRow['withheld'] ?? null) === 2);
+        $mappingHash = (string)($review['mappingHash'] ?? '');
+        $batchCount = count($review['batches'] ?? []);
+        $check('review offers deterministic batches and a mapping hash', $mappingHash !== '' && $batchCount >= 1);
+        $bind = static fn(int $index, array $extra = []): array => $req($extra + ['batchIndex' => $index, 'mappingHash' => $mappingHash]);
+        [$status, $plan0] = $core('POST', $base . '/neutral-import/plan', $bind(0), $admin);
+        $planHash0 = (string)($plan0['plan']['planHash'] ?? '');
+        $check('plan of the first batch is ready and writes nothing', $status === 200 && ($plan0['plan']['ready'] ?? null) === true
+            && ($plan0['plan']['writes'] ?? null) === false && $planHash0 !== '');
+        [$status] = $core('POST', $base . '/neutral-import/apply', $bind(0, ['planHash' => $planHash0, 'confirmed' => false]), $admin);
+        $check('apply without confirmation is refused', $status === 422);
+        [$status] = $core('POST', $base . '/neutral-import/apply', $bind(0, ['planHash' => $planHash0, 'confirmed' => true,
+            'mappingHash' => str_repeat('0', 64)]), $admin);
+        $check('a stale mapping hash is refused', $status === 409);
+        [$status] = $core('POST', $base . '/neutral-import/apply', $bind(0, ['planHash' => $planHash0, 'confirmed' => true]), $user);
+        $check('an ordinary outside user cannot apply', $status === 404 || $status === 403);
+        $applyAll = static function () use ($core, $base, $bind, $batchCount, $admin): array {
+            $created = 0;
+            $replayed = 0;
+            $ok = true;
+            for ($index = 0; $index < $batchCount; $index++) {
+                [$status, $plan] = $core('POST', $base . '/neutral-import/plan', $bind($index), $admin);
+                $hash = (string)($plan['plan']['planHash'] ?? '');
+                if ($status !== 200 || ($plan['plan']['ready'] ?? null) !== true || $hash === '') {
+                    $ok = false;
+                    continue;
+                }
+                $offset = 0;
+                for ($guard = 0; $guard < 1000; $guard++) {
+                    [$status, $applied] = $core('POST', $base . '/neutral-import/apply',
+                        $bind($index, ['planHash' => $hash, 'confirmed' => true, 'limit' => 100, 'offset' => $offset]), $admin);
+                    if ($status !== 200) {
+                        $ok = false;
+                        break;
+                    }
+                    $created += (int)($applied['created'] ?? 0);
+                    $replayed += (int)($applied['replayed'] ?? 0);
+                    if (($applied['complete'] ?? false) === true) {
+                        break;
+                    }
+                    $offset = (int)($applied['nextOffset'] ?? 0);
+                }
+            }
+            return [$ok, $created, $replayed];
+        };
+        [$ok, $created, ] = $applyAll();
+        $mappedTotal = 0;
+        foreach ($recordsReview as $resource => $row) {
+            // Bill lines are embedded in their bill: the destination creates one record per bill.
+            if (!in_array($resource, ['bill_lines', 'invoice_lines'], true)) {
+                $mappedTotal += (int)($row['mapped'] ?? 0);
+            }
+        }
+        $check('every dependency-ordered batch applies after explicit confirmation and creates exactly the mapped records',
+            $ok && $created >= 1 && $created === $mappedTotal);
+        [$ok, $createdAgain, $replayed] = $applyAll();
+        $check('replay is idempotent: zero duplicates, every record replayed by source identity', $ok && $createdAgain === 0
+            && $replayed === $created);
+        [$status, $destinationContacts] = $core('GET', $base . '/contacts', null, $admin);
+        $named = array_values(array_filter($destinationContacts['contacts'] ?? [],
+            static fn(array $row): bool => ($row['name'] ?? '') === 'Active Synthetic Vendor'));
+        $check('the active source contact exists exactly once in the native destination after replay',
+            $status === 200 && count($named) === 1 && ($named[0]['kind'] ?? null) === 'vendor'
+            && ($named[0]['email'] ?? null) === 'active@example.invalid'
+            && !in_array('Acme Synthetic', array_column($destinationContacts['contacts'] ?? [], 'name'), true)
+            && !in_array('Other Customer', array_column($destinationContacts['contacts'] ?? [], 'name'), true));
+        $allMapped = $batchCount >= 1;
+        for ($index = 0; $index < $batchCount; $index++) {
+            [$status, $replan] = $core('POST', $base . '/neutral-import/plan', $bind($index), $admin);
+            $allMapped = $allMapped && $status === 200
+                && ($replan['plan']['counts']['mapped'] ?? -1) === ($replan['plan']['total'] ?? -2);
+        }
+        $check('after apply every batch, including the proven bill, plans as already mapped (zero duplicates)', $allMapped);
+        [, , $journalsAfter] = $core('GET', $base . '/journals', null, $admin);
+        $check('the native import posted no journal entries', $journalsBefore !== '' && $journalsAfter === $journalsBefore);
+    } finally {
+        foreach (['transactions' => '30', 'document_totals' => '30,31,32,33,34,35', 'document_items' => '30,31,32',
+            'documents' => '30,31'] as $table => $ids) {
+            $root->exec('DELETE FROM `' . FIXTURE_PREFIX . $table . '` WHERE `id` IN (' . $ids . ') AND `company_id`=1');
+        }
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'contacts` WHERE `id`=10 AND `company_id`=1');
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'categories` WHERE `id`=10');
+    }
+    $check('source unchanged by the native mapping workflow', $fingerprint() === $beforeHttp);
+    $nativeExecuted = count($failed) === $failedBeforeNative;
 } catch (Throwable $e) {
     // Class and location only: a driver message could carry connection details.
     $failed[] = 'exception ' . get_class($e) . ' at line ' . $e->getLine();
@@ -452,5 +687,9 @@ try {
 if ($failed !== []) {
     fwrite(STDERR, 'FAILED: ' . implode('; ', $failed) . "\n");
     exit(1);
+}
+if ($nativeExecuted) {
+    // Printed only after the installed review, plan, apply and replay assertions above all passed.
+    echo "LF_AKAUNTING_NATIVE_MAPPING_PASS\n";
 }
 echo "ALL CHECKS PASSED: $passed\n";

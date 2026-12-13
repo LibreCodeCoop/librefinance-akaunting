@@ -16,6 +16,11 @@
 	const fields = () => {
 		const data = Object.fromEntries(new FormData(form).entries())
 		data.companies = String(data.companies || '').split(',').map((s) => s.trim()).filter((s) => s !== '')
+		// Lines are validated again by the server; a malformed line is sent as-is so it is rejected there.
+		data.evidence = String(data.evidence || '').split('\n').map((s) => s.trim()).filter((s) => s !== '').map((line) => {
+			const [company, country, currency, precision, region] = line.split(':')
+			return { company, country, currency, precision, region: region || '' }
+		})
 		return data
 	}
 	// A network failure resolves to null so the previous result never stays on screen as if current.
