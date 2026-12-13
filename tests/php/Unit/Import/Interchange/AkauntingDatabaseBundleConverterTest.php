@@ -842,6 +842,37 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         }
     }
 
+    public function testPaymentOnTheCutoffDayIsNotProvenAndNeverCountedAsPaid(): void {
+        $x = self::positive();
+        $x['companies'][1]['transactions'][0]['paid_at'] = '2026-12-02 23:45:00';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $bill = self::records($result, 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertContains('paid_date_unqualified', $bill['fields']['qualification']['withheld']);
+        $this->assertSame('amount', $bill['money'][0]['role']);
+    }
+
+    public function testManyPaymentsConvertWithCountAndDigestInsteadOfIds(): void {
+        $x = self::positive();
+        $rows = [];
+        for ($i = 1; $i <= 65; $i++) {
+            $rows[] = self::row('transactions', ['id' => (string)$i, 'type' => 'expense', 'amount' => '0.0100',
+                'currency_code' => 'USD', 'account_id' => '1', 'document_id' => '1',
+                'paid_at' => '2026-03-05 00:00:00', 'parent_id' => '0']);
+        }
+        $x['companies'][1]['transactions'] = $rows;
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $this->assertSame('complete', $result['inspection']['status']);
+        $bill = self::records($result, 'bills')[0];
+        $this->assertSame('librefinance.neutral.bill.v1', $bill['fields']['layout']);
+        $this->assertSame('65', array_column($bill['money'], 'minor', 'role')['paid']);
+        $doc = $bill['fields']['evidence']['document'];
+        $ids = array_map('strval', range(1, 65));
+        $this->assertArrayNotHasKey('payments', $doc);
+        $this->assertSame(65, $doc['payment_count']);
+        $this->assertSame(hash('sha256', json_encode($ids)), $doc['payment_ids_sha256']);
+    }
+
     public function testInvalidDeclaredEvidenceFailsClosedWithoutValues(): void {
         foreach ([self::evidence(['country' => 'br']), self::evidence(['currency' => 'US']),
             self::evidence(['precision' => 5]), self::evidence(['region' => 'sp'])] as $bad) {

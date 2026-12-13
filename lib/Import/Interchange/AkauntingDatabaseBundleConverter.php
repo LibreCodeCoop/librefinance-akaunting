@@ -988,7 +988,8 @@ final class AkauntingDatabaseBundleConverter {
                 continue;
             }
             $day = $this->day($tx['paid_at'] ?? null);
-            if ($day === null || $day > substr((string)$context['cutoff'], 0, 10)) {
+            // A source DATETIME on the cutoff day has no proven ordering against the UTC snapshot instant.
+            if ($day === null || $day >= substr((string)$context['cutoff'], 0, 10)) {
                 $paymentReasons['paid_date_unqualified'] = true;
                 continue;
             }
