@@ -943,15 +943,24 @@ try {
         if ($status !== 201 || !isset($stagedSpace['id'])) throw new RuntimeException('synthetic_stage_destination_failed');
         $stageSpaceId = (int)$stagedSpace['id'];
         $stageBase = '/spaces/' . $stageSpaceId;
-        $command = Server::get(\OCA\LibreFinanceAkaunting\Command\StageMigration::class);
+        // A fresh OCC process sees the configuration committed by HTTP and does
+        // not reuse AppConfig or access caches from this long-lived fixture.
         $invoke = static function (string $action, array $options = [], ?string $actor = null)
-            use ($command, $adminUser, $stageSpaceId): array {
-            $input = new \Symfony\Component\Console\Input\ArrayInput(['action' => $action,
-                'actor' => $actor ?? $adminUser, 'space' => (string)$stageSpaceId] + $options);
-            $input->setInteractive(false);
-            $output = new \Symfony\Component\Console\Output\BufferedOutput();
-            $code = $command->run($input, $output);
-            $body = $output->fetch();
+            use ($adminUser, $stageSpaceId): array {
+            $args = [PHP_BINARY, dirname(__DIR__, 4) . '/occ', 'librefinance:akaunting:stage',
+                $action, $actor ?? $adminUser, (string)$stageSpaceId, '--no-interaction', '--no-ansi'];
+            foreach ($options as $key => $value) {
+                $args[] = $value === true ? $key : $key . '=' . $value;
+            }
+            $process = new \Symfony\Component\Process\Process($args, null, [
+                'LF_AKAUNTING_SOURCE_ROOT_PASSWORD' => false,
+                'LF_AKAUNTING_SOURCE_READER_PASSWORD' => false,
+                'LF_TEST_ADMIN_PASSWORD' => false,
+                'LF_TEST_USER_PASS' => false,
+            ]);
+            $process->setTimeout(90);
+            $code = $process->run();
+            $body = $process->getOutput();
             return [$code, json_decode($body, true, 32, JSON_THROW_ON_ERROR), $body];
         };
         $opts = ['--company' => '1', '--revision' => $nativeRevision];
