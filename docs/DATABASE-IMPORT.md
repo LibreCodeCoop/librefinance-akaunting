@@ -223,6 +223,12 @@ digest:
 
     php occ librefinance:akaunting:stage evidence admin 123 --capture=CAPTURE_ID
     php occ librefinance:akaunting:stage bind admin 123 --capture=CAPTURE_ID --evidence=DIGEST --confirmed
+    php occ librefinance:akaunting:stage retain admin 123 --capture=CAPTURE_ID --chain=VERIFIED_CHAIN_SHA256 --confirmed
+
+Retention promotes the same verified capture in place. It is required before
+native application and includes every captured active, archived and deleted
+record, not just qualified mappings. Obtain the chain digest from status.
+No deleted record becomes an active payable, receivable or cash operation.
 
 Review resources in dependency order (accounts, contacts, categories, items,
 tax_rules when captured, bills, invoices). Each successful review yields
@@ -238,9 +244,17 @@ Follow nextAfter until null; do not apply pages with no mapping. The native
 origin evidence protects exact replay. If a plan is blocked, resolve the
 specific evidence conflict; do not silently skip it for a cutover claim.
 Use status to recover the capture receipt; keep private plan and review
-output on the authorized server. To remove owned staging rows, invoke
-discard with --confirmed until state is discarded. This is not a rollback of
-destination records already applied.
+output on the authorized server. Only incomplete or unretained captures can
+be removed with discard --confirmed. Retained captures reject ordinary
+stage cleanup. The core audit command lists and reads retained evidence even
+after the source connector is disabled:
+
+    php occ librefinance:migration:history list auditor 123
+    php occ librefinance:migration:history read auditor 123 --capture=CAPTURE_ID --resource=bills
+
+Use the returned nextAfter for continuation. Workspace audit.read access is
+required; outputs contain private historical data and must stay in an
+authorized location.
 
 This workflow covers the qualified native catalog/commercial mappings.
 Historical movements, reconciliation, unsupported tax layouts, attachments

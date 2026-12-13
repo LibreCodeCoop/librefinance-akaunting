@@ -706,6 +706,8 @@ try {
             'category_id' => '10', 'parent_id' => '0'] + $stamp;
         $seed('documents', ['id' => '30', 'document_number' => ' Nb 30 ', 'amount' => '23.5000'] + $document);
         $seed('documents', ['id' => '31', 'document_number' => 'NB-31', 'amount' => '5.0000', 'status' => 'received'] + $document);
+        $seed('documents', ['id' => '34', 'document_number' => ' Nb 30 ', 'amount' => '7.0000',
+            'status' => 'received', 'deleted_at' => '2026-04-01 08:30:00'] + $document);
         $line = ['company_id' => '1', 'type' => 'bill', 'quantity' => '1', 'tax' => '0', 'discount_type' => 'normal',
             'discount_rate' => '0'] + $stamp;
         $seed('document_items', ['id' => '30', 'document_id' => '30', 'name' => 'Native line 1', 'quantity' => '2.0000', 'price' => '5.0000', 'total' => '10.0000', 'tax' => '1.5000'] + $line);
@@ -713,10 +715,17 @@ try {
         $seed('document_items', ['id' => '32', 'document_id' => '31', 'name' => 'Native line 3', 'price' => '5.0000', 'total' => '5.0000'] + $line);
         $seed('document_items', ['id' => '33', 'document_id' => '30', 'name' => 'Native historical adjustment',
             'quantity' => '-1', 'price' => '5.0000', 'total' => '-5.0000'] + $line);
+        $seed('document_items', ['id' => '34', 'document_id' => '34', 'name' => 'Deleted synthetic line',
+            'price' => '7.0000', 'total' => '7.0000', 'deleted_at' => '2026-04-01 08:30:00'] + $line);
         foreach ([['30', '30', 'sub_total', '25.0000'], ['31', '30', 'tax', '1.5000'], ['32', '30', 'total', '23.5000'],
             ['33', '31', 'sub_total', '5.0000'], ['34', '31', 'tax', '1.0000'], ['35', '31', 'total', '5.0000']] as [$tid, $doc, $code, $amount]) {
             $seed('document_totals', ['id' => $tid, 'company_id' => '1', 'type' => 'bill', 'document_id' => $doc, 'code' => $code,
                 'name' => 'Synthetic ' . $code, 'amount' => $amount, 'sort_order' => '1'] + $stamp);
+        }
+        foreach ([['36', 'sub_total'], ['37', 'total']] as [$tid, $code]) {
+            $seed('document_totals', ['id' => $tid, 'company_id' => '1', 'type' => 'bill', 'document_id' => '34',
+                'code' => $code, 'name' => 'Deleted synthetic total', 'amount' => '7.0000', 'sort_order' => '1',
+                'deleted_at' => '2026-04-01 08:30:00'] + $stamp);
         }
         foreach ([['30', 'Synthetic retention A', '20'], ['31', 'Synthetic retention B', '5']] as [$tid, $label, $rate]) {
             $seed('taxes', ['id' => $tid, 'company_id' => '1', 'name' => $label, 'rate' => $rate,
@@ -748,6 +757,10 @@ try {
                 'currency_code' => 'BRL', 'currency_rate' => '1', 'account_id' => '30',
                 'parent_id' => '0', 'reconciled' => '0'] + $stamp);
         }
+        $seed('transactions', ['id' => '33', 'company_id' => '1', 'type' => 'expense', 'number' => 'T-33',
+            'paid_at' => '2026-03-05 00:00:00', 'amount' => '7', 'currency_code' => 'BRL', 'currency_rate' => '1',
+            'account_id' => '30', 'document_id' => '34', 'category_id' => '10', 'parent_id' => '0', 'reconciled' => '0',
+            'deleted_at' => '2026-04-01 08:30:00'] + $stamp);
         $evidence = [['company' => 1, 'country' => 'BR', 'region' => '', 'currency' => 'BRL', 'precision' => 2,
             'catalogCurrency' => 'BRL', 'catalogPrecision' => 2]];
         [$status, $body] = $http('POST', '/connection', $form, $admin);
@@ -883,8 +896,8 @@ try {
         $billRow = $recordsReview['bills'] ?? [];
         $lineRow = $recordsReview['bill_lines'] ?? [];
         $check('native review maps exactly the one proven bill and its three lines; the USD, foreign-contact and taxed bills stay withheld',
-            ($billRow['verified'] ?? null) === 4 && ($billRow['mapped'] ?? null) === 1 && ($billRow['withheld'] ?? null) === 3
-            && ($lineRow['verified'] ?? null) === 5 && ($lineRow['mapped'] ?? null) === 3 && ($lineRow['withheld'] ?? null) === 2);
+            ($billRow['verified'] ?? null) === 5 && ($billRow['mapped'] ?? null) === 1 && ($billRow['withheld'] ?? null) === 4
+            && ($lineRow['verified'] ?? null) === 6 && ($lineRow['mapped'] ?? null) === 3 && ($lineRow['withheld'] ?? null) === 3);
         $mappingHash = (string)($review['mappingHash'] ?? '');
         $batchCount = count($review['batches'] ?? []);
         $check('review offers deterministic batches and a mapping hash', $mappingHash !== '' && $batchCount >= 1);
@@ -1024,7 +1037,7 @@ try {
         $cap = ['--capture' => $run['id']];
         $check('configured credential feeds the persistent store without a JSON envelope',
             !$leaks($raw) && !isset($reply['manifest'], $reply['chunks'])
-            && $run['counts']['bills'] === 4 && $run['counts']['contacts'] === 2
+            && $run['counts']['bills'] === 5 && $run['counts']['contacts'] === 2
             && $reply['applyAuthorized'] === false);
         try {
             [$code, $reply] = $invoke('review', $cap + ['--resource' => 'contacts']);
@@ -1046,6 +1059,11 @@ try {
                 $code !== 0 && ($reply['error'] ?? null) === 'import_confirmation_required');
             [$code, $reply] = $invoke('bind', $cap + ['--evidence' => $ev['evidenceDigest'], '--confirmed' => true]);
             if ($code !== 0) throw new RuntimeException('configured_stage_binding_failed');
+            [$code, $retained] = $invoke('retain', $cap + ['--chain' => $run['chainSha256'], '--confirmed' => true]);
+            if ($code !== 0 || ($retained['state'] ?? null) !== 'retained') {
+                throw new RuntimeException('configured_stage_retention_failed');
+            }
+            $run = $retained;
             $stagedCreated = 0;
             $reviewed = [];
             $replayOk = true;
@@ -1093,7 +1111,7 @@ try {
             $check('configured source reaches native pages and every plan can be replayed without duplicate writes',
                 $stagedCreated === $created && $stagedCreated >= 5 && $replayOk
                 && $reviewed['contacts'] === ['verified' => 2, 'mapped' => 1, 'withheld' => 1]
-                && $reviewed['bills'] === ['verified' => 4, 'mapped' => 1, 'withheld' => 3]);
+                && $reviewed['bills'] === ['verified' => 5, 'mapped' => 1, 'withheld' => 4]);
             [$status, $docs] = $core('GET', $stageBase . '/invoices?kind=bill', null, $admin);
             $bills = $docs['invoices'] ?? [];
             $bill = $bills[0] ?? [];
@@ -1129,20 +1147,55 @@ try {
             [$status, $journal] = $core('GET', $stageBase . '/journals', null, $admin);
             $check('configured staged commercial import creates no journals and does not alter source data',
                 $status === 200 && ($journal['journals'] ?? null) === [] && $fingerprint() === $sourceBeforeStage);
+            // A fresh core-owned audit command reads the original soft-deleted
+            // documents, lines and movements. It requires no source credential.
+            $history = static function (string $resource) use ($adminUser, $stageSpaceId, $run): array {
+                $args = [PHP_BINARY, dirname(__DIR__, 4) . '/occ', 'librefinance:migration:history', 'read',
+                    $adminUser, (string)$stageSpaceId, '--capture=' . $run['id'], '--resource=' . $resource,
+                    '--limit=100', '--no-interaction', '--no-ansi'];
+                $process = new \Symfony\Component\Process\Process($args, null, [
+                    'LF_AKAUNTING_SOURCE_ROOT_PASSWORD' => false, 'LF_AKAUNTING_SOURCE_READER_PASSWORD' => false,
+                    'LF_TEST_ADMIN_PASSWORD' => false, 'LF_TEST_USER_PASS' => false]);
+                $process->setTimeout(90);
+                if ($process->run() !== 0) throw new RuntimeException('core_history_read_failed');
+                $page = json_decode($process->getOutput(), true, 32, JSON_THROW_ON_ERROR);
+                if ($page['nextAfter'] !== null || $page['applyAuthorized'] !== false) {
+                    throw new RuntimeException('invalid_core_history_page');
+                }
+                return array_column($page['records'], 'record');
+            };
+            $deletedDoc = array_column($history('bills'), null, 'id')['34'] ?? [];
+            $deletedLine = array_column($history('bill_lines'), null, 'id')['34'] ?? [];
+            $deletedMovement = array_column($history('settlements'), null, 'id')['33'] ?? [];
+            $check('retained MySQL history preserves the deleted bill, line and movement without reactivation',
+                ($deletedDoc['state'] ?? null) === 'deleted'
+                && ($deletedDoc['fields']['observed']['amount'] ?? null) === '7.0000'
+                && ($deletedDoc['fields']['observed']['deleted_at'] ?? null) === '2026-04-01 08:30:00'
+                && ($deletedLine['state'] ?? null) === 'deleted'
+                && ($deletedLine['fields']['observed']['document_id'] ?? null) === '34'
+                && ($deletedMovement['state'] ?? null) === 'deleted'
+                && ($deletedMovement['fields']['observed']['document_id'] ?? null) === '34'
+                && ($deletedMovement['fields']['observed']['amount'] ?? null) === '7.0000'
+                && count($bills) === 1 && ($journal['journals'] ?? null) === []);
+            [$code, $discard] = $invoke('discard', $cap + ['--confirmed' => true]);
+            $check('configured migration cannot discard retained original evidence',
+                $code !== 0 && ($discard['error'] ?? null) === 'capture_retained');
             echo "LF_AKAUNTING_STAGED_NATIVE_MAPPING_PASS\n";
         } finally {
-            for ($step = 0; $step <= $run['rowCount'] + 10; ++$step) {
-                [$code, $discard] = $invoke('discard', $cap + ['--confirmed' => true]);
-                if ($code !== 0) throw new RuntimeException('configured_stage_cleanup_failed');
-                if (($discard['state'] ?? null) === 'discarded') break;
+            if (($run['state'] ?? null) !== 'retained') {
+                // Only unfinished synthetic captures may be removed.
+                for ($step = 0; $step <= $run['rowCount'] + 10; ++$step) {
+                    [$code, $discard] = $invoke('discard', $cap + ['--confirmed' => true]);
+                    if ($code !== 0) throw new RuntimeException('configured_stage_cleanup_failed');
+                    if (($discard['state'] ?? null) === 'discarded') break;
+                }
             }
-            $check('configured command removes only the owned capture after native application',
-                ($discard['state'] ?? null) === 'discarded');
+            // The disposable destination database owns retained test history.
         }
     } finally {
         foreach (['document_item_taxes' => '30,31', 'taxes' => '30,31',
-            'transactions' => '30,31,32', 'accounts' => '30', 'items' => '30,31', 'document_totals' => '30,31,32,33,34,35', 'document_items' => '30,31,32,33',
-            'documents' => '30,31'] as $table => $ids) {
+            'transactions' => '30,31,32,33', 'accounts' => '30', 'items' => '30,31', 'document_totals' => '30,31,32,33,34,35,36,37', 'document_items' => '30,31,32,33,34',
+            'documents' => '30,31,34'] as $table => $ids) {
             $root->exec('DELETE FROM `' . FIXTURE_PREFIX . $table . '` WHERE `id` IN (' . $ids . ') AND `company_id`=1');
         }
         $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'contacts` WHERE `id`=10 AND `company_id`=1');

@@ -46,7 +46,7 @@ final class StageMigration extends Command {
         $this->setName('librefinance:akaunting:stage')
             ->setDescription('Capture and apply a verified Akaunting migration incrementally')
             ->addArgument('action', InputArgument::REQUIRED,
-                'capture, status, verify, evidence, bind, review, plan, apply or discard')
+                'capture, status, verify, evidence, bind, retain, review, plan, apply or discard')
             ->addArgument('actor', InputArgument::REQUIRED, 'Enabled Nextcloud actor ID')
             ->addArgument('space', InputArgument::REQUIRED, 'Authorized destination workspace ID')
             ->addOption('company', null, InputOption::VALUE_REQUIRED, 'Configured source company ID')
@@ -55,10 +55,11 @@ final class StageMigration extends Command {
             ->addOption('resource', null, InputOption::VALUE_REQUIRED, 'Resource to map')
             ->addOption('after', null, InputOption::VALUE_REQUIRED, 'Previous review continuation', '0')
             ->addOption('evidence', null, InputOption::VALUE_REQUIRED, 'Exact source binding evidence digest')
+            ->addOption('chain', null, InputOption::VALUE_REQUIRED, 'Exact verified capture chain digest for retention')
             ->addOption('binding-revision', null, InputOption::VALUE_REQUIRED, 'Expected source binding revision', '0')
             ->addOption('mapping', null, InputOption::VALUE_REQUIRED, 'Exact mapping hash from review')
             ->addOption('plan', null, InputOption::VALUE_REQUIRED, 'Exact native plan hash')
-            ->addOption('confirmed', null, InputOption::VALUE_NONE, 'Explicit confirmation of reviewed binding or plan');
+            ->addOption('confirmed', null, InputOption::VALUE_NONE, 'Explicit confirmation of reviewed binding, retention or plan');
     }
 
     protected function execute(InputInterface $input, OutputInterface $output): int {
@@ -84,6 +85,7 @@ final class StageMigration extends Command {
                     ? $this->migration->confirmBinding($space, $id, (string)$input->getOption('evidence'),
                         self::integer($input->getOption('binding-revision'), 0))
                     : throw new DomainException('import_confirmation_required'),
+                'retain' => $this->migration->retain($space, $id, (string)$input->getOption('chain'), $confirmed),
                 'review' => $this->migration->review($space, $id, $resource, $after),
                 'plan' => $this->migration->plan($space, $id, $resource, $after, $mapping),
                 'apply' => $this->migration->apply($space, $id, $resource, $after, $mapping,
