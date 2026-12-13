@@ -89,6 +89,16 @@ class ConnectionController extends Controller {
         });
     }
 
+    /** Read-only source inventory, including sources larger than one legacy bundle. No row values are returned. */
+    #[FrontpageRoute(verb: 'POST', url: '/connection/inventory')]
+    public function inventory(): JSONResponse {
+        return $this->guarded(function (array $config, string $password): JSONResponse {
+            $inventory = (new AkauntingDatabaseExtractor($this->open($config, $password), $config['prefix']))
+                ->inventory($config['companies']);
+            return new JSONResponse(['inventory' => $inventory]);
+        });
+    }
+
     /** Reads the authorized companies and reports what a bundle would contain, without returning record content. */
     #[FrontpageRoute(verb: 'POST', url: '/connection/preview')]
     public function preview(): JSONResponse {

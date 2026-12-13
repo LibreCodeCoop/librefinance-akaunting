@@ -18,8 +18,12 @@
 		data.companies = String(data.companies || '').split(',').map((s) => s.trim()).filter((s) => s !== '')
 		// Lines are validated again by the server; a malformed line is sent as-is so it is rejected there.
 		data.evidence = String(data.evidence || '').split('\n').map((s) => s.trim()).filter((s) => s !== '').map((line) => {
-			const [company, country, currency, precision, region] = line.split(':')
-			return { company, country, currency, precision, region: region || '' }
+			const parts = line.split(':')
+			const [company, country, currency, precision, region, catalogCurrency, catalogPrecision] = parts
+			const evidence = { company, country, currency, precision, region: region || '' }
+			if (parts.length === 7) Object.assign(evidence, { catalogCurrency, catalogPrecision })
+			else if (parts.length !== 4 && parts.length !== 5) evidence.invalid = true
+			return evidence
 		})
 		return data
 	}
@@ -90,6 +94,7 @@
 		const map = {
 			test: ['/connection/test'],
 			companies: ['/connection/companies'],
+			inventory: ['/connection/inventory'],
 			preview: ['/connection/preview'],
 			'remove-password': ['/connection/remove', { scope: 'password' }],
 			'remove-all': ['/connection/remove', { scope: 'all' }],

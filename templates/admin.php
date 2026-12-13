@@ -9,9 +9,15 @@ declare(strict_types=1);
 $c = $_['connection'] ?? null;
 $v = static fn(string $key, string $default = ''): string => $c !== null ? (string)($c[$key] ?? $default) : $default;
 $companies = $c !== null ? implode(',', array_map('strval', $c['companies'] ?? [])) : '';
-$evidence = $c !== null ? implode("\n", array_map(static fn(array $e): string => implode(':', array_filter([
-    (string)$e['company'], (string)$e['country'], (string)$e['currency'], (string)$e['precision'],
-    (string)($e['region'] ?? '')], static fn(string $s): bool => $s !== '')), (array)($c['evidence'] ?? []))) : '';
+$evidence = $c !== null ? implode("\n", array_map(static function (array $e): string {
+    $parts = [(string)$e['company'], (string)$e['country'], (string)$e['currency'], (string)$e['precision']];
+    if (isset($e['catalogCurrency'], $e['catalogPrecision'])) {
+        array_push($parts, (string)($e['region'] ?? ''), (string)$e['catalogCurrency'], (string)$e['catalogPrecision']);
+    } elseif (($e['region'] ?? '') !== '') {
+        $parts[] = (string)$e['region'];
+    }
+    return implode(':', $parts);
+}, (array)($c['evidence'] ?? []))) : '';
 ?>
 <div id="librefinance-akaunting-db" class="section">
     <h2>Akaunting direct MySQL import</h2>
@@ -35,14 +41,15 @@ $evidence = $c !== null ? implode("\n", array_map(static fn(array $e): string =>
         <p><label>Table prefix (optional) <input name="prefix" type="text" value="<?php p($v('prefix')); ?>"></label></p>
         <p><label>Source instance ID (stable, not secret) <input name="instanceId" type="text" value="<?php p($v('instanceId')); ?>" required></label></p>
         <p><label>Authorized company IDs (comma separated) <input name="companies" type="text" value="<?php p($companies); ?>" required></label></p>
-        <p><label>Document evidence, one line per company: <code>company:COUNTRY:CURRENCY:precision[:REGION]</code>
-            (e.g. <code>1:BR:BRL:2</code>). Declares the legal country and the currency decimals of that company's
-            bills and invoices; without a line they are withheld, never defaulted.
+        <p><label>Financial evidence, one line per company: <code>company:COUNTRY:CURRENCY:precision[:REGION[:CATALOG_CURRENCY:catalogPrecision]]</code>
+            (e.g. <code>1:BR:BRL:2::BRL:2</code>). Declare catalog currency only after verifying the source price currency.
+            The document currency and precision also qualify matching account currencies; no missing fact is defaulted.
             <textarea name="evidence" rows="3" cols="40"><?php p($evidence); ?></textarea></label></p>
         <p>
             <button type="submit" class="primary" data-lfa-submit disabled>Save</button>
             <button type="button" data-lfa="test">Test connection</button>
             <button type="button" data-lfa="companies">List companies</button>
+            <button type="button" data-lfa="inventory">Inventory source size</button>
             <button type="button" data-lfa="preview">Preview</button>
             <button type="button" data-lfa="export">Download neutral bundle</button>
             <button type="button" data-lfa="remove-password">Remove credential</button>

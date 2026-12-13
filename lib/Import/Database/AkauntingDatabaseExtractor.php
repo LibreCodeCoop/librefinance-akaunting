@@ -23,7 +23,9 @@ use Throwable;
  * - Every value is read as text (`CAST(col AS CHAR)`), so FLOAT/DOUBLE columns keep their server
  *   textual rendering instead of a PHP float.
  * - Never reads `settings`, `companies.domain` or any credential-shaped column.
- * - Stops with `database_bundle_limit` instead of silently truncating at the core bundle limit.
+ * - scan() delivers bounded pages to a consumer in a single consistent snapshot. No whole-source
+ *   row/byte limit is imposed by the reader. The consumer must publish results only after scan returns.
+ * - extract() is the backward-compatible single-envelope collector and retains the core bundle limits.
  */
 final class AkauntingDatabaseExtractor {
     /** True after a driver failure (e.g. a read timeout): the session is discarded, not rolled back. */
@@ -82,7 +84,45 @@ final class AkauntingDatabaseExtractor {
      * @throws DomainException database_schema_mismatch:<names> | database_company_not_found | database_bundle_limit
      */
     public function extract(array $companyIds): array {
-        if ($companyIds === [] || array_filter($companyIds, static fn($c): bool => !is_int($c) || $c < 1) !== []) {
+        $rows = 0;
+        $bytes = 0;
+        $out = [];
+        $snapshot = $this->scan($companyIds, static function (int $company, string $table,
+            array $page, int $pageBytes) use (&$rows, &$bytes, &$out): void {
+            $rows += count($page);
+            $bytes += $pageBytes;
+            // The v1 envelope is still bounded by the core transport. Do not imply
+            // a partial extraction is a complete source collection.
+            if ($rows > DatabaseSchema::MAX_ROWS || $bytes > DatabaseSchema::MAX_BYTES) {
+                throw new DomainException('database_bundle_limit');
+            }
+            foreach ($page as $row) {
+                $out[$company][$table][] = $row;
+            }
+        });
+        $companies = [];
+        foreach ($snapshot['counts'] as $company => $tables) {
+            foreach ($tables as $table => $count) {
+                $companies[$company][$table] = $out[$company][$table] ?? [];
+            }
+        }
+        return ['cutoff' => $snapshot['cutoff'], 'companies' => $companies, 'storage' => $snapshot['storage'],
+            'unavailable' => $snapshot['unavailable']];
+    }
+
+    /**
+     * Visit each bounded page in primary-key order in one read-only consistent snapshot.
+     * The callback must not retain every page in memory or publish a partial scan as complete.
+     * If it throws, the read-only source transaction ends and no completion receipt is returned.
+     *
+     * @param list<int> $companyIds
+     * @param callable(int,string,list<array<string,?string>>,int):void $consumePage
+     * @return array{cutoff:string,counts:array<int,array<string,int>>,records:int,valueBytes:int,
+     *     storage:array<string,string>,unavailable:list<string>}
+     */
+    public function scan(array $companyIds, callable $consumePage): array {
+        if ($companyIds === [] || array_filter($companyIds, static fn($c): bool => !is_int($c) || $c < 1) !== []
+            || count(array_unique($companyIds)) !== count($companyIds)) {
             throw new DomainException('database_company_scope_invalid');
         }
         $this->begin();
@@ -91,7 +131,7 @@ final class AkauntingDatabaseExtractor {
             $cutoff = (string)$this->run("SELECT DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%dT%H:%i:%sZ') AS `c`", [])[0]['c'];
             $total = 0;
             $bytes = 0;
-            $out = [];
+            $counts = [];
             foreach ($companyIds as $company) {
                 $found = $this->run('SELECT CAST(`id` AS CHAR) AS `id` FROM ' . $this->table('companies')
                     . ' WHERE `id` = ?', [$company]);
@@ -99,7 +139,7 @@ final class AkauntingDatabaseExtractor {
                     throw new DomainException('database_company_not_found');
                 }
                 foreach (DatabaseSchema::order() as $table) {
-                    $out[$company][$table] = [];
+                    $counts[$company][$table] = 0;
                     $list = DatabaseSchema::columns($table);
                     // Over-long values are replaced server-side by a length + SHA-256 marker, so a huge
                     // LONGTEXT is never transferred or buffered; the converter reports it as omitted.
@@ -115,31 +155,51 @@ final class AkauntingDatabaseExtractor {
                     $last = '0';
                     do {
                         $page = $this->run($sql, [$company, $last]);
+                        $pageBytes = 0;
                         foreach ($page as $row) {
-                            if (++$total > DatabaseSchema::MAX_ROWS) {
-                                // Never hand core a silently truncated bundle.
-                                throw new DomainException('database_bundle_limit');
-                            }
                             if ((string)$row['company_id'] !== (string)$company) {
                                 throw new DomainException('database_scope_violation');
                             }
+                            $id = (string)$row['id'];
+                            // Compare positive decimal ids as strings; BIGINT UNSIGNED need not fit PHP int.
+                            if (preg_match('/^[1-9][0-9]{0,19}$/D', $id) !== 1
+                                || strlen($id) < strlen($last)
+                                || (strlen($id) === strlen($last) && strcmp($id, $last) <= 0)) {
+                                throw new DomainException('database_invalid_identity');
+                            }
                             foreach ($row as $value) {
-                                $bytes += is_string($value) ? strlen($value) : 0;
+                                $pageBytes += is_string($value) ? strlen($value) : 0;
                             }
-                            if ($bytes > DatabaseSchema::MAX_BYTES) {
-                                throw new DomainException('database_bundle_limit');
-                            }
-                            $out[$company][$table][] = $row;
-                            $last = (string)$row['id'];
+                            $last = $id;
+                        }
+                        if ($page !== []) {
+                            $consumePage($company, $table, $page, $pageBytes);
+                            $counts[$company][$table] += count($page);
+                            $total += count($page);
+                            $bytes += $pageBytes;
                         }
                     } while (count($page) === DatabaseSchema::PAGE);
                 }
             }
-            return ['cutoff' => $cutoff, 'companies' => $out, 'storage' => $qualified['storage'],
-                'unavailable' => DatabaseSchema::UNAVAILABLE];
+            return ['cutoff' => $cutoff, 'counts' => $counts, 'records' => $total, 'valueBytes' => $bytes,
+                'storage' => $qualified['storage'], 'unavailable' => DatabaseSchema::UNAVAILABLE];
         } finally {
             $this->end();
         }
+    }
+
+    /**
+     * Complete count/byte inventory without retaining rows. This is source coverage evidence,
+     * not a conversion, an import authorization or financial equivalence.
+     */
+    public function inventory(array $companyIds): array {
+        $snapshot = $this->scan($companyIds, static function (int $company, string $table, array $page,
+            int $pageBytes): void {});
+        return ['format' => 'akaunting.database-inventory.v1'] + $snapshot + [
+            'singleBundle' => $snapshot['records'] > DatabaseSchema::MAX_ROWS || $snapshot['valueBytes'] > DatabaseSchema::MAX_BYTES
+                ? 'exceeds_input_limits' : 'requires_preview',
+            'sourceAttested' => false, 'applyAuthorized' => false,
+        ];
     }
 
     private function assertQualified(): array {

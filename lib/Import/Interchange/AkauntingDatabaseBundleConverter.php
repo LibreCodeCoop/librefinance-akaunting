@@ -29,8 +29,9 @@ use OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema;
  * - Over-long (>4096 bytes) or non-UTF-8 text is omitted with its length and SHA-256, never truncated.
  * - Dangling or cross-company references are omitted, marked `unresolved_reference` and counted.
  * - `fields.layout` plus canonical fields are set only for categories and contacts whose required evidence
- *   is present and already canonical (no case-folding or guessing). Accounts and items lack required evidence
- *   (current balance, price currency) and stay unqualified with `fields.qualification.withheld` reasons.
+ *   is present and already canonical (no case-folding or guessing). Accounts qualify only from a complete
+ *   ordinary same-currency transaction snapshot at declared precision. Items require separately declared
+ *   catalog currency and exact prices. Missing or ambiguous facts remain explicitly withheld.
  *   Bills/invoices and their lines are qualified only for a company with administrator-declared country,
  *   currency and precision AND row-level proof (exact totals, zero tax/discount, quantity 1, linked payments
  *   for `paid`); otherwise they are withheld with named reasons. Nothing is manufactured.
@@ -73,6 +74,16 @@ final class AkauntingDatabaseBundleConverter {
             }
             $declared[$entry['company']] = ['country' => $entry['country'], 'region' => (string)($entry['region'] ?? ''),
                 'currency' => $entry['currency'], 'precision' => $entry['precision']];
+            if (array_key_exists('catalogCurrency', $entry) || array_key_exists('catalogPrecision', $entry)) {
+                $cc = $entry['catalogCurrency'] ?? null;
+                $cp = $entry['catalogPrecision'] ?? null;
+                if (!is_string($cc) || preg_match('/^[A-Z]{3}$/D', $cc) !== 1
+                    || !is_int($cp) || $cp < 0 || $cp > 4) {
+                    $this->fail('database_invalid_evidence');
+                }
+                $declared[$entry['company']]['catalogCurrency'] = $cc;
+                $declared[$entry['company']]['catalogPrecision'] = $cp;
+            }
         }
         if (preg_match('/^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/D', $instanceId) !== 1) {
             $this->fail('database_invalid_instance');
@@ -235,7 +246,13 @@ final class AkauntingDatabaseBundleConverter {
                 $payments[$linked][] = $t;
             }
         }
-        $context = ['ids' => $ids, 'docRes' => $docRes, 'docCurrency' => $docCurrency, 'lineRes' => $lineRes,
+        $accountTransactions = [];
+        foreach ($tables['transactions'] ?? [] as $tx) {
+            $accountTransactions[(string)($tx['account_id'] ?? '')][] = $tx;
+        }
+        $context = ['accountTransactions' => $accountTransactions,
+            'transactionsComplete' => isset($tables['transactions']) && is_array($tables['transactions']),
+            'ids' => $ids, 'docRes' => $docRes, 'docCurrency' => $docCurrency, 'lineRes' => $lineRes,
             'contactType' => $contactType, 'lineDoc' => $lineDoc, 'totals' => $totals,
             'evidence' => $evidence, 'cutoff' => $cutoff, 'contactActive' => $contactActive, 'lines' => $lines,
             'taxDocs' => $taxDocs, 'taxLines' => $taxLines, 'payments' => $payments,
@@ -302,7 +319,8 @@ final class AkauntingDatabaseBundleConverter {
                 }
                 continue;
             }
-            $currency = $this->currency($currencySource, $row, $context);
+            $currency = $table === 'items' && isset($context['evidence']['catalogCurrency'])
+                ? $context['evidence']['catalogCurrency'] : $this->currency($currencySource, $row, $context);
             $minor = $currency === null ? null : $this->minor($text);
             if ($minor === null) {
                 // Not provably exact (or no currency evidence): kept as raw text, never emitted as money.
@@ -374,7 +392,7 @@ final class AkauntingDatabaseBundleConverter {
         $canonical = $qualified[0];
         $withheld = $qualified[1];
         $override = $qualified[2] ?? null;
-        if ($canonical === null && in_array($resource, ['bills', 'invoices', 'bill_lines', 'invoice_lines'], true)) {
+        if ($canonical === null && in_array($resource, ['accounts', 'items', 'bills', 'invoices', 'bill_lines', 'invoice_lines'], true)) {
             foreach ($withheld as $reason) {
                 $report['withheldReasons'][$resource][$reason] = ($report['withheldReasons'][$resource][$reason] ?? 0) + 1;
             }
@@ -399,14 +417,19 @@ final class AkauntingDatabaseBundleConverter {
                 'numeric_storage' => (object)$storage]];
         if ($canonical !== null) {
             if ($override !== null) {
-                $fields['evidence']->document = (object)$override['evidence'];
+                $key = match ($resource) {
+                    'accounts' => 'account', 'items' => 'catalog', default => 'document',
+                };
+                $fields['evidence']->$key = (object)$override['evidence'];
             }
             // Positively qualified: canonical layout fields next to (never instead of) the raw evidence.
             $fields = $canonical + $fields;
         } elseif ($withheld !== []) {
             $fields['qualification'] = (object)['layout' => null, 'withheld' => $withheld];
         }
-        return ['id' => $id, 'version' => 'row-' . substr(hash('sha256', $table . '|' . serialize($row)), 0, 32),
+        $versionEvidence = $override !== null && in_array($resource, ['accounts', 'items'], true)
+            ? [$row, $canonical, $override] : $row;
+        return ['id' => $id, 'version' => 'row-' . substr(hash('sha256', $table . '|' . serialize($versionEvidence)), 0, 32),
             'kind' => (str_starts_with($resource, 'other_') || $shape !== null) ? 'source_only' : $cfg['kind'],
             'state' => $state,
             'createdAt' => $createdAt, 'updatedAt' => $updatedAt,
@@ -415,8 +438,8 @@ final class AkauntingDatabaseBundleConverter {
     }
 
     /**
-     * Required layout evidence the observed source tables cannot supply. A record of these resources is never
-     * qualified: nothing is manufactured (balances, currency, tax, paid amounts, discount amounts).
+     * Fallback reasons when a resource has no qualified evidence. No balance, currency, tax, payment or
+     * discount amount is manufactured.
      */
     private const MISSING = [
         'accounts' => ['current_balance_not_in_source', 'balance_as_of_not_in_source'],
@@ -446,6 +469,12 @@ final class AkauntingDatabaseBundleConverter {
         }
         if (in_array($resource, ['bill_lines', 'invoice_lines'], true) && ($context['evidence'] ?? null) !== null) {
             return $this->qualifyLine($resource, $row, $references, $state, $context);
+        }
+        if ($resource === 'accounts' && ($context['evidence'] ?? null) !== null) {
+            return $this->qualifyAccount($row, $state, $context);
+        }
+        if ($resource === 'items' && isset($context['evidence']['catalogCurrency'], $context['evidence']['catalogPrecision'])) {
+            return $this->qualifyItem($row, $state, $context['evidence']);
         }
         if (isset(self::MISSING[$resource])) {
             return [null, self::MISSING[$resource]];
@@ -832,6 +861,127 @@ final class AkauntingDatabaseBundleConverter {
             $why[] = 'tax_evidence_present';
         }
         return ['reasons' => $why, 'price' => $why === [] ? $price : null];
+    }
+
+    /**
+     * Source-derived snapshot, not independent attestation. Only complete ordinary same-currency
+     * movements qualify. Unverified conversion, splits, transfers and dates keep the account withheld.
+     */
+    private function qualifyAccount(array $row, string $state, array $context): array {
+        $ev = $context['evidence'];
+        $p = $ev['precision'];
+        $currency = $row['currency_code'] ?? null;
+        $layout = NeutralRecordLayout::forResource('accounts');
+        $name = $row['name'] ?? null;
+        $kind = $row['type'] ?? null;
+        if ($layout === null || !in_array($state, $layout['states'], true)) {
+            return [null, ['state_not_qualified']];
+        }
+        if (!is_string($name) || $name === '' || strlen($name) > 150 || preg_match('//u', $name) !== 1
+            || !in_array($kind, ['bank', 'cash'], true)) {
+            return [null, ['account_identity_unqualified']];
+        }
+        if ($currency !== $ev['currency']) {
+            return [null, ['account_currency_precision_unverified']];
+        }
+        if (!($context['transactionsComplete'] ?? false)) {
+            return [null, ['account_transactions_unavailable']];
+        }
+        $raw = $row['opening_balance'] ?? null;
+        $negative = is_string($raw) && str_starts_with($raw, '-');
+        $opening = $this->scaled($negative ? substr($raw, 1) : $raw, $p);
+        if ($opening === null || (int)$opening > 9000000000000) {
+            return [null, ['opening_balance_ambiguous']];
+        }
+        $opening = $negative && $opening !== '0' ? '-' . $opening : $opening;
+        $balance = (int)$opening;
+        $cutoff = substr($context['cutoff'], 0, 10);
+        $ids = [];
+        foreach ($context['accountTransactions'][(string)$row['id']] ?? [] as $tx) {
+            if (($tx['deleted_at'] ?? null) !== null) {
+                continue;
+            }
+            if ($this->unsupportedShape('transactions', $tx) !== null
+                || ($tx['company_id'] ?? null) !== ($row['company_id'] ?? null)
+                || ($tx['currency_code'] ?? null) !== $currency
+                || preg_match('/^1(?:\.0{1,8})?$/D', (string)($tx['currency_rate'] ?? '')) !== 1) {
+                return [null, ['account_transaction_unqualified']];
+            }
+            $day = $this->day($tx['paid_at'] ?? null);
+            // A DATETIME on the UTC cutoff day does not prove its temporal ordering.
+            if ($day === null || $day >= $cutoff) {
+                return [null, ['account_transaction_date_unqualified']];
+            }
+            $minor = $this->scaled($tx['amount'] ?? null, $p);
+            if ($minor === null || strlen($minor) > 15) {
+                return [null, ['account_transaction_amount_ambiguous']];
+            }
+            $balance += ($tx['type'] === 'income' ? 1 : -1) * (int)$minor;
+            if (abs($balance) > 9000000000000) {
+                return [null, ['account_balance_out_of_range']];
+            }
+            $ids[] = (string)$tx['id'];
+        }
+        $fields = ['layout' => $layout['id'], 'code' => 'AKA-' . $row['id'], 'name' => $name,
+            'account_kind' => $kind, 'enabled' => $state === 'active', 'balance_as_of' => $cutoff];
+        $number = $row['number'] ?? null;
+        if (is_string($number) && preg_match('/^[A-Za-z0-9 ._\/-]{1,80}$/D', $number) === 1) {
+            $fields['number'] = $number;
+        }
+        $bank = $row['bank_name'] ?? null;
+        if (is_string($bank) && $bank !== '' && strlen($bank) <= 150 && preg_match('//u', $bank) === 1) {
+            $fields['bank_name'] = $bank;
+        }
+        $money = [];
+        foreach (['opening_balance' => $opening, 'current_balance' => (string)$balance] as $role => $minor) {
+            $money[] = ['role' => $role, 'minor' => $minor, 'currency' => $currency, 'scale' => $p];
+        }
+        return [$fields, [], ['money' => $money, 'references' => [], 'evidence' => [
+            'method' => 'opening_plus_ordinary_income_minus_expense', 'source_attested' => false,
+            'cutoff_day' => $cutoff, 'transaction_count' => count($ids),
+            'transaction_ids_sha256' => hash('sha256', json_encode($ids, JSON_THROW_ON_ERROR)), 'precision' => $p,
+            'code' => 'derived_source_identity']]];
+    }
+
+    /** The catalog currency is explicitly declared separately from the document currency. */
+    private function qualifyItem(array $row, string $state, array $ev): array {
+        $layout = NeutralRecordLayout::forResource('items');
+        $sku = $row['sku'] ?? null;
+        $name = $row['name'] ?? null;
+        $kind = $row['type'] ?? null;
+        if ($layout === null || !in_array($state, $layout['states'], true)) {
+            return [null, ['state_not_qualified']];
+        }
+        if (!is_string($sku) || preg_match('/^[A-Z0-9._-]{1,48}$/D', $sku) !== 1
+            || !is_string($name) || $name === '' || strlen($name) > 160 || preg_match('//u', $name) !== 1
+            || !in_array($kind, ['product', 'service'], true)) {
+            return [null, ['catalog_identity_unqualified']];
+        }
+        $p = $ev['catalogPrecision'];
+        $currency = $ev['catalogCurrency'];
+        $sale = $this->scaled($row['sale_price'] ?? null, $p);
+        $rawPurchase = $row['purchase_price'] ?? null;
+        $purchase = $this->scaled($rawPurchase, $p);
+        if ($sale === null || (int)$sale > 9000000000000 || ($rawPurchase !== null && ($purchase === null || (int)$purchase > 9000000000000))) {
+            return [null, ['catalog_price_ambiguous']];
+        }
+        $fields = ['layout' => $layout['id'], 'sku' => $sku, 'name' => $name,
+            'item_kind' => $kind, 'enabled' => $state === 'active'];
+        $desc = $row['description'] ?? null;
+        if (is_string($desc) && $desc !== '' && strlen($desc) <= 4000 && preg_match('//u', $desc) === 1) {
+            $fields['description'] = $desc;
+        }
+        $values = ['unit_price' => $sale, 'sale_price' => $sale];
+        if ($purchase !== null) {
+            $values['purchase_price'] = $purchase;
+        }
+        $money = [];
+        foreach ($values as $role => $minor) {
+            $money[] = ['role' => $role, 'minor' => $minor, 'currency' => $currency, 'scale' => $p];
+        }
+        return [$fields, [], ['money' => $money, 'references' => [], 'evidence' => [
+            'currency' => 'administrator_declared_catalog_currency', 'precision' => $p,
+            'unit_price' => 'source_sale_price']]];
     }
 
     /** True when the exact decimal text is zero, false when not, null when it is not provably exact. */

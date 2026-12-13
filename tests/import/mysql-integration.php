@@ -58,6 +58,7 @@ require_once $base;
 use OCA\LibreFinance\Import\Interchange\BundleValidator;
 use OCA\LibreFinanceAkaunting\Controller\ConnectionController;
 use OCA\LibreFinanceAkaunting\Import\Database\AkauntingDatabaseExtractor;
+use OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema;
 use OCA\LibreFinanceAkaunting\Import\Interchange\AkauntingDatabaseBundleConverter;
 use OCA\LibreFinanceAkaunting\Service\ConnectionSettings;
 use OCA\LibreFinanceAkaunting\Service\DatabaseConnection;
@@ -316,6 +317,44 @@ try {
         && count(array_unique($ids)) === 1201);
     $bulk(3000, 13000);
     $check('exceeding the core record limit fails closed instead of truncating', $throws(fn() => $extract($reader, [2]), 'database_bundle_limit'));
+    $root->exec('UPDATE `' . FIXTURE_PREFIX . "contacts` SET `address`=REPEAT('a',180),`city`=REPEAT('b',180),"
+        . "`zip_code`=REPEAT('c',180),`state`=REPEAT('d',180),`reference`=REPEAT('e',180) WHERE `id`>=1000 AND `company_id`=2");
+    $expectedHash = hash_init('sha256');
+    foreach ([['6'], range(1000, 2199), range(3000, 13000)] as $expectedIds) {
+        foreach ($expectedIds as $expectedId) {
+            hash_update($expectedHash, (string)$expectedId . "\n");
+        }
+    }
+    $seenHash = hash_init('sha256');
+    $seen = 0;
+    $maxPage = 0;
+    $scopeOk = true;
+    $scanner = new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX);
+    $scan = $scanner->scan([2], static function (int $company, string $table, array $page, int $pageBytes)
+        use (&$seen, &$maxPage, &$scopeOk, $seenHash): void {
+        $maxPage = max($maxPage, count($page));
+        $scopeOk = $scopeOk && $company === 2;
+        foreach ($page as $row) {
+            $scopeOk = $scopeOk && $row['company_id'] === '2';
+            if ($table === 'contacts') {
+                ++$seen;
+                hash_update($seenHash, $row['id'] . "\n");
+            }
+        }
+    });
+    $check('streaming source scan crosses both old total limits without missing or repeating an identity',
+        $scopeOk && $maxPage <= DatabaseSchema::PAGE && $seen === 11202
+        && ($scan['counts'][2]['contacts'] ?? null) === 11202 && $scan['valueBytes'] > DatabaseSchema::MAX_BYTES
+        && $scan['records'] > DatabaseSchema::MAX_ROWS && hash_final($seenHash) === hash_final($expectedHash));
+    $check('consumer interruption never produces a completion receipt',
+        $throws(fn() => $scanner->scan([2], static function (): void {
+            throw new DomainException('synthetic_consumer_interrupted');
+        }), 'synthetic_consumer_interrupted'));
+    $largeInventory = $scanner->inventory([2]);
+    $check('inventory completes beyond both limits after interrupted scan and includes only metadata',
+        $largeInventory['counts'] === $scan['counts'] && $largeInventory['valueBytes'] === $scan['valueBytes']
+        && $largeInventory['singleBundle'] === 'exceeds_input_limits' && !isset($largeInventory['companies'])
+        && $largeInventory['sourceAttested'] === false && $largeInventory['applyAuthorized'] === false);
     $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'contacts` WHERE `id` >= 1000');
 
     // ---- Consistent snapshot ---------------------------------------------------------------------------------
@@ -389,7 +428,7 @@ try {
     $form = ['host' => FIXTURE_HOST, 'port' => '3306', 'database' => FIXTURE_DB, 'username' => READER,
         'password' => $readerPassword, 'prefix' => FIXTURE_PREFIX, 'companies' => ['1'], 'instanceId' => 'akaunting-test'];
     $routes = [['GET', '/connection'], ['POST', '/connection'], ['POST', '/connection/remove'], ['POST', '/connection/test'],
-        ['POST', '/connection/companies'], ['POST', '/connection/preview'], ['POST', '/connection/export']];
+        ['POST', '/connection/companies'], ['POST', '/connection/inventory'], ['POST', '/connection/preview'], ['POST', '/connection/export']];
     [$status, $body] = $http('GET', '/connection', null, $admin);
     $check('synthetic administrator can access the connection endpoint', $status === 200 && !$leaks($body));
     foreach ($routes as [$method, $path]) {
@@ -425,6 +464,15 @@ try {
     [$status, $body] = $http('POST', '/connection/companies', [], $admin);
     $check('administrator lists company identities only', $status === 200 && !str_contains($body, 'synthetic.invalid')
         && array_column(json_decode($body, true)['companies'] ?? [], 'id') === [1, 2]);
+    [$status, $body] = $http('POST', '/connection/inventory', [], $admin, false);
+    $check('inventory refuses an administrator request without CSRF proof', $status === 412 && !$leaks($body));
+    [$status, $body] = $http('POST', '/connection/inventory', [], $admin);
+    $inventory = json_decode($body, true)['inventory'] ?? [];
+    $check('administrator sees only the configured company inventory and no row values',
+        $status === 200 && array_keys($inventory['counts'] ?? []) === [1]
+        && ($inventory['singleBundle'] ?? null) === 'requires_preview'
+        && ($inventory['applyAuthorized'] ?? null) === false && ($inventory['sourceAttested'] ?? null) === false
+        && !isset($inventory['companies']) && !str_contains($body, 'Synthetic Cash') && !$leaks($body));
     [$status, $previewA] = $http('POST', '/connection/preview', [], $admin);
     [, $previewB] = $http('POST', '/connection/preview', [], $admin);
     $a = json_decode($previewA, true);
@@ -529,8 +577,65 @@ try {
             'paid_at' => '2026-03-05 00:00:00', 'amount' => '12.5', 'currency_code' => 'BRL', 'currency_rate' => '1',
             'account_id' => '1', 'document_id' => '30', 'category_id' => '10', 'payment_method' => 'offline-payments.cash.1',
             'parent_id' => '0', 'reconciled' => '0'] + $stamp);
-        $evidence = [['company' => 1, 'country' => 'BR', 'region' => '', 'currency' => 'BRL', 'precision' => 2]];
-        $nativeResult = (new AkauntingDatabaseBundleConverter())->convert($extract($reader, [1]), 'akaunting-test', $evidence);
+        // Qualified source balance and independently declared catalog prices, with original negative rows retained.
+        $seed('accounts', ['id' => '30', 'company_id' => '1', 'type' => 'bank',
+            'name' => 'Native Synthetic Bank', 'number' => 'NBANK-30', 'currency_code' => 'BRL',
+            'opening_balance' => '100.50', 'enabled' => '1'] + $stamp);
+        $seed('items', ['id' => '30', 'company_id' => '1', 'type' => 'product',
+            'name' => 'Native Synthetic Item', 'sku' => 'NITEM-30', 'sale_price' => '12.50',
+            'purchase_price' => '8.20', 'enabled' => '1'] + $stamp);
+        $seed('items', ['id' => '31', 'company_id' => '1', 'type' => 'product',
+            'name' => 'Native Ambiguous Item', 'sku' => 'NITEM-31', 'sale_price' => '0.12345',
+            'purchase_price' => '0.1', 'enabled' => '1'] + $stamp);
+        foreach ([['31', 'income', '20.00'], ['32', 'expense', '3.25']] as [$tid, $type, $amount]) {
+            $seed('transactions', ['id' => $tid, 'company_id' => '1', 'type' => $type,
+                'number' => 'T-' . $tid, 'paid_at' => '2026-03-01 00:00:00', 'amount' => $amount,
+                'currency_code' => 'BRL', 'currency_rate' => '1', 'account_id' => '30',
+                'parent_id' => '0', 'reconciled' => '0'] + $stamp);
+        }
+        $evidence = [['company' => 1, 'country' => 'BR', 'region' => '', 'currency' => 'BRL', 'precision' => 2,
+            'catalogCurrency' => 'BRL', 'catalogPrecision' => 2]];
+        [$status, $body] = $http('POST', '/connection', $form, $admin);
+        $check('administrator saves the native fixture connection without declared evidence', $status === 200 && !$leaks($body));
+        [$status, $body] = $http('POST', '/connection/preview', [], $admin);
+        $withoutRevision = (string)(json_decode($body, true)['revision'] ?? '');
+        $check('administrator previews the native fixture without declared evidence',
+            $status === 200 && $withoutRevision !== '' && !$leaks($body));
+        [$status, $withoutDownload] = $http('POST', '/connection/export', ['revision' => $withoutRevision], $admin);
+        $without = json_decode($withoutDownload, true, 8, JSON_THROW_ON_ERROR);
+        $withheld = $status === 200 && !$leaks($withoutDownload);
+        foreach (['bills', 'accounts', 'items'] as $resource) {
+            $row = array_values(array_filter($records($without, $resource, 'akaunting-test:1'),
+                static fn(array $r): bool => $r['id'] === '30'))[0] ?? [];
+            $withheld = $withheld && ($row['id'] ?? null) === '30' && !isset($row['fields']['layout']);
+        }
+        $check('real HTTP export without declared evidence withholds the positive fixture identities', $withheld);
+
+        [$status, $body] = $http('POST', '/connection', ['evidence' => $evidence, 'password' => ''] + $form, $admin);
+        $savedConnection = json_decode($body, true)['connection'] ?? [];
+        $check('administrator saves document and independent catalog evidence through the real route',
+            $status === 200 && ($savedConnection['evidence'] ?? null) === $evidence
+            && ($savedConnection['hasPassword'] ?? null) === true && !$leaks($body));
+        [$status, $body] = $http('GET', '/connection', null, $admin);
+        $stored = json_decode($body, true)['connection'] ?? [];
+        $check('administrator reloads the same persisted evidence and revision without the password',
+            $status === 200 && ($stored['evidence'] ?? null) === $evidence
+            && ($stored['revision'] ?? null) === ($savedConnection['revision'] ?? null) && !$leaks($body));
+        [$status, $body] = $http('POST', '/connection/preview', [], $admin);
+        $nativePreview = json_decode($body, true);
+        $nativeRevision = (string)($nativePreview['revision'] ?? '');
+        $check('positive HTTP preview uses the newly stored connection revision and grants no apply authority',
+            $status === 200 && $nativeRevision !== '' && $nativeRevision !== $withoutRevision
+            && $nativeRevision === ($stored['revision'] ?? null)
+            && ($nativePreview['inspection']['status'] ?? null) === 'complete'
+            && ($nativePreview['inspection']['applyAuthorized'] ?? null) === false && !$leaks($body));
+        [$status, $body] = $http('POST', '/connection/export', ['revision' => $withoutRevision], $admin);
+        $check('previous revision cannot export after evidence changes', $status === 409 && !$leaks($body));
+        [$status, $bundleJson] = $http('POST', '/connection/export', ['revision' => $nativeRevision], $admin);
+        $nativeResult = json_decode($bundleJson, true, 8, JSON_THROW_ON_ERROR);
+        $check('positive mapping uses the exact administrator download, not an in-process conversion',
+            $status === 200 && is_array($nativeResult) && isset($nativeResult['manifest'], $nativeResult['chunks'])
+            && !$leaks($bundleJson));
         $nbBill = array_values(array_filter($records($nativeResult, 'bills', 'akaunting-test:1'),
             static fn(array $r): bool => $r['id'] === '30'))[0] ?? [];
         $check('adapter exports the supported bill as the pinned bill layout with exact money at the declared precision',
@@ -543,7 +648,22 @@ try {
         $check('adapter withholds the bill with a non-zero tax row and keeps its raw fields',
             !array_key_exists('layout', $nbTax['fields'] ?? []) && in_array('tax_not_zero', $nbTax['fields']['qualification']['withheld'] ?? [], true)
             && ($nbTax['fields']['observed']['document_number'] ?? null) === 'NB-31');
-        $bundleJson = AkauntingDatabaseBundleConverter::envelope($nativeResult);
+        $nativeAccount = array_values(array_filter($records($nativeResult, 'accounts', 'akaunting-test:1'),
+            static fn(array $r): bool => $r['id'] === '30'))[0] ?? [];
+        $nativeItem = array_values(array_filter($records($nativeResult, 'items', 'akaunting-test:1'),
+            static fn(array $r): bool => $r['id'] === '30'))[0] ?? [];
+        $ambiguousItem = array_values(array_filter($records($nativeResult, 'items', 'akaunting-test:1'),
+            static fn(array $r): bool => $r['id'] === '31'))[0] ?? [];
+        $check('source account qualifies with exact derived balance and remains unattested',
+            ($nativeAccount['fields']['layout'] ?? null) === 'librefinance.neutral.account.v1'
+            && array_column($nativeAccount['money'] ?? [], 'minor', 'role') === ['opening_balance' => '10050', 'current_balance' => '11725']
+            && ($nativeAccount['fields']['evidence']['account']['source_attested'] ?? null) === false);
+        $check('source item qualifies with exact declared catalog prices while overprecision stays withheld',
+            ($nativeItem['fields']['layout'] ?? null) === 'librefinance.neutral.item.v1'
+            && array_column($nativeItem['money'] ?? [], 'minor', 'role') === ['unit_price' => '1250', 'sale_price' => '1250', 'purchase_price' => '820']
+            && !isset($ambiguousItem['fields']['layout'])
+            && in_array('catalog_price_ambiguous', $ambiguousItem['fields']['qualification']['withheld'] ?? [], true));
+        // Keep the original HTTP download bytes for every native core request.
         $sourceWs = 'akaunting-test:1';
         $digest = hash('sha256', $nativeResult['manifest']);
         [$status, $space] = $core('POST', '/spaces', ['name' => 'Synthetic akaunting native import', 'kind' => 'organization', 'currency' => 'BRL'], $admin);
@@ -573,11 +693,20 @@ try {
             ($contactRow['verified'] ?? null) === 2 && ($contactRow['mapped'] ?? null) === 1
             && ($contactRow['withheld'] ?? null) === 1);
         $unqualified = true;
-        foreach (['accounts', 'items', 'invoices', 'invoice_lines'] as $resource) {
+        foreach (['invoices', 'invoice_lines'] as $resource) {
             $row = $recordsReview[$resource] ?? ['mapped' => 0];
             $unqualified = $unqualified && ($row['mapped'] ?? 0) === 0;
         }
         $check('resources lacking required evidence are withheld, never mapped', $unqualified);
+        $accountRow = $recordsReview['accounts'] ?? [];
+        $itemRow = $recordsReview['items'] ?? [];
+        $check('native review maps exactly one supported account and withholds the mismatched source currency',
+            ($accountRow['verified'] ?? null) === 2 && ($accountRow['mapped'] ?? null) === 1
+            && ($accountRow['withheld'] ?? null) === 1);
+        $check('native review maps supported catalog prices and withholds at least the overprecision row',
+            ($itemRow['verified'] ?? null) === 3 && ($itemRow['mapped'] ?? 0) >= 1
+            && ($itemRow['withheld'] ?? 0) >= 1
+            && $itemRow['mapped'] + $itemRow['withheld'] === 3);
         $billRow = $recordsReview['bills'] ?? [];
         $lineRow = $recordsReview['bill_lines'] ?? [];
         $check('native review maps exactly the one proven bill and its two lines; the USD, foreign-contact and taxed bills stay withheld',
@@ -648,6 +777,24 @@ try {
             && ($named[0]['email'] ?? null) === 'active@example.invalid'
             && !in_array('Acme Synthetic', array_column($destinationContacts['contacts'] ?? [], 'name'), true)
             && !in_array('Other Customer', array_column($destinationContacts['contacts'] ?? [], 'name'), true));
+        [$status, $destinationItems] = $core('GET', $base . '/items', null, $admin);
+        $namedItems = array_values(array_filter($destinationItems['items'] ?? [],
+            static fn(array $row): bool => ($row['sku'] ?? '') === 'NITEM-30'));
+        $check('qualified item exists exactly once with exact prices after native replay',
+            $status === 200 && count($namedItems) === 1 && ($namedItems[0]['unit_price_minor'] ?? null) === 1250
+            && ($namedItems[0]['sale_price_minor'] ?? null) === 1250 && ($namedItems[0]['purchase_price_minor'] ?? null) === 820
+            && !in_array('NITEM-31', array_column($destinationItems['items'] ?? [], 'sku'), true));
+        [$status, $snapshots] = $core('GET', $base . '/source-accounts?sourceCompanyId=' . rawurlencode($sourceWs)
+            . '&sourceSystem=akaunting', null, $admin);
+        $check('qualified source account is stored once as an unreconciled snapshot, never a ledger balance',
+            $status === 200 && ($snapshots['sourceSystem'] ?? null) === 'akaunting'
+            && ($snapshots['sourceCompanyId'] ?? null) === $sourceWs
+            && count($snapshots['accounts'] ?? []) === 1
+            && ($snapshots['accounts'][0]['sourceId'] ?? null) === '30'
+            && ($snapshots['accounts'][0]['openingBalanceMinor'] ?? null) === 10050
+            && ($snapshots['accounts'][0]['sourceCurrentBalanceMinor'] ?? null) === 11725
+            && ($snapshots['accounts'][0]['ledgerBalanceMinor'] ?? null) === 0
+            && ($snapshots['accounts'][0]['balanceReconciled'] ?? null) === false);
         $allMapped = $batchCount >= 1;
         for ($index = 0; $index < $batchCount; $index++) {
             [$status, $replan] = $core('POST', $base . '/neutral-import/plan', $bind($index), $admin);
@@ -658,7 +805,7 @@ try {
         [, , $journalsAfter] = $core('GET', $base . '/journals', null, $admin);
         $check('the native import posted no journal entries', $journalsBefore !== '' && $journalsAfter === $journalsBefore);
     } finally {
-        foreach (['transactions' => '30', 'document_totals' => '30,31,32,33,34,35', 'document_items' => '30,31,32',
+        foreach (['transactions' => '30,31,32', 'accounts' => '30', 'items' => '30,31', 'document_totals' => '30,31,32,33,34,35', 'document_items' => '30,31,32',
             'documents' => '30,31'] as $table => $ids) {
             $root->exec('DELETE FROM `' . FIXTURE_PREFIX . $table . '` WHERE `id` IN (' . $ids . ') AND `company_id`=1');
         }

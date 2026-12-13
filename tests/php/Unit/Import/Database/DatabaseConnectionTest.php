@@ -103,6 +103,16 @@ final class DatabaseConnectionTest extends TestCase {
         ], $c['evidence']);
     }
 
+    public function testCatalogCurrencyIsAnIndependentOptionalDeclaration(): void {
+        $c = DatabaseConnection::validate(self::input(['evidence' => [[
+            'company' => 1, 'country' => 'BR', 'currency' => 'BRL', 'precision' => 2,
+            'catalogCurrency' => 'EUR', 'catalogPrecision' => '2',
+        ]]]));
+        $this->assertSame('EUR', $c['evidence'][0]['catalogCurrency']);
+        $this->assertSame(2, $c['evidence'][0]['catalogPrecision']);
+        $this->assertSame('BRL', $c['evidence'][0]['currency']);
+    }
+
     #[DataProvider('invalidEvidence')]
     public function testInvalidEvidenceIsRejectedWithStableCode(array $evidence): void {
         $this->expectException(InvalidArgumentException::class);
@@ -121,6 +131,9 @@ final class DatabaseConnectionTest extends TestCase {
         yield 'precision above storage scale' => [[['precision' => 5] + $ok]];
         yield 'negative precision' => [[['precision' => -1] + $ok]];
         yield 'unknown key' => [[$ok + ['sql' => 'x']]];
+        yield 'catalog currency without precision' => [[$ok + ['catalogCurrency' => 'BRL']]];
+        yield 'catalog precision without currency' => [[$ok + ['catalogPrecision' => 2]]];
+        yield 'catalog invalid precision' => [[$ok + ['catalogCurrency' => 'BRL', 'catalogPrecision' => 5]]];
         yield 'not a list' => [['a' => $ok]];
         yield 'bad region' => [[['region' => 'sp;'] + $ok]];
     }

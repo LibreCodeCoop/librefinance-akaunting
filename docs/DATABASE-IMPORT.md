@@ -63,7 +63,7 @@ Administration settings → LibreFinance → *Akaunting direct MySQL import*. Fi
 username, password, optional table prefix, instance ID, authorized company IDs. Values are validated field by
 field; the password is stored with `IAppConfig::setValueString(..., sensitive: true)`, is never returned by any
 route or form (leave the field empty to keep it) and is never logged. Buttons: save, **test connection**,
-**list companies** (identities only, no names or domains), preview, download bundle, **remove credential**,
+**list companies** (identities only, no names or domains), **inventory source size**, preview, download bundle, **remove credential**,
 remove connection. All routes are administrator-only and require the CSRF request token.
 
 ## What is read
@@ -79,8 +79,8 @@ workspace is `<instance>:<company>`, the same origin identities as the REST conv
 (pinned `NeutralRecordLayout`) and canonical fields are set **only** when required evidence is present and already
 canonical: categories (upper-case code, type `income`/`expense`, state active/archived, no unresolved parent) and
 contacts (type `customer`/`vendor`, valid optional email/tax id, no extra references). Raw evidence stays under
-`fields.observed`. Accounts (no current balance or as-of date) and items (prices have no currency) are never
-qualified: they carry `fields.qualification.withheld` reasons and stay evidence for core's review. Settlements and
+`fields.observed`. Accounts and items qualify only with the source evidence described below; unsupported records
+carry `fields.qualification.withheld` reasons and stay evidence for core's review. Settlements and
 other documents have no layout. Whether core's installed mapping accepts the extra evidence keys beside the
 canonical fields is verified only by the installed lab, not offline.
 
@@ -113,8 +113,24 @@ With a line, a bill or invoice and its lines are offered under the pinned layout
 
 Facts the source cannot prove stay unproven: the destination's fiscal treatment of the declared country/region,
 tax rules for taxed documents, multi-quantity or discounted lines and foreign-currency documents are withheld, not
-guessed. Accounts and items remain withheld until a current balance with as-of date and a priced currency are
-evidenced.
+guessed.
+
+### Accounts and catalog prices
+
+Accounts require a declared currency/precision matching the source account currency. Their balance snapshot is
+opening balance plus live ordinary income minus live ordinary expense, from the complete company transaction
+snapshot. Splits, transfer shapes, currency conversion, ambiguous amounts and same-day/future or invalid dates
+withhold the account. The UTC cutoff day, transaction count and hash of the contributing identities are recorded.
+The destination account code is derived from the source identity (AKA-<id>), not presumed to be a bank number.
+The snapshot is diagnostic source evidence, not independent attestation or a posted ledger balance.
+
+Catalog currency and precision are declared independently of the document currency. The settings line may append
+a catalog currency and precision after the region (an empty region is allowed), for example
+1:BR:BRL:2::BRL:2. Both are required together; absent declarations never default. A product or service with an
+explicit canonical SKU and exact nonnegative sale price uses that price as the unit price; an available purchase
+price must also be exact. Overprecision or unsupported records stay withheld. No currency conversion is applied.
+Original row values remain available for review. The installed mapping must still pass review, explicit
+confirmation, application and idempotent replay before any claim of supported migration.
 
 The three auxiliary tax and document-total resources are carried as source-only records with scoped
 references, raw values and numeric storage evidence. They do not establish canonical tax, subtotal,
@@ -144,9 +160,20 @@ Non-money numbers (quantity, rates) are preserved as text. Timestamps use a UTC 
 
 ## Limits and honesty
 
+Inventory source size reads the selected companies in pages of at most 100 rows within one consistent
+read-only transaction, keeping only counters. It has no whole-source row or byte cap and returns counts by
+company/table, total selected records, transferred value bytes and cutoff, without record values or apply
+authorization. It reports `exceeds_input_limits` when the source is definitely too large for a single
+legacy bundle, otherwise `requires_preview` (the encoded bundle can be larger than the input values).
+A failed/interrupted scan returns no completed inventory. Connection and request timeouts still apply.
+
 Over-long (>4096 bytes) or non-UTF-8 text is omitted with its length and SHA-256, never truncated. Dangling or
-cross-company references are not linked (`unresolved_reference`). The core limits (10,000 records, 256 chunks,
-16 MiB) fail the run with `database_bundle_limit` instead of truncating; authorize fewer companies per bundle.
+cross-company references are not linked (`unresolved_reference`). The existing single-envelope collector and
+core v1 import transport still reject oversized bundles instead of truncating. The core validator caps each
+bundle at 10,000 records, 256 chunks and 16 MiB, and the import API caps the JSON envelope at 8 MiB.
+The new streaming reader does not remove those transport limits. Do not label pages as complete collections:
+full large-source import requires staged conversion and cross-page reference verification in core. Inventory
+is not financial equivalence, and `requires_preview` is not a guarantee that the envelope fits.
 `complete` means complete relative to the declared resources above; the bundle is never attested and never
 authorizes an apply.
 

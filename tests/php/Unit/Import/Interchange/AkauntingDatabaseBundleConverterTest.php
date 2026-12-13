@@ -459,6 +459,87 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         }
     }
 
+    private static function masterData(): array {
+        return self::extraction([1 => [
+            'accounts' => [self::row('accounts', ['id' => '1', 'type' => 'bank', 'name' => 'Bank',
+                'number' => 'A-1', 'currency_code' => 'USD', 'opening_balance' => '100.50'])],
+            'items' => [self::row('items', ['id' => '1', 'type' => 'product', 'name' => 'Widget',
+                'sku' => 'CAT-1', 'sale_price' => '12.50', 'purchase_price' => '8.20'])],
+            'transactions' => [
+                self::row('transactions', ['id' => '1', 'type' => 'income', 'account_id' => '1',
+                    'currency_code' => 'USD', 'currency_rate' => '1', 'amount' => '20.00',
+                    'paid_at' => '2026-01-01 00:00:00']),
+                self::row('transactions', ['id' => '2', 'type' => 'expense', 'account_id' => '1',
+                    'currency_code' => 'USD', 'currency_rate' => '1', 'amount' => '3.25',
+                    'paid_at' => '2026-01-02 00:00:00']),
+            ],
+        ]]);
+    }
+
+    public function testAccountAndCatalogHaveIndependentExactPositiveLayouts(): void {
+        $x = self::masterData();
+        $ev = self::evidence(['catalogCurrency' => 'EUR', 'catalogPrecision' => 2]);
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', $ev);
+        $account = self::records($result, 'accounts')[0];
+        $item = self::records($result, 'items')[0];
+        $this->assertSame('librefinance.neutral.account.v1', $account['fields']['layout']);
+        $this->assertSame('AKA-1', $account['fields']['code']);
+        $this->assertSame(substr(self::CUTOFF, 0, 10), $account['fields']['balance_as_of']);
+        $this->assertSame(['opening_balance' => '10050', 'current_balance' => '11725'], array_column($account['money'], 'minor', 'role'));
+        $this->assertFalse($account['fields']['evidence']['account']['source_attested']);
+        $this->assertSame(2, $account['fields']['evidence']['account']['transaction_count']);
+        $this->assertSame(hash('sha256', json_encode(['1', '2'], JSON_THROW_ON_ERROR)), $account['fields']['evidence']['account']['transaction_ids_sha256']);
+        $this->assertSame('librefinance.neutral.item.v1', $item['fields']['layout']);
+        $this->assertSame(['unit_price' => '1250', 'sale_price' => '1250', 'purchase_price' => '820'],
+            array_column($item['money'], 'minor', 'role'));
+        $this->assertSame(['EUR', 'EUR', 'EUR'], array_column($item['money'], 'currency'));
+        $this->assertSame($result['chunks'], (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', $ev)['chunks']);
+        $entries = [];
+        $resources = [];
+        foreach (['accounts' => $account, 'items' => $item] as $resource => $record) {
+            $key = 'synthetic-alpha:1/' . $resource;
+            $resources[$key] = 'complete';
+            $entries[$key . '/1'] = ['workspaceId' => 'synthetic-alpha:1', 'resource' => $resource, 'id' => '1',
+                'version' => $record['version'], 'sha256' => hash('sha256', json_encode($record, JSON_THROW_ON_ERROR)),
+                'state' => $record['state'], 'record' => $record];
+        }
+        $v = new \OCA\LibreFinance\Import\Interchange\NeutralRecordLayoutValidator();
+        $qualified = $v->qualify($entries, $resources, []);
+        foreach ($qualified['items'] as $r) {
+            $this->assertTrue($r['qualified'], json_encode($r['reasons'], JSON_THROW_ON_ERROR));
+        }
+        $this->assertCount(2, $qualified['items']);
+        $x['companies'][1]['transactions'][1]['amount'] = '4.25';
+        $changed = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', $ev), 'accounts')[0];
+        $this->assertSame('11625', array_column($changed['money'], 'minor', 'role')['current_balance']);
+        $this->assertNotSame($account['version'], $changed['version']);
+    }
+
+    public function testMasterDataWithholdsUnprovenCurrencyDatesTransfersAndPrecision(): void {
+        $ev = self::evidence(['catalogCurrency' => 'EUR', 'catalogPrecision' => 2]);
+        foreach ([
+            ['currency_code' => 'EUR'],
+            ['type' => 'income-transfer'],
+            ['paid_at' => substr(self::CUTOFF, 0, 10) . ' 00:00:00'],
+            ['amount' => '20.001'],
+            ['currency_rate' => '1.5'],
+            ['split_id' => '5'],
+        ] as $override) {
+            $x = self::masterData();
+            $x['companies'][1]['transactions'][0] = $override + $x['companies'][1]['transactions'][0];
+            $r = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', $ev);
+            $this->assertArrayNotHasKey('layout', self::records($r, 'accounts')[0]['fields']);
+            $this->assertArrayHasKey('layout', self::records($r, 'items')[0]['fields']);
+        }
+        $x = self::masterData();
+        $x['companies'][1]['items'][0]['sale_price'] = '0.30000000000000004';
+        $r = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', $ev);
+        $this->assertArrayNotHasKey('layout', self::records($r, 'items')[0]['fields']);
+        $r = (new AkauntingDatabaseBundleConverter())->convert(self::masterData(), 'synthetic-alpha', self::evidence());
+        $this->assertArrayNotHasKey('layout', self::records($r, 'items')[0]['fields']);
+        $this->assertArrayHasKey('layout', self::records($r, 'accounts')[0]['fields']);
+    }
+
     public function testDocumentsStayWithheldWithoutDeclaredEvidenceForTheirCompany(): void {
         foreach ([[], self::evidence(['company' => 2])] as $evidence) {
             $result = (new AkauntingDatabaseBundleConverter())->convert(self::positive(), 'synthetic-alpha', $evidence);

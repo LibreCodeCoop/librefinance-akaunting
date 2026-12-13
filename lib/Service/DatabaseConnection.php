@@ -106,7 +106,7 @@ final class DatabaseConnection {
         }
         $out = [];
         foreach ($raw as $row) {
-            if (!is_array($row) || array_diff(array_keys($row), ['company', 'country', 'region', 'currency', 'precision']) !== []) {
+            if (!is_array($row) || array_diff(array_keys($row), ['company', 'country', 'region', 'currency', 'precision', 'catalogCurrency', 'catalogPrecision']) !== []) {
                 throw new InvalidArgumentException('invalid_evidence');
             }
             $company = $row['company'] ?? null;
@@ -129,6 +129,19 @@ final class DatabaseConnection {
             }
             $out[$company] = ['company' => $company, 'country' => $country, 'region' => $region,
                 'currency' => $currency, 'precision' => $precision];
+            if (array_key_exists('catalogCurrency', $row) || array_key_exists('catalogPrecision', $row)) {
+                $cc = $row['catalogCurrency'] ?? null;
+                $cp = $row['catalogPrecision'] ?? null;
+                if (is_string($cp) && preg_match('/^[0-4]$/D', $cp) === 1) {
+                    $cp = (int)$cp;
+                }
+                if (!is_string($cc) || preg_match('/^[A-Z]{3}$/D', $cc) !== 1
+                    || !is_int($cp) || $cp < 0 || $cp > 4) {
+                    throw new InvalidArgumentException('invalid_evidence');
+                }
+                $out[$company]['catalogCurrency'] = $cc;
+                $out[$company]['catalogPrecision'] = $cp;
+            }
         }
         ksort($out, SORT_NUMERIC);
         return array_values($out);

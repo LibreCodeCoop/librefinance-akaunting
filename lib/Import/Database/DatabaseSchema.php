@@ -23,11 +23,12 @@ namespace OCA\LibreFinanceAkaunting\Import\Database;
  */
 final class DatabaseSchema {
     public const PROTOCOL = 'akaunting-direct-mysql-schema-v1';
+    /** Legacy single-envelope collector limit, not a source scan or logical migration limit. */
     public const MAX_ROWS = 10000;
     public const PAGE = 100;
     /** Text values longer than this are never transferred: the server returns a length and SHA-256 marker. */
     public const MAX_VALUE_BYTES = 4096;
-    /** Total value bytes buffered per extraction; mirrors core's 8 MiB bundle envelope limit. */
+    /** Input value bytes buffered by the legacy single-envelope collector only. */
     public const MAX_BYTES = 8388608;
     /** Prefix of the server-built marker standing in for an over-long value (starts with a NUL byte). */
     public const OMITTED_MARKER = "\0lfa-omitted:";
