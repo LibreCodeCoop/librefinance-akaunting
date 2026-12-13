@@ -31,6 +31,8 @@ final class DatabaseSchema {
     public const MAX_BYTES = 8388608;
     /** Prefix of the server-built marker standing in for an over-long value (starts with a NUL byte). */
     public const OMITTED_MARKER = "\0lfa-omitted:";
+    /** Prefix the server adds to a genuine value that itself starts with NUL, so it can never look like a marker. */
+    public const LITERAL_MARKER = "\0lfa-literal:";
 
     /** Tables that exist in the observed layout but are deliberately not extracted. */
     public const UNAVAILABLE = ['taxes', 'item_taxes', 'document_item_taxes', 'document_totals',

@@ -13,7 +13,10 @@ declare(strict_types=1);
  * database `synthetic_akaunting`. Required environment: LF_AKAUNTING_SOURCE_ROOT_PASSWORD (test-only fixture
  * setup, never used by the extractor), LF_AKAUNTING_SOURCE_READER_PASSWORD (SELECT-only account created here),
  * LF_TEST_ADMIN_PASSWORD and LF_TEST_USER_PASS (synthetic Nextcloud actors; user names default to `synthetictestadmin` and
- * `lfmaintestA`, overridable with LF_TEST_ADMIN_USER / LF_TEST_USER). The last line is `ALL CHECKS PASSED: N`; any
+ * `lfmaintestA`, overridable with LF_TEST_ADMIN_USER / LF_TEST_USER), and LF_AKAUNTING_SOURCE_CA_FILE: path of
+ * the CA bundle that verifies the fixture server (the installed instance must have the same file in its system
+ * setting `librefinance_akaunting_db_ca_file`; a non-loopback host is refused without verified TLS, so the run
+ * exits 2 with BLOCKED when it is missing). The last line is `ALL CHECKS PASSED: N`; any
  * failure exits non-zero and prints check names only, never a secret. No external network is used: HTTP goes to
  * the installed instance itself.
  */
@@ -34,6 +37,12 @@ foreach (['LF_AKAUNTING_SOURCE_ROOT_PASSWORD', 'LF_AKAUNTING_SOURCE_READER_PASSW
         exit(2);
     }
     $secrets[$name] = $value;
+}
+$caPath = getenv('LF_AKAUNTING_SOURCE_CA_FILE');
+if (!is_string($caPath) || $caPath === '' || !is_readable($caPath)) {
+    // The fixture host is not loopback, so verified TLS needs this CA bundle (see the header).
+    fwrite(STDERR, "BLOCKED: LF_AKAUNTING_SOURCE_CA_FILE must name a readable CA bundle file\n");
+    exit(2);
 }
 $rootPassword = $secrets['LF_AKAUNTING_SOURCE_ROOT_PASSWORD'];
 $readerPassword = $secrets['LF_AKAUNTING_SOURCE_READER_PASSWORD'];

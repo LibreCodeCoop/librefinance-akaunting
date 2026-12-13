@@ -187,11 +187,18 @@ final class AkauntingDatabaseBundleConverter {
         $absent = [];
         foreach (array_keys($cfg['columns']) as $column) {
             $value = $row[$column] ?? null;
-            if ($value === null) {
-                $observed[$column] = null;
-            } elseif (preg_match('/^\x00lfa-omitted:([0-9]{1,10}):([a-f0-9]{64})$/D', $value, $marker) === 1) {
+            if ($value !== null && str_starts_with($value, DatabaseSchema::LITERAL_MARKER)) {
+                // The extractor escaped a genuine value that starts with NUL, so it cannot be confused with
+                // an omission marker: restore it verbatim.
+                $value = substr($value, strlen(DatabaseSchema::LITERAL_MARKER));
+            } elseif ($value !== null
+                && preg_match('/^\x00lfa-omitted:([0-9]{1,10}):([a-f0-9]{64})$/D', $value, $marker) === 1) {
                 // The server withheld an over-long value and returned only its length and SHA-256.
                 $absent[$column] = 'omitted_length_' . $marker[1] . '_sha256_' . $marker[2];
+                continue;
+            }
+            if ($value === null) {
+                $observed[$column] = null;
             } elseif (strlen($value) > 4096 || preg_match('//u', $value) !== 1) {
                 // Never truncate: keep the length and digest as evidence of what was not carried.
                 $absent[$column] = 'omitted_length_' . strlen($value) . '_sha256_' . hash('sha256', $value);

@@ -104,7 +104,8 @@ final class AkauntingDatabaseExtractor {
                         $cast = 'CAST(`' . $c . '` AS CHAR CHARACTER SET utf8mb4)';
                         return 'IF(LENGTH(' . $cast . ') > ' . DatabaseSchema::MAX_VALUE_BYTES
                             . ", CONCAT(CHAR(0 USING utf8mb4), 'lfa-omitted:', LENGTH(" . $cast . "), ':', SHA2(" . $cast
-                            . ', 256)), ' . $cast . ') AS `' . $c . '`';
+                            . ', 256)), IF(LEFT(' . $cast . ', 1) = CHAR(0 USING utf8mb4), CONCAT(CHAR(0 USING utf8mb4), '
+                            . "'lfa-literal:', " . $cast . '), ' . $cast . ')) AS `' . $c . '`';
                     }, $list));
                     $sql = 'SELECT ' . $select . ' FROM ' . $this->table($table)
                         . ' AS `src` WHERE `src`.`company_id` = ? AND `src`.`id` > ? ORDER BY `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE;

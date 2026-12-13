@@ -148,16 +148,39 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame('omitted_length_5000000_sha256_' . $digest, $bill['fields']['absent']['notes']);
     }
 
-    public function testEnvelopeOverCoreLimitFailsWithBundleLimit(): void {
+    /** @return array<string,mixed> */
+    private static function quoteHeavy(int $count): array {
         $x = self::sample();
-        // Many rows with near-limit text: the escaped envelope exceeds 8,388,608 bytes.
         $rows = [];
-        for ($i = 1; $i <= 2300; $i++) {
-            $rows[] = self::row('contacts', ['id' => (string)$i, 'name' => 'C', 'address' => str_repeat('a', 4000)]);
+        for ($i = 1; $i <= $count; $i++) {
+            // Quotes are escaped once in a chunk and again inside the envelope string: the envelope roughly
+            // doubles while the raw chunk bytes stay below the limit.
+            $rows[] = self::row('contacts', ['id' => (string)$i, 'name' => 'C', 'address' => str_repeat('"', 4000)]);
         }
         $x['companies'][1]['contacts'] = $rows;
+        return $x;
+    }
+
+    public function testEnvelopeOverCoreLimitFailsWithBundleLimitEvenWhenChunksFit(): void {
+        $limit = AkauntingDatabaseBundleConverter::MAX_ENVELOPE_BYTES;
+        $small = (new AkauntingDatabaseBundleConverter())->convert(self::quoteHeavy(300), 'synthetic-alpha');
+        $chunkBytes = array_sum(array_map('strlen', $small['chunks']));
+        $envelopeBytes = strlen(AkauntingDatabaseBundleConverter::envelope($small));
+        // At 700 rows the summed chunk bytes stay under the limit but the envelope exceeds it, so only the
+        // envelope guard (not the chunk accumulation check) can reject the bundle.
+        $this->assertLessThan($limit, (int)($chunkBytes / 300 * 700));
+        $this->assertGreaterThan($limit, (int)($envelopeBytes / 300 * 700));
         $this->expectExceptionMessage('database_bundle_limit');
-        (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha');
+        (new AkauntingDatabaseBundleConverter())->convert(self::quoteHeavy(700), 'synthetic-alpha');
+    }
+
+    public function testShortValueResemblingTheMarkerStaysObservedWhenEscapedByTheExtractor(): void {
+        $x = self::sample();
+        $lookalike = "\0lfa-omitted:5000:" . str_repeat('a', 64);
+        $x['companies'][1]['documents'][0]['notes'] = DatabaseSchema::LITERAL_MARKER . $lookalike;
+        $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha'), 'bills')[0];
+        $this->assertSame($lookalike, $bill['fields']['observed']['notes']);
+        $this->assertArrayNotHasKey('notes', $bill['fields']['absent']);
     }
 
     public function testInvalidTimestampsAreUnqualifiedNotInvented(): void {
