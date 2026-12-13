@@ -675,7 +675,7 @@ try {
         // Independently seeded positive contact; the original deleted and foreign contacts remain negative controls.
         $root->exec('INSERT INTO `' . FIXTURE_PREFIX . "contacts` (`id`,`company_id`,`type`,`name`,`email`,`tax_number`,`currency_code`,`enabled`,`created_at`,`updated_at`) VALUES (10,1,'vendor','Active Synthetic Vendor','active@example.invalid','12.345/0001-00','BRL',1,'2026-01-01 00:00:00','2026-01-02 00:00:00')");
         // Independently seeded commercial rows (synthetic): a simple partly paid bill that every row-level proof
-        // supports (NB-30) and a bill whose tax row is non-zero (NB-31) that must stay withheld.
+        // supports (NB 30) and a bill whose tax row is non-zero (NB-31) that must stay withheld.
         $seed = static function (string $table, array $row) use ($root): void {
             $root->prepare('INSERT INTO `' . FIXTURE_PREFIX . $table . '` (`' . implode('`,`', array_keys($row)) . '`) VALUES ('
                 . implode(',', array_fill(0, count($row), '?')) . ')')->execute(array_values($row));
@@ -684,7 +684,7 @@ try {
         $document = ['company_id' => '1', 'type' => 'bill', 'status' => 'partial', 'issued_at' => '2026-03-01 00:00:00',
             'due_at' => '2026-03-31 00:00:00', 'currency_code' => 'BRL', 'currency_rate' => '1', 'contact_id' => '10',
             'category_id' => '10', 'parent_id' => '0'] + $stamp;
-        $seed('documents', ['id' => '30', 'document_number' => ' Nb-30 ', 'amount' => '30.0000'] + $document);
+        $seed('documents', ['id' => '30', 'document_number' => ' Nb 30 ', 'amount' => '30.0000'] + $document);
         $seed('documents', ['id' => '31', 'document_number' => 'NB-31', 'amount' => '5.0000', 'status' => 'received'] + $document);
         $line = ['company_id' => '1', 'type' => 'bill', 'quantity' => '1', 'tax' => '0', 'discount_type' => 'normal',
             'discount_rate' => '0'] + $stamp;
@@ -764,8 +764,8 @@ try {
         $check('adapter exports the supported bill as the pinned bill layout with exact money at the declared precision',
             ($nbBill['fields']['layout'] ?? null) === 'librefinance.neutral.bill.v1'
             && ($nbBill['fields']['country'] ?? null) === 'BR'
-            && ($nbBill['fields']['number'] ?? null) === 'NB-30'
-            && ($nbBill['fields']['observed']['document_number'] ?? null) === ' Nb-30 '
+            && ($nbBill['fields']['number'] ?? null) === 'NB 30'
+            && ($nbBill['fields']['observed']['document_number'] ?? null) === ' Nb 30 '
             && array_column($nbBill['money'] ?? [], 'minor', 'role') === ['total' => '3000', 'subtotal' => '3000', 'tax' => '0', 'paid' => '1250']
             && ($nbBill['fields']['observed']['amount'] ?? null) === '30.0000');
         $nbLine = array_values(array_filter($records($nativeResult, 'bill_lines', 'akaunting-test:1'),
@@ -1058,7 +1058,7 @@ try {
             $bill = $bills[0] ?? [];
             [$detailCode, $detail] = $core('GET', $stageBase . '/invoices/' . (int)($bill['id'] ?? 0), null, $admin);
             $check('actual MySQL staged bill preserves independently expected total, historical paid and remaining amount',
-                $status === 200 && count($bills) === 1 && ($bill['number'] ?? null) === 'NB-30'
+                $status === 200 && count($bills) === 1 && ($bill['number'] ?? null) === 'NB 30'
                 && $detailCode === 200 && (int)($detail['invoice']['total_minor'] ?? -1) === 3000
                 && (int)($detail['invoice']['historical_paid_minor'] ?? -1) === 1250
                 && (int)($detail['invoice']['remaining_minor'] ?? -1) === 1750);

@@ -856,7 +856,7 @@ final class AkauntingDatabaseBundleConverter {
         // strip internal characters or invent a replacement identifier.
         $rawNumber = $row['document_number'] ?? null;
         $number = is_string($rawNumber) ? strtoupper(trim($rawNumber, ' ')) : null;
-        if ($number === null || preg_match('~^[A-Z0-9_./:-]{2,80}$~D', $number) !== 1) {
+        if ($number === null || preg_match('~^[A-Z0-9_./: -]{2,80}$~D', $number) !== 1) {
             $why[] = 'number_unqualified';
         }
         $sourceStatus = $row['status'] ?? null;

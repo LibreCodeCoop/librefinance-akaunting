@@ -548,12 +548,12 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
     public function testNativeNumberNormalizationPreservesObservedSourceIdentity(): void {
         foreach (['bill', 'invoice'] as $kind) {
             $x = self::positive($kind);
-            $x['companies'][1]['documents'][0]['document_number'] = ' Doc-1 ';
+            $x['companies'][1]['documents'][0]['document_number'] = ' Doc 2026 / 12 ';
             $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
             $document = self::records($result, $kind . 's')[0];
             $this->assertSame('librefinance.neutral.' . $kind . '.v1', $document['fields']['layout'] ?? null);
-            $this->assertSame('DOC-1', $document['fields']['number']);
-            $this->assertSame(' Doc-1 ', $document['fields']['observed']['document_number']);
+            $this->assertSame('DOC 2026 / 12', $document['fields']['number']);
+            $this->assertSame(' Doc 2026 / 12 ', $document['fields']['observed']['document_number']);
             $this->assertSame('1', $document['id']);
             $this->assertSame('3000', array_column($document['money'], 'minor', 'role')['total']);
             $this->assertFalse($result['inspection']['applyAuthorized']);
@@ -809,7 +809,7 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             $x['companies'][1]['contacts'][0]['email'] = 'not-an-email';
             return $x;
         }, 'supplier_unproven', []];
-        foreach (['doc 1', 'doc@1', "doc-1\n", 'a', str_repeat('A', 81)] as $number) {
+        foreach (["doc\t1", 'doc@1', "doc-1\n", 'a', str_repeat('A', 81)] as $number) {
             yield 'document number cannot be normalized ' . json_encode($number) => [static function (array $x) use ($number): array {
                 $x['companies'][1]['documents'][0]['document_number'] = $number;
                 return $x;
