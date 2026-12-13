@@ -15,10 +15,14 @@ $companies = $c !== null ? implode(',', array_map('strval', $c['companies'] ?? [
     <p>
         Read-only extraction from a dedicated <strong>SELECT-only</strong> MySQL account. The result is a neutral
         bundle you supply to the existing LibreFinance import review; nothing is written to the source or to
-        LibreFinance by this panel. Any SSH tunnel must be configured outside Nextcloud. The password is stored
+        LibreFinance by this panel. Network hosts require verified TLS (system CA setting); a 127.x.x.x host is only the end of a tunnel you
+        configure and protect outside Nextcloud. The password is stored
         as a sensitive value and is never shown again.
     </p>
-    <form id="lfa-form" autocomplete="off">
+    <?php /* method=post and a disabled submit button: without the script nothing can submit, and a native
+             submission could never put the password in a URL. Network endpoints need verified TLS; a
+             127.x.x.x host is only the local end of an externally configured tunnel. */ ?>
+    <form id="lfa-form" method="post" action="#" autocomplete="off">
         <p><label>Host (no <code>localhost</code>) <input name="host" type="text" value="<?php p($v('host')); ?>" required></label></p>
         <p><label>Port <input name="port" type="number" min="1" max="65535" value="<?php p($v('port', '3306')); ?>" required></label></p>
         <p><label>Database <input name="database" type="text" value="<?php p($v('database')); ?>" required></label></p>
@@ -29,7 +33,7 @@ $companies = $c !== null ? implode(',', array_map('strval', $c['companies'] ?? [
         <p><label>Source instance ID (stable, not secret) <input name="instanceId" type="text" value="<?php p($v('instanceId')); ?>" required></label></p>
         <p><label>Authorized company IDs (comma separated) <input name="companies" type="text" value="<?php p($companies); ?>" required></label></p>
         <p>
-            <button type="submit" class="primary">Save</button>
+            <button type="submit" class="primary" data-lfa-submit disabled>Save</button>
             <button type="button" data-lfa="test">Test connection</button>
             <button type="button" data-lfa="companies">List companies</button>
             <button type="button" data-lfa="preview">Preview</button>

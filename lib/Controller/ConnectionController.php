@@ -19,6 +19,7 @@ use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\FrontpageRoute;
 use OCP\AppFramework\Http\DataDownloadResponse;
 use OCP\AppFramework\Http\JSONResponse;
+use OCP\IConfig;
 use OCP\IRequest;
 use PDO;
 use Throwable;
@@ -33,7 +34,8 @@ use Throwable;
  * the neutral bundle for the operator to supply to core's existing review UI.
  */
 class ConnectionController extends Controller {
-    public function __construct(IRequest $request, private ConnectionSettings $settings) {
+    public function __construct(IRequest $request, private ConnectionSettings $settings,
+        private IConfig $systemConfig) {
         parent::__construct(Application::APP_ID, $request);
     }
 
@@ -90,7 +92,7 @@ class ConnectionController extends Controller {
     public function preview(): JSONResponse {
         return $this->guarded(function (array $config, string $password): JSONResponse {
             $result = $this->build($config, $password);
-            return new JSONResponse(['report' => $result['report'],
+            return new JSONResponse(['revision' => $config['revision'], 'report' => $result['report'],
                 'inspection' => ['status' => $result['inspection']['status'],
                     'observedRecords' => $result['inspection']['observedRecords'],
                     'sourceAttested' => $result['inspection']['sourceAttested'],
@@ -101,8 +103,12 @@ class ConnectionController extends Controller {
 
     /** Downloadable neutral bundle ({manifest, chunks, artifacts}) for core's existing import review. */
     #[FrontpageRoute(verb: 'POST', url: '/connection/export')]
-    public function export(): DataDownloadResponse|JSONResponse {
-        return $this->guarded(function (array $config, string $password): DataDownloadResponse {
+    public function export(string $revision = ''): DataDownloadResponse|JSONResponse {
+        return $this->guarded(function (array $config, string $password) use ($revision): DataDownloadResponse|JSONResponse {
+            // Export only the connection revision the administrator reviewed in the preview.
+            if ($revision === '' || !hash_equals((string)$config['revision'], $revision)) {
+                return new JSONResponse(['error' => 'revision_mismatch'], Http::STATUS_CONFLICT);
+            }
             $result = $this->build($config, $password);
             return new DataDownloadResponse(AkauntingDatabaseBundleConverter::envelope($result),
                 'akaunting-neutral-bundle.json', 'application/json');
@@ -111,7 +117,8 @@ class ConnectionController extends Controller {
 
     /** Test seam: the real implementation opens the validated bounded PDO session. */
     protected function open(array $config, string $password): PDO {
-        return DatabaseConnection::open($config, $password);
+        $ca = $this->systemConfig->getSystemValueString('librefinance_akaunting_db_ca_file', '');
+        return DatabaseConnection::open($config, $password, $ca === '' ? null : $ca);
     }
 
     /** @return array<string,mixed> */
@@ -121,7 +128,8 @@ class ConnectionController extends Controller {
         return (new AkauntingDatabaseBundleConverter())->convert($extraction, $config['instanceId']);
     }
 
-    /** @param callable(array<string,mixed>,string):(JSONResponse|DataDownloadResponse) $action */
+    /** @param callable(array<string,mixed>,string):(JSONResponse|DataDownloadResponse) $action
+     *  Returned DomainException codes (e.g. source_tls_unavailable) are stable and value-free. */
     private function guarded(callable $action): JSONResponse|DataDownloadResponse {
         $config = $this->settings->get();
         $password = $this->settings->password();

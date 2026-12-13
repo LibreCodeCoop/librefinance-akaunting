@@ -154,12 +154,17 @@ try {
         static fn(bool $ok, string $g): bool => $ok && preg_match('/^GRANT (?:SELECT|USAGE) ON /', $g) === 1, true));
 
     // ---- Connection: success, denied, redaction ------------------------------------------------------------
-    $reader = DatabaseConnection::open($config, $readerPassword);
+    // A network endpoint requires verified TLS; the lab supplies the fixture CA bundle path (no secret).
+    $caFile = (string)(getenv('LF_AKAUNTING_SOURCE_CA_FILE') ?: '');
+    $ca = $caFile === '' ? null : $caFile;
+    $check('network endpoint without a CA bundle is refused (no plaintext fallback)', $throws(
+        static fn() => DatabaseConnection::open($config, $readerPassword, null), 'source_tls_unavailable'));
+    $reader = DatabaseConnection::open($config, $readerPassword, $ca);
     $check('reader connects', $reader instanceof PDO);
     $check('wrong password is denied with a stable code and no secret', $throws(
-        static fn() => DatabaseConnection::open($config, 'wrong-synthetic-pw'), 'source_access_denied'));
+        static fn() => DatabaseConnection::open($config, 'wrong-synthetic-pw', $ca), 'source_access_denied'));
     $check('unreachable port fails with a stable code', $throws(
-        static fn() => DatabaseConnection::open(['port' => 1] + $config, $readerPassword), 'source_connection_failed'));
+        static fn() => DatabaseConnection::open(['port' => 1] + $config, $readerPassword, $ca), 'source_connection_failed'));
 
     // ---- Denied source writes ------------------------------------------------------------------------------
     foreach (['INSERT INTO `' . FIXTURE_PREFIX . 'contacts` (`id`,`company_id`) VALUES (900,1)',
@@ -348,6 +353,9 @@ try {
     $check('stored connection is shown without the password', $status === 200 && !$leaks($body)
         && (json_decode($body, true)['connection']['username'] ?? null) === READER);
     $appConfig = Server::get(IAppConfig::class);
+    [$status, $body] = $http('POST', '/connection/test', [], $admin, false);
+    $check('with a saved connection, a request without CSRF proof is refused by the middleware (412)', $status === 412
+        && !$leaks($body));
     $check('credential stored through the sensitive app-config API', $appConfig->getValueString('librefinance_akaunting', 'db_password', '', true) === $readerPassword
         && $appConfig->isSensitive('librefinance_akaunting', 'db_password', true));
     $form1 = Server::get(Admin::class)->getForm();
@@ -365,7 +373,25 @@ try {
     $check('preview is complete, non-attesting and repeatable', $status === 200 && ($a['inspection']['status'] ?? null) === 'complete'
         && ($a['inspection']['applyAuthorized'] ?? null) === false && ($a['inspection']['mappingRequired'] ?? null) === true
         && json_decode($previewB, true)['report'] === $a['report'] && !$leaks($previewA));
-    [$status, $download] = $http('POST', '/connection/export', [], $admin);
+    $revision = (string)($a['revision'] ?? '');
+    [$status, $body] = $http('POST', '/connection/export', [], $admin);
+    $check('export without the reviewed revision is refused', $status === 409
+        && (json_decode($body, true)['error'] ?? null) === 'revision_mismatch' && !$leaks($body));
+    [$status, $body] = $http('POST', '/connection/export', ['revision' => str_repeat('0', 16)], $admin);
+    $check('export of a different revision is refused', $status === 409 && !$leaks($body));
+    [$status, $body] = $http('POST', '/connection', ['host' => '127.0.0.1', 'password' => ''] + $form, $admin);
+    $check('blank password is refused when the endpoint changes', $status === 400
+        && (json_decode($body, true)['error'] ?? null) === 'invalid_password' && !$leaks($body));
+    [$status, $body] = $http('POST', '/connection', ['password' => '', 'companies' => ['1', '2']] + $form, $admin);
+    $check('blank password is kept for a same-endpoint company edit', $status === 200
+        && (json_decode($body, true)['connection']['hasPassword'] ?? null) === true && !$leaks($body));
+    [$status, $body] = $http('POST', '/connection/export', ['revision' => $revision], $admin);
+    $check('export of a revision replaced after the preview is refused', $status === 409);
+    [$status, $body] = $http('POST', '/connection', ['password' => $readerPassword] + $form, $admin);
+    [, $previewC] = $http('POST', '/connection/preview', [], $admin);
+    $revision = (string)(json_decode($previewC, true)['revision'] ?? '');
+    $check('a new revision is issued by each save', $revision !== '' && $revision !== (string)($a['revision'] ?? ''));
+    [$status, $download] = $http('POST', '/connection/export', ['revision' => $revision], $admin);
     $envelope = json_decode($download, true);
     $inspected = is_array($envelope) ? (new BundleValidator())->inspect($envelope['manifest'], (array)$envelope['chunks'], []) : [];
     $check('exported envelope is accepted by the core validator', $status === 200 && ($inspected['status'] ?? null) === 'complete'
@@ -376,8 +402,10 @@ try {
     $check('denied source login yields a stable code and no credential', $status === 422
         && (json_decode($body, true)['error'] ?? null) === 'source_access_denied' && !$leaks($body));
     $logFile = (string)$system->getSystemValueString('logfile', $system->getSystemValueString('datadirectory', '') . '/nextcloud.log');
-    $log = is_file($logFile) ? (string)file_get_contents($logFile, false, null, max(0, (int)filesize($logFile) - 4000000)) : '';
-    $check('no credential in the Nextcloud log', !$leaks($log));
+    $logReadable = is_file($logFile) && is_readable($logFile);
+    $log = $logReadable ? (string)file_get_contents($logFile, false, null, max(0, (int)filesize($logFile) - 4000000)) : '';
+    $check('the Nextcloud log is readable, so the credential scan really inspected it', $logReadable);
+    $check('no credential in the Nextcloud log', $logReadable && !$leaks($log));
     $http('POST', '/connection', $form, $admin);
 
     [$status, $body] = $http('POST', '/connection/remove', ['scope' => 'password'], $admin);

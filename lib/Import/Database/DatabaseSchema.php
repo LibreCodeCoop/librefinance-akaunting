@@ -24,7 +24,13 @@ namespace OCA\LibreFinanceAkaunting\Import\Database;
 final class DatabaseSchema {
     public const PROTOCOL = 'akaunting-direct-mysql-schema-v1';
     public const MAX_ROWS = 10000;
-    public const PAGE = 500;
+    public const PAGE = 100;
+    /** Text values longer than this are never transferred: the server returns a length and SHA-256 marker. */
+    public const MAX_VALUE_BYTES = 4096;
+    /** Total value bytes buffered per extraction; mirrors core's 8 MiB bundle envelope limit. */
+    public const MAX_BYTES = 8388608;
+    /** Prefix of the server-built marker standing in for an over-long value (starts with a NUL byte). */
+    public const OMITTED_MARKER = "\0lfa-omitted:";
 
     /** Tables that exist in the observed layout but are deliberately not extracted. */
     public const UNAVAILABLE = ['taxes', 'item_taxes', 'document_item_taxes', 'document_totals',
@@ -36,7 +42,9 @@ final class DatabaseSchema {
         'bool' => '/^tinyint(?:\(\d{1,2}\))?$/D',
         'text' => '/^(?:varchar\(\d{1,5}\)|char\(\d{1,3}\)|text|mediumtext|longtext)$/D',
         'any' => '/^(?:varchar\(\d{1,5}\)|(?:int|bigint)(?:\(\d{1,2}\))?(?: unsigned)?)$/D',
-        'ts' => '/^(?:timestamp|datetime)(?:\(\d\))?$/D',
+        // Only TIMESTAMP is converted by the UTC session; a DATETIME holds an unlabeled local time, so it is
+        // never accepted where the converter would label the value as a UTC instant.
+        'ts' => '/^timestamp(?:\(\d\))?$/D',
         'dt' => '/^(?:timestamp|datetime)(?:\(\d\))?$/D',
         'm4' => '/^(?:double\(15,4\)|decimal\(\d{1,2},4\))$/D',
         'm8' => '/^(?:double\(15,8\)|decimal\(\d{1,2},8\))$/D',
@@ -170,6 +178,15 @@ final class DatabaseSchema {
             }
             if (($byName['id']['COLUMN_KEY'] ?? null) !== 'PRI') {
                 $problems[] = $table . '.id:not_primary_key';
+            } else {
+                // COLUMN_KEY is PRI for every member of a composite key; keyset paging on `id` alone would
+                // then skip rows that share the boundary id.
+                foreach ($byName as $name => $column) {
+                    if ($name !== 'id' && ($column['COLUMN_KEY'] ?? null) === 'PRI') {
+                        $problems[] = $table . '.id:not_unique_primary_key';
+                        break;
+                    }
+                }
             }
         }
         sort($problems, SORT_STRING);

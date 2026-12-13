@@ -50,6 +50,29 @@ final class DatabaseConnectionTest extends TestCase {
         yield 'company non numeric' => ['companies', ['1 OR 1=1'], 'invalid_companies'];
     }
 
+    public function testNetworkEndpointRequiresVerifiedTlsAndLoopbackIsTheOnlyTunnelEnd(): void {
+        $ca = tempnam(sys_get_temp_dir(), 'lfa-ca');
+        try {
+            $caOption = defined('Pdo\\Mysql::ATTR_SSL_CA') ? constant('Pdo\\Mysql::ATTR_SSL_CA') : constant('PDO::MYSQL_ATTR_SSL_CA');
+            $verifyOption = defined('Pdo\\Mysql::ATTR_SSL_VERIFY_SERVER_CERT') ? constant('Pdo\\Mysql::ATTR_SSL_VERIFY_SERVER_CERT') : constant('PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT');
+            $this->assertSame([$caOption => $ca, $verifyOption => true],
+                DatabaseConnection::transportOptions(['host' => 'source.invalid'], $ca));
+            foreach ([null, '', $ca . '.missing'] as $bad) {
+                try {
+                    DatabaseConnection::transportOptions(['host' => 'source.invalid'], $bad);
+                    $this->fail('plaintext network endpoint accepted');
+                } catch (\DomainException $e) {
+                    $this->assertSame('source_tls_unavailable', $e->getMessage());
+                }
+            }
+            $this->assertSame([], DatabaseConnection::transportOptions(['host' => '127.0.0.1'], null));
+            $this->assertFalse(DatabaseConnection::isLoopback('127.0.0.1.example.invalid'));
+            $this->assertFalse(DatabaseConnection::isLoopback('10.0.0.1'));
+        } finally {
+            @unlink((string)$ca);
+        }
+    }
+
     public function testPasswordRulesAndRedaction(): void {
         $this->assertTrue(DatabaseConnection::validPassword('synthetic-secret'));
         $this->assertFalse(DatabaseConnection::validPassword(''));

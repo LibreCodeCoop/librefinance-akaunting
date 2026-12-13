@@ -62,6 +62,28 @@ final class DatabaseSchemaTest extends TestCase {
         $this->assertContains('categories.id:not_primary_key', DatabaseSchema::qualify($m)['problems']);
     }
 
+    public function testCompositePrimaryKeyIsRejectedBecauseKeysetPagingUsesIdAlone(): void {
+        $m = self::metadata();
+        foreach ($m['tables']['categories']['columns'] as &$column) {
+            if ($column['COLUMN_NAME'] === 'name') {
+                $column['COLUMN_KEY'] = 'PRI';
+            }
+        }
+        unset($column);
+        $this->assertContains('categories.id:not_unique_primary_key', DatabaseSchema::qualify($m)['problems']);
+    }
+
+    public function testDatetimeWhereAUtcInstantIsLabeledIsRejected(): void {
+        $m = self::metadata();
+        foreach ($m['tables']['accounts']['columns'] as &$column) {
+            if ($column['COLUMN_NAME'] === 'created_at') {
+                $column['COLUMN_TYPE'] = 'datetime';
+            }
+        }
+        unset($column);
+        $this->assertContains('accounts.created_at:unexpected_type', DatabaseSchema::qualify($m)['problems']);
+    }
+
     public function testSecretBearingTablesAreNeverSelected(): void {
         $this->assertNotContains('settings', array_keys(DatabaseSchema::tables()));
         $this->assertContains('settings', DatabaseSchema::UNAVAILABLE);

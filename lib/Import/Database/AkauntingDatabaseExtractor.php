@@ -87,6 +87,7 @@ final class AkauntingDatabaseExtractor {
             $qualified = $this->assertQualified();
             $cutoff = (string)$this->run("SELECT DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%dT%H:%i:%sZ') AS `c`", [])[0]['c'];
             $total = 0;
+            $bytes = 0;
             $out = [];
             foreach ($companyIds as $company) {
                 $found = $this->run('SELECT CAST(`id` AS CHAR) AS `id` FROM ' . $this->table('companies')
@@ -97,8 +98,14 @@ final class AkauntingDatabaseExtractor {
                 foreach (DatabaseSchema::order() as $table) {
                     $out[$company][$table] = [];
                     $list = DatabaseSchema::columns($table);
-                    $select = implode(', ', array_map(static fn(string $c): string =>
-                        'CAST(`' . $c . '` AS CHAR) AS `' . $c . '`', $list));
+                    // Over-long values are replaced server-side by a length + SHA-256 marker, so a huge
+                    // LONGTEXT is never transferred or buffered; the converter reports it as omitted.
+                    $select = implode(', ', array_map(static function (string $c): string {
+                        $cast = 'CAST(`' . $c . '` AS CHAR CHARACTER SET utf8mb4)';
+                        return 'IF(LENGTH(' . $cast . ') > ' . DatabaseSchema::MAX_VALUE_BYTES
+                            . ", CONCAT(CHAR(0 USING utf8mb4), 'lfa-omitted:', LENGTH(" . $cast . "), ':', SHA2(" . $cast
+                            . ', 256)), ' . $cast . ') AS `' . $c . '`';
+                    }, $list));
                     $sql = 'SELECT ' . $select . ' FROM ' . $this->table($table)
                         . ' AS `src` WHERE `src`.`company_id` = ? AND `src`.`id` > ? ORDER BY `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE;
                     $last = '0';
@@ -111,6 +118,12 @@ final class AkauntingDatabaseExtractor {
                             }
                             if ((string)$row['company_id'] !== (string)$company) {
                                 throw new DomainException('database_scope_violation');
+                            }
+                            foreach ($row as $value) {
+                                $bytes += is_string($value) ? strlen($value) : 0;
+                            }
+                            if ($bytes > DatabaseSchema::MAX_BYTES) {
+                                throw new DomainException('database_bundle_limit');
                             }
                             $out[$company][$table][] = $row;
                             $last = (string)$row['id'];

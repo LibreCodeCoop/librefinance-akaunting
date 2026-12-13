@@ -24,19 +24,31 @@
 		show(response.ok ? body : { error: body.error || 'request_failed', problems: body.problems })
 	}
 
+	let reviewedRevision = ''
+	// Submission stays disabled until this handler exists, so a native GET/POST can never carry the password.
+	form.addEventListener('submit', (event) => event.preventDefault())
 	form.addEventListener('submit', async (event) => {
 		event.preventDefault()
+		reviewedRevision = ''
 		const response = await post('/connection', fields())
 		form.elements.password.value = ''
 		await json(response)
 	})
+	const submit = form.querySelector('[data-lfa-submit]')
+	if (submit) {
+		submit.disabled = false
+	}
 	root.addEventListener('click', async (event) => {
 		const action = event.target && event.target.dataset ? event.target.dataset.lfa : undefined
 		if (!action) {
 			return
 		}
 		if (action === 'export') {
-			const response = await post('/connection/export')
+			if (!reviewedRevision) {
+				show({ error: 'preview_required' })
+				return
+			}
+			const response = await post('/connection/export', { revision: reviewedRevision })
 			if (!response.ok) {
 				await json(response)
 				return
@@ -57,7 +69,14 @@
 			'remove-all': ['/connection/remove', { scope: 'all' }],
 		}
 		if (map[action]) {
-			await json(await post(map[action][0], map[action][1]))
+			const response = await post(map[action][0], map[action][1])
+			if (action === 'preview') {
+				const body = await response.clone().json().catch(() => ({}))
+				reviewedRevision = response.ok && typeof body.revision === 'string' ? body.revision : ''
+			} else {
+				reviewedRevision = ''
+			}
+			await json(response)
 		}
 	})
 })()

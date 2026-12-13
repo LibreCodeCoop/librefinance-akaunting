@@ -37,6 +37,8 @@ final class AkauntingDatabaseBundleConverter {
         'invoice_lines', 'other_documents', 'other_document_lines', 'settlements'];
     private const FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS;
     private const CHUNK_BYTES = 1000000;
+    /** Core rejects a bundleJson string over this many bytes (stated by the pinned handoff; not read from core). */
+    public const MAX_ENVELOPE_BYTES = 8388608;
     private const MAX_AMBIGUITY_LIST = 100;
 
     public function __construct(private readonly BundleValidator $validator = new BundleValidator()) {
@@ -87,7 +89,7 @@ final class AkauntingDatabaseBundleConverter {
                         'workspaceId' => $label, 'resource' => $resource, 'records' => []]), 0, -2);
                     $bytes = $head . implode(',', $part) . ']}';
                     $total += strlen($bytes);
-                    if (count($descriptors) >= 256 || $total > 16000000) {
+                    if (count($descriptors) >= 256 || $total > self::MAX_ENVELOPE_BYTES) {
                         $this->fail('database_bundle_limit');
                     }
                     $chunks[$id] = $bytes;
@@ -114,6 +116,11 @@ final class AkauntingDatabaseBundleConverter {
             'source' => ['system' => self::SOURCE_SYSTEM, 'instanceId' => $instanceId, 'version' => DatabaseSchema::PROTOCOL],
             'snapshotId' => 'db-' . substr($digest, 0, 32), 'cutoff' => $cutoff,
             'workspaces' => $workspaces, 'chunks' => $descriptors, 'artifacts' => []]);
+        // The envelope (escaped manifest and chunks inside one JSON document) is what core receives.
+        if (strlen(self::envelope(['manifest' => $manifest, 'chunks' => $chunks, 'artifacts' => []]))
+            > self::MAX_ENVELOPE_BYTES) {
+            $this->fail('database_bundle_limit');
+        }
         $inspection = $this->validator->inspect($manifest, $chunks, []);
         if (($inspection['status'] ?? null) !== 'complete' || ($inspection['applyAuthorized'] ?? null) !== false
             || ($inspection['sourceAttested'] ?? null) !== false) {
@@ -182,6 +189,9 @@ final class AkauntingDatabaseBundleConverter {
             $value = $row[$column] ?? null;
             if ($value === null) {
                 $observed[$column] = null;
+            } elseif (preg_match('/^\x00lfa-omitted:([0-9]{1,10}):([a-f0-9]{64})$/D', $value, $marker) === 1) {
+                // The server withheld an over-long value and returned only its length and SHA-256.
+                $absent[$column] = 'omitted_length_' . $marker[1] . '_sha256_' . $marker[2];
             } elseif (strlen($value) > 4096 || preg_match('//u', $value) !== 1) {
                 // Never truncate: keep the length and digest as evidence of what was not carried.
                 $absent[$column] = 'omitted_length_' . strlen($value) . '_sha256_' . hash('sha256', $value);

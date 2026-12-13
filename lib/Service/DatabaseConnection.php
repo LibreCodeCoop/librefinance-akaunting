@@ -93,25 +93,64 @@ final class DatabaseConnection {
         return $password === '' ? $text : str_replace($password, '[redacted]', $text);
     }
 
+    /** Loopback IPv4 only: the endpoint of an externally configured, protected tunnel. */
+    public static function isLoopback(string $host): bool {
+        return preg_match('/^127(?:\.(?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})){3}$/D', $host) === 1;
+    }
+
+    /**
+     * Transport protection. A network endpoint must use TLS with server certificate verification against
+     * an administrator-provided CA bundle file (system configuration, never user input). A loopback
+     * endpoint is accepted without TLS only as the local end of an external tunnel; no SSH is automated.
+     * Use the driver constants: PHP versions may assign different integer attribute IDs.
+     *
+     * @param array{host:string} $config
+     * @return array<int,mixed>
+     * @throws DomainException source_tls_unavailable
+     */
+    public static function transportOptions(array $config, ?string $caFile): array {
+        if (self::isLoopback($config['host'])) {
+            return [];
+        }
+        if ($caFile === null || $caFile === '' || !is_file($caFile) || !is_readable($caFile)) {
+            throw new DomainException('source_tls_unavailable');
+        }
+        if (defined('Pdo\\Mysql::ATTR_SSL_CA') && defined('Pdo\\Mysql::ATTR_SSL_VERIFY_SERVER_CERT')) {
+            return [constant('Pdo\\Mysql::ATTR_SSL_CA') => $caFile, constant('Pdo\\Mysql::ATTR_SSL_VERIFY_SERVER_CERT') => true];
+        }
+        if (defined('PDO::MYSQL_ATTR_SSL_CA') && defined('PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT')) {
+            return [constant('PDO::MYSQL_ATTR_SSL_CA') => $caFile, constant('PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT') => true];
+        }
+        throw new DomainException('source_driver_unavailable');
+    }
+
     /**
      * Opens a bounded session. The account must be a dedicated SELECT-only user; this method itself
      * issues only session settings, never a statement that changes source data.
      *
      * @param array{host:string,port:int,database:string,username:string} $config
-     * @throws DomainException source_driver_unavailable | source_access_denied | source_connection_failed
+     * @throws DomainException source_driver_unavailable | source_tls_unavailable | source_tls_required
+     *     | source_access_denied | source_connection_failed
      */
-    public static function open(array $config, string $password): PDO {
+    public static function open(array $config, string $password, ?string $caFile = null): PDO {
         if (!extension_loaded('pdo_mysql')) {
             throw new DomainException('source_driver_unavailable');
         }
+        $transport = self::transportOptions($config, $caFile);
         try {
-            $pdo = new PDO(self::dsn($config), $config['username'], $password, [
+            $pdo = new PDO(self::dsn($config), $config['username'], $password, $transport + [
                 PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
                 PDO::ATTR_TIMEOUT => self::CONNECT_TIMEOUT,
                 PDO::ATTR_EMULATE_PREPARES => false,
                 PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
                 PDO::ATTR_PERSISTENT => false,
             ]);
+            if ($transport !== []) {
+                $cipher = $pdo->query("SHOW SESSION STATUS LIKE 'Ssl_cipher'")->fetch(PDO::FETCH_NUM);
+                if (!is_array($cipher) || (string)($cipher[1] ?? '') === '') {
+                    throw new DomainException('source_tls_required');
+                }
+            }
             $pdo->exec('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
             $pdo->exec("SET SESSION time_zone = '+00:00'");
             $pdo->exec('SET SESSION net_read_timeout = 30');

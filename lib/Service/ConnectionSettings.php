@@ -13,14 +13,15 @@ use OCA\LibreFinanceAkaunting\AppInfo\Application;
 use OCP\IAppConfig;
 
 /**
- * Stores the structured source connection in the Nextcloud app configuration. Only the password is
- * written as a sensitive value. Nothing here returns, logs or exports the password except password(),
- * which is used solely to open the source connection.
+ * Stores the structured source connection in the Nextcloud app configuration as ONE sensitive,
+ * revisioned record (`db_connection`: parameters, password and an opaque revision). A single write
+ * makes endpoint and credential change together, so a new endpoint can never be active with an old
+ * password, and a failed write leaves the previous revision active. `db_password` is a sensitive
+ * mirror written BEFORE the record and never used as authority. Nothing here returns, logs or
+ * exports the password except password(), used solely to open the source connection.
  */
 class ConnectionSettings {
-    private const KEYS = ['host' => 'db_host', 'port' => 'db_port', 'database' => 'db_name',
-        'username' => 'db_user', 'prefix' => 'db_prefix', 'companies' => 'db_companies',
-        'instanceId' => 'db_instance_id'];
+    private const RECORD = 'db_connection';
     private const PASSWORD = 'db_password';
 
     public function __construct(private IAppConfig $config) {
@@ -28,27 +29,18 @@ class ConnectionSettings {
 
     /**
      * @return ?array{host:string,port:int,database:string,username:string,prefix:string,companies:list<int>,
-     *     instanceId:string,hasPassword:bool}  Never contains the password.
+     *     instanceId:string,revision:string,hasPassword:bool}  Never contains the password.
      */
     public function get(): ?array {
-        if (!$this->config->hasKey(Application::APP_ID, self::KEYS['host'], true)) {
-            return null;
-        }
-        $raw = [];
-        foreach (self::KEYS as $field => $key) {
-            $raw[$field] = $this->config->getValueString(Application::APP_ID, $key, '', true);
-        }
-        try {
-            $raw['companies'] = json_decode($raw['companies'], true, 4, JSON_THROW_ON_ERROR);
-            return DatabaseConnection::validate($raw) + ['hasPassword' => $this->password() !== ''];
-        } catch (JsonException | InvalidArgumentException) {
-            return null;
-        }
+        $record = $this->record();
+        return $record === null ? null
+            : $record['params'] + ['revision' => $record['revision'], 'hasPassword' => $record['password'] !== ''];
     }
 
     /**
      * @param array<string,mixed> $input
-     * @param ?string $password Null or empty keeps the stored password; a first save requires one.
+     * @param ?string $password Null or empty keeps the stored password only for the SAME endpoint
+     *     (host, port, database and username); any other change requires a new password.
      * @throws InvalidArgumentException invalid_<field> | invalid_password
      */
     public function save(array $input, ?string $password): void {
@@ -57,32 +49,70 @@ class ConnectionSettings {
         if ($replace && !DatabaseConnection::validPassword($password)) {
             throw new InvalidArgumentException('invalid_password');
         }
-        if (!$replace && $this->password() === '') {
-            throw new InvalidArgumentException('invalid_password');
+        if (!$replace) {
+            $current = $this->record();
+            if ($current === null || $current['password'] === '') {
+                throw new InvalidArgumentException('invalid_password');
+            }
+            foreach (['host', 'port', 'database', 'username'] as $field) {
+                if ($current['params'][$field] !== $valid[$field]) {
+                    // Never send the stored credential to a different endpoint or account.
+                    throw new InvalidArgumentException('invalid_password');
+                }
+            }
+            $password = $current['password'];
         }
-        foreach (self::KEYS as $field => $key) {
-            $value = $field === 'companies' ? json_encode($valid['companies'], JSON_THROW_ON_ERROR) : (string)$valid[$field];
-            $this->config->setValueString(Application::APP_ID, $key, $value, true);
-        }
-        if ($replace) {
-            $this->config->setValueString(Application::APP_ID, self::PASSWORD, $password, true, true);
-        }
+        $this->write($valid, (string)$password);
     }
 
-    /** Removes the stored password and the whole connection. */
+    /** Removes the whole connection; the authoritative record goes first so no state is reusable. */
     public function clear(): void {
-        foreach (array_merge(array_values(self::KEYS), [self::PASSWORD]) as $key) {
-            $this->config->deleteKey(Application::APP_ID, $key);
-        }
+        $this->config->deleteKey(Application::APP_ID, self::RECORD);
+        $this->config->deleteKey(Application::APP_ID, self::PASSWORD);
     }
 
-    /** Removes only the credential, keeping the nonsecret parameters. */
+    /** Removes only the credential, keeping the nonsecret parameters (new revision, no password). */
     public function clearPassword(): void {
+        $record = $this->record();
+        if ($record !== null) {
+            $this->write($record['params'], '');
+        }
         $this->config->deleteKey(Application::APP_ID, self::PASSWORD);
     }
 
     /** For opening the source connection only. */
     public function password(): string {
-        return $this->config->getValueString(Application::APP_ID, self::PASSWORD, '', true);
+        $record = $this->record();
+        return $record === null ? '' : $record['password'];
+    }
+
+    /** @param array<string,mixed> $params */
+    private function write(array $params, string $password): void {
+        $revision = bin2hex(random_bytes(8));
+        if ($password !== '') {
+            $this->config->setValueString(Application::APP_ID, self::PASSWORD, $password, true, true);
+        }
+        $this->config->setValueString(Application::APP_ID, self::RECORD,
+            json_encode(['params' => $params, 'password' => $password, 'revision' => $revision], JSON_THROW_ON_ERROR),
+            true, true);
+    }
+
+    /** @return ?array{params:array<string,mixed>,password:string,revision:string} */
+    private function record(): ?array {
+        if (!$this->config->hasKey(Application::APP_ID, self::RECORD, true)) {
+            return null;
+        }
+        try {
+            $data = json_decode($this->config->getValueString(Application::APP_ID, self::RECORD, '', true),
+                true, 6, JSON_THROW_ON_ERROR);
+            if (!is_array($data) || !is_string($data['password'] ?? null) || !is_string($data['revision'] ?? null)
+                || preg_match('/^[a-f0-9]{16}$/D', $data['revision']) !== 1) {
+                return null;
+            }
+            return ['params' => DatabaseConnection::validate((array)($data['params'] ?? [])),
+                'password' => $data['password'], 'revision' => $data['revision']];
+        } catch (JsonException | InvalidArgumentException) {
+            return null;
+        }
     }
 }

@@ -139,6 +139,27 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame('omitted_length_5000_sha256_' . hash('sha256', $long), $bill['fields']['absent']['notes']);
     }
 
+    public function testServerOmissionMarkerIsReportedWithLengthAndDigest(): void {
+        $x = self::sample();
+        $digest = hash('sha256', 'synthetic');
+        $x['companies'][1]['documents'][0]['notes'] = "\0lfa-omitted:5000000:" . $digest;
+        $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha'), 'bills')[0];
+        $this->assertArrayNotHasKey('notes', $bill['fields']['observed']);
+        $this->assertSame('omitted_length_5000000_sha256_' . $digest, $bill['fields']['absent']['notes']);
+    }
+
+    public function testEnvelopeOverCoreLimitFailsWithBundleLimit(): void {
+        $x = self::sample();
+        // Many rows with near-limit text: the escaped envelope exceeds 8,388,608 bytes.
+        $rows = [];
+        for ($i = 1; $i <= 2300; $i++) {
+            $rows[] = self::row('contacts', ['id' => (string)$i, 'name' => 'C', 'address' => str_repeat('a', 4000)]);
+        }
+        $x['companies'][1]['contacts'] = $rows;
+        $this->expectExceptionMessage('database_bundle_limit');
+        (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha');
+    }
+
     public function testInvalidTimestampsAreUnqualifiedNotInvented(): void {
         $x = self::sample();
         $x['companies'][1]['accounts'][0]['created_at'] = '0000-00-00 00:00:00';

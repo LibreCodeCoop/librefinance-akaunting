@@ -16,6 +16,20 @@ never writes to the source. The offline REST provider (`akaunting-3.3.2-public-r
 - A MySQL server reachable from the Nextcloud server. A private tunnel, if needed, is set up **outside**
   Nextcloud by the administrator; the app has no SSH, URL, DSN, socket or file option, and `localhost` is
   refused (it would select a local socket) — use an explicit address.
+- **Transport protection is enforced.** A non-loopback host must be reached over TLS with server certificate
+  verification: set the system config value `librefinance_akaunting_db_ca_file` (in `config.php`, not the
+  form) to a readable CA bundle file; the connection is refused with `source_tls_unavailable` otherwise, and
+  with `source_tls_required` if the session turns out not to be encrypted. A host in `127.0.0.0/8` is accepted
+  without TLS only as the local end of a tunnel you configure and protect yourself; the app cannot verify
+  that a tunnel exists and never automates one.
+- Saving replaces the whole connection as one revisioned sensitive record. A blank password is kept only
+  when host, port, database and username are unchanged; any other change needs the password again. The
+  preview returns the connection `revision`, and the export is refused (`revision_mismatch`) unless it
+  names the revision that was previewed. Over-long text values are never transferred (the server returns
+  only their length and SHA-256), extraction fails with `database_bundle_limit` above 8,388,608 buffered
+  bytes, and the final envelope must also fit core's 8,388,608-byte bundle limit (as stated by the pinned
+  handoff; not read from core here). `created_at`/`updated_at` must be `TIMESTAMP` columns (a `DATETIME`
+  has no stated zone and is rejected), and tables with a composite primary key are rejected.
 - PHP `pdo_mysql`, MySQL 8.0 or newer, InnoDB tables (needed for the consistent snapshot). MariaDB is not
   qualified.
 - A **dedicated SELECT-only** account:
