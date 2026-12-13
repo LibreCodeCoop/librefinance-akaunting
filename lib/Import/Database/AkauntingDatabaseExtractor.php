@@ -61,11 +61,15 @@ final class AkauntingDatabaseExtractor {
             do {
                 $page = $this->run('SELECT CAST(`id` AS CHAR) AS `id`, CAST(`enabled` AS CHAR) AS `enabled`, '
                     . 'CAST(`deleted_at` AS CHAR) AS `deleted_at` FROM ' . $this->table('companies')
-                    . ' AS `src` WHERE `src`.`id` > ? ORDER BY `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE, [$last]);
+                    . ' AS `src` WHERE `src`.`id` > CAST(? AS DECIMAL(20,0)) ORDER BY `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE, [$last]);
                 foreach ($page as $row) {
-                    $rows[] = ['id' => (int)$row['id'], 'enabled' => $row['enabled'] === '1',
-                        'deleted' => $row['deleted_at'] !== null];
                     $last = $row['id'];
+                    // Only identities a connection can select (1..4294967295, the DatabaseConnection company
+                    // range) are listed; the cursor still advances over any other id.
+                    if (preg_match('/^[1-9][0-9]{0,9}$/D', $row['id']) === 1 && (int)$row['id'] <= 4294967295) {
+                        $rows[] = ['id' => (int)$row['id'], 'enabled' => $row['enabled'] === '1',
+                            'deleted' => $row['deleted_at'] !== null];
+                    }
                 }
                 if (count($rows) > 1000) {
                     throw new DomainException('database_bundle_limit');
@@ -145,8 +149,15 @@ final class AkauntingDatabaseExtractor {
                 foreach (DatabaseSchema::order() as $table) {
                     $counts[$company][$table] = 0;
                     $select = $this->projection($table);
+                    // A zero or negative primary key must not disappear from a complete capture.
+                    if ($this->run('SELECT 1 AS `x` FROM ' . $this->table($table)
+                        . ' AS `src` WHERE `src`.`company_id` = ? AND `src`.`id` <= 0 LIMIT 1', [$company]) !== []) {
+                        throw new DomainException('database_invalid_identity');
+                    }
+                    // Keep every cursor comparison exact for unsigned BIGINT identities.
                     $sql = 'SELECT ' . $select . ' FROM ' . $this->table($table)
-                        . ' AS `src` WHERE `src`.`company_id` = ? AND `src`.`id` > ? ORDER BY `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE;
+                        . ' AS `src` WHERE `src`.`company_id` = ? AND `src`.`id` > CAST(? AS DECIMAL(20,0))'
+                        . ' ORDER BY `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE;
                     $last = '0';
                     do {
                         $page = $this->run($sql, [$company, $last]);

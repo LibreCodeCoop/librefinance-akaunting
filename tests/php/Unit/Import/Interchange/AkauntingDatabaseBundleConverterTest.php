@@ -1043,4 +1043,69 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             }
         }
     }
+
+    public function testTwentyDigitIdsConvertExactlyAndNonpositiveIdsAreRejected(): void {
+        $x = self::sample();
+        $x['companies'][1]['accounts'][0]['id'] = '10000000000000000000';
+        $x['companies'][1]['transactions'][0]['account_id'] = '10000000000000000000';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha');
+        $this->assertSame('10000000000000000000', self::records($result, 'accounts')[0]['id']);
+        foreach (['0', '-1', '100000000000000000000'] as $bad) {
+            $x['companies'][1]['accounts'][0]['id'] = $bad;
+            try {
+                (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha');
+                $this->fail('identity accepted');
+            } catch (DomainException $e) {
+                $this->assertSame('database_invalid_identity', $e->getMessage());
+            }
+        }
+    }
+
+    public function testNonCanonicalTextIsWithheldAndKeepsTheObservedValue(): void {
+        foreach (['Acme ', ' Acme', "Ac\u{0007}me"] as $name) {
+            $x = self::positive();
+            $x['companies'][1]['contacts'][0]['name'] = $name;
+            $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+            $contact = self::records($result, 'contacts')[0];
+            $this->assertArrayNotHasKey('layout', $contact['fields']);
+            $this->assertContains('name_unqualified', $contact['fields']['qualification']['withheld']);
+            $this->assertSame($name, $contact['fields']['observed']['name']);
+            $bill = self::records($result, 'bills')[0];
+            $this->assertArrayNotHasKey('layout', $bill['fields']);
+            $this->assertContains('supplier_unproven', $bill['fields']['qualification']['withheld']);
+        }
+        $x = self::positive();
+        $x['companies'][1]['document_items'][0]['name'] = 'Line 1 ';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $this->assertArrayNotHasKey('layout', self::records($result, 'bills')[0]['fields']);
+        $this->assertSame('Line 1 ', self::records($result, 'bill_lines')[0]['fields']['observed']['name']);
+    }
+
+    public function testAmountAboveTheNativeMoneyBoundIsWithheldNotAborted(): void {
+        $x = self::positive();
+        $x['companies'][1]['documents'][0]['amount'] = '1000000000.0000';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence(['precision' => 4]));
+        $this->assertSame('complete', $result['inspection']['status']);
+        $bill = self::records($result, 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertContains('total_ambiguous', $bill['fields']['qualification']['withheld']);
+        $this->assertSame('1000000000.0000', $bill['fields']['observed']['amount']);
+        $x = self::positive();
+        $x['companies'][1]['transactions'][0]['amount'] = '1000000000.0000';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence(['precision' => 4]));
+        $this->assertArrayNotHasKey('layout', self::records($result, 'bills')[0]['fields']);
+    }
+
+    public function testTotalRowsOfAnotherDocumentTypeWithholdTheDocument(): void {
+        $x = self::positive();
+        foreach ($x['companies'][1]['document_totals'] as $i => $t) {
+            $x['companies'][1]['document_totals'][$i]['type'] = 'invoice';
+        }
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $bill = self::records($result, 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertContains('total_type_conflict', $bill['fields']['qualification']['withheld']);
+        $this->assertCount(3, self::records($result, 'document_totals'));
+        $this->assertSame('invoice', self::records($result, 'document_totals')[0]['fields']['observed']['type']);
+    }
 }
