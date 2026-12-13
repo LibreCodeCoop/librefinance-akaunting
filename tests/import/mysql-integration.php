@@ -326,6 +326,57 @@ try {
     $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'categories` WHERE `id`=10');
     $check('source unchanged after the layout probe', $fingerprint() === $before);
 
+    // ---- Exact identity boundaries for both whole and staged source conversion --------------------------------
+    // The actual source may use BIGINT UNSIGNED even though the default fixture uses INT.
+    $categoryTable = '`' . FIXTURE_PREFIX . 'categories`';
+    $root->exec("ALTER TABLE $categoryTable MODIFY `id` bigint unsigned NOT NULL");
+    $root->exec("ALTER TABLE $categoryTable MODIFY `parent_id` bigint unsigned NULL");
+    try {
+        $insertLarge = $root->prepare("INSERT INTO $categoryTable (`id`,`company_id`,`name`,`type`,`parent_id`,`enabled`) VALUES (?,1,'Synthetic large identity','expense',?,1)");
+        $largeIds = [];
+        for ($i = 0; $i < 101; ++$i) {
+            $id = '10000000000000000' . str_pad((string)$i, 3, '0', STR_PAD_LEFT);
+            $largeIds[] = $id;
+            $insertLarge->execute([$id, $i === 0 ? null : $largeIds[0]]);
+        }
+        $extractor = new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX);
+        $largeWhole = $convert($extract($reader, [1]));
+        $actualIds = array_column($records($largeWhole, 'categories', $workspace), 'id');
+        $check('whole conversion preserves all unsigned 20-digit identities across pages',
+            array_values(array_filter($actualIds, static fn(string $id): bool => strlen($id) === 20)) === $largeIds);
+        $seenLarge = [];
+        $relatedExact = false;
+        $largeReport = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => []];
+        $largeConverter = new AkauntingDatabaseBundleConverter();
+        $extractor->scan([1], static function (int $company, string $table, array $page, int $bytes, callable $lookup)
+            use (&$seenLarge, &$relatedExact, &$largeReport, $largeConverter, $largeIds): void {
+            if ($table !== 'categories') return;
+            // A single requested ID must never resolve a neighboring integer via float comparison.
+            $relatedExact = array_column(iterator_to_array($lookup('categories', 'id', [$largeIds[1]]), false), 'id') === [$largeIds[1]];
+            foreach (array_chunk($page, 10) as $part) {
+                $mapped = $largeConverter->convertPage($company, $table, $part, $lookup, 'akaunting-test:1',
+                    '2026-12-02T23:23:01Z', $largeReport);
+                foreach ($mapped['categories'] ?? [] as $row) {
+                    if (strlen($row['id']) === 20) $seenLarge[$row['id']] = $row;
+                }
+            }
+        });
+        $check('indexed source lookup and staged page conversion preserve adjacent 20-digit IDs',
+            $relatedExact && array_keys($seenLarge) === $largeIds
+            && ($seenLarge[$largeIds[1]]['references'][0]['id'] ?? null) === $largeIds[0]);
+        $root->exec("INSERT INTO $categoryTable (`id`,`company_id`,`name`,`type`,`enabled`) VALUES (0,1,'Invalid zero ID','expense',1)");
+        $check('whole extraction refuses zero identity instead of reporting complete',
+            $throws(static fn() => $extract($reader, [1]), 'database_invalid_identity'));
+        $check('staged scanner refuses zero identity instead of silently skipping it',
+            $throws(static fn() => $extractor->scan([1], static function (): void {}), 'database_invalid_identity'));
+    } finally {
+        $root->exec("DELETE FROM $categoryTable WHERE `company_id`=1 AND (`id`=0 OR `id`>=10000000000000000000)");
+        $root->exec("ALTER TABLE $categoryTable MODIFY `parent_id` int unsigned NULL");
+        $root->exec("ALTER TABLE $categoryTable MODIFY `id` int unsigned NOT NULL");
+    }
+    $check('source restored after exact identity boundary fixture', $fingerprint() === $before);
+    // ---- End exact identity boundaries -------------------------------------------------------------------
+
     // ---- Keyset paging and the core bundle limit -----------------------------------------------------------
     $root->exec('SET SESSION cte_max_recursion_depth = 20000');
     $bulk = static fn(int $from, int $to) => $root->exec('INSERT INTO `' . FIXTURE_PREFIX . 'contacts` (`id`,`company_id`,`type`,`name`,`currency_code`,`enabled`) '

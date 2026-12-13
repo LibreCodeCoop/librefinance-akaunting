@@ -253,8 +253,9 @@ final class AkauntingDatabaseExtractor {
         $key = '`src`.`' . $column . '`';
         $sql = 'SELECT ' . $this->projection($table) . ' FROM ' . $this->table($table)
             . ' AS `src` WHERE `src`.`company_id` = ? AND ' . $key . ' IN ('
-            . implode(', ', array_fill(0, count($ids), '?')) . ') AND ('
-            . $key . ' > ? OR (' . $key . ' = ? AND `src`.`id` > ?)) ORDER BY '
+            . implode(', ', array_fill(0, count($ids), 'CAST(? AS DECIMAL(20,0))')) . ') AND ('
+            . $key . ' > CAST(? AS DECIMAL(20,0)) OR (' . $key
+            . ' = CAST(? AS DECIMAL(20,0)) AND `src`.`id` > CAST(? AS DECIMAL(20,0)))) ORDER BY '
             . $key . ' ASC, `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE;
         $lastKey = '0';
         $lastId = '0';

@@ -224,7 +224,7 @@ final class AkauntingDatabaseBundleConverter {
         $tables = [];
         foreach ($page as $row) {
             if (($row['company_id'] ?? null) !== (string)$company
-                || preg_match('/^[1-9][0-9]{0,18}$/D', (string)($row['id'] ?? '')) !== 1
+                || preg_match('/^[1-9][0-9]{0,19}$/D', (string)($row['id'] ?? '')) !== 1
                 || isset($tables[$table][$row['id']])) {
                 $this->fail('database_scope_violation');
             }
@@ -232,7 +232,7 @@ final class AkauntingDatabaseBundleConverter {
         }
         $fetch = function (string $target, array $ids) use (&$tables, $lookup, $company): void {
             $ids = array_values(array_unique(array_filter(array_map('strval', $ids),
-                static fn(string $id): bool => preg_match('/^[1-9][0-9]{0,18}$/D', $id) === 1)));
+                static fn(string $id): bool => preg_match('/^[1-9][0-9]{0,19}$/D', $id) === 1)));
             $ids = array_values(array_filter($ids, static fn(string $id): bool => !isset($tables[$target][$id])));
             foreach (array_chunk($ids, DatabaseSchema::PAGE) as $part) {
                 foreach ($lookup($target, 'id', $part) as $row) {
@@ -1216,8 +1216,8 @@ final class AkauntingDatabaseBundleConverter {
                         || ($taxRow['company_id'] ?? null) !== ($line['company_id'] ?? null)
                         || ($catalog['company_id'] ?? null) !== ($line['company_id'] ?? null)
                         || ($catalog['type'] ?? null) !== 'withholding'
-                        || preg_match('/^[1-9][0-9]{0,18}$/D', $sourceId) !== 1 || isset($seen[$sourceId])
-                        || preg_match('/^[1-9][0-9]{0,18}$/D', $taxId) !== 1
+                        || preg_match('/^[1-9][0-9]{0,19}$/D', $sourceId) !== 1 || isset($seen[$sourceId])
+                        || preg_match('/^[1-9][0-9]{0,19}$/D', $taxId) !== 1
                         || !is_string($label) || trim($label) === '' || strlen($label) > 255
                         || preg_match('//u', $label) !== 1 || preg_match('/[\x00-\x1F\x7F]/', $label) !== 0
                         || $rate === null || (int)$rate > 100000 || $amount === null
