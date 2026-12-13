@@ -545,6 +545,35 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         }
     }
 
+    public function testSignedUntaxedHistoricalAdjustmentKeepsQuantityAndTotals(): void {
+        foreach (['bill', 'invoice'] as $kind) {
+            $x = self::positive($kind);
+            $x['companies'][1]['documents'][0]['amount'] = '25.0000';
+            foreach ([0, 2] as $index) $x['companies'][1]['document_totals'][$index]['amount'] = '25.0000';
+            $x['companies'][1]['document_items'][] = self::row('document_items', [
+                'id' => '3', 'type' => $kind . '-item', 'document_id' => '1',
+                'name' => 'Historical adjustment', 'quantity' => '-1.0000',
+                'price' => '5.0000', 'tax' => '0.0000', 'discount_rate' => '0.0000',
+                'discount_type' => 'normal', 'total' => '-5.0000']);
+            $converter = new AkauntingDatabaseBundleConverter();
+            $result = $converter->convert($x, 'synthetic-alpha', self::evidence());
+            $doc = self::records($result, $kind . 's')[0];
+            self::assertSame('librefinance.neutral.' . $kind . '.v1', $doc['fields']['layout'] ?? null);
+            self::assertSame('2500', array_column($doc['money'], 'minor', 'role')['total']);
+            $line = array_column(self::records($result, $kind . '_lines'), null, 'id')['3'];
+            self::assertSame('-1', $line['fields']['quantity']);
+            self::assertSame('-1.0000', $line['fields']['observed']['quantity']);
+            self::assertSame('-5.0000', $line['fields']['observed']['total']);
+            self::assertSame('500', array_column($line['money'], 'minor', 'role')['unit_price']);
+            foreach (['total' => '5.0000', 'tax' => '1.0000', 'discount_rate' => '1.0000'] as $field => $bad) {
+                $invalid = $x;
+                $invalid['companies'][1]['document_items'][2][$field] = $bad;
+                $doc = self::records($converter->convert($invalid, 'synthetic-alpha', self::evidence()), $kind . 's')[0];
+                self::assertArrayNotHasKey('layout', $doc['fields'], $field);
+            }
+        }
+    }
+
     public function testNativeNumberNormalizationPreservesObservedSourceIdentity(): void {
         foreach (['bill', 'invoice'] as $kind) {
             $x = self::positive($kind);
@@ -740,12 +769,16 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             $x['companies'][1]['document_items'][0]['quantity'] = '2';
             return $x;
         }, 'line_total_mismatch', []];
-        foreach (['0', '-1', '1.5', '100001', '1e3'] as $quantity) {
+        foreach (['0', '-0', '-100001', '1.5', '-1.5', '100001', '1e3'] as $quantity) {
             yield 'invalid whole quantity ' . $quantity => [static function (array $x) use ($quantity): array {
                 $x['companies'][1]['document_items'][0]['quantity'] = $quantity;
                 return $x;
             }, 'line_quantity_unqualified', []];
         }
+        yield 'negative line with positive total' => [static function (array $x): array {
+            $x['companies'][1]['document_items'][0]['quantity'] = '-1';
+            return $x;
+        }, 'line_total_mismatch', []];
         yield 'line gross exceeds native limit' => [static function (array $x): array {
             $x['companies'][1]['document_items'][0]['quantity'] = '100000';
             $x['companies'][1]['document_items'][0]['price'] = '1000000.0000';

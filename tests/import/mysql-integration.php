@@ -684,14 +684,16 @@ try {
         $document = ['company_id' => '1', 'type' => 'bill', 'status' => 'partial', 'issued_at' => '2026-03-01 00:00:00',
             'due_at' => '2026-03-31 00:00:00', 'currency_code' => 'BRL', 'currency_rate' => '1', 'contact_id' => '10',
             'category_id' => '10', 'parent_id' => '0'] + $stamp;
-        $seed('documents', ['id' => '30', 'document_number' => ' Nb 30 ', 'amount' => '30.0000'] + $document);
+        $seed('documents', ['id' => '30', 'document_number' => ' Nb 30 ', 'amount' => '25.0000'] + $document);
         $seed('documents', ['id' => '31', 'document_number' => 'NB-31', 'amount' => '5.0000', 'status' => 'received'] + $document);
         $line = ['company_id' => '1', 'type' => 'bill', 'quantity' => '1', 'tax' => '0', 'discount_type' => 'normal',
             'discount_rate' => '0'] + $stamp;
         $seed('document_items', ['id' => '30', 'document_id' => '30', 'name' => 'Native line 1', 'quantity' => '2.0000', 'price' => '5.0000', 'total' => '10.0000'] + $line);
         $seed('document_items', ['id' => '31', 'document_id' => '30', 'name' => 'Native line 2', 'price' => '20.0000', 'total' => '20.0000'] + $line);
         $seed('document_items', ['id' => '32', 'document_id' => '31', 'name' => 'Native line 3', 'price' => '5.0000', 'total' => '5.0000'] + $line);
-        foreach ([['30', '30', 'sub_total', '30.0000'], ['31', '30', 'tax', '0.0000'], ['32', '30', 'total', '30.0000'],
+        $seed('document_items', ['id' => '33', 'document_id' => '30', 'name' => 'Native historical adjustment',
+            'quantity' => '-1', 'price' => '5.0000', 'total' => '-5.0000'] + $line);
+        foreach ([['30', '30', 'sub_total', '25.0000'], ['31', '30', 'tax', '0.0000'], ['32', '30', 'total', '25.0000'],
             ['33', '31', 'sub_total', '5.0000'], ['34', '31', 'tax', '1.0000'], ['35', '31', 'total', '5.0000']] as [$tid, $doc, $code, $amount]) {
             $seed('document_totals', ['id' => $tid, 'company_id' => '1', 'type' => 'bill', 'document_id' => $doc, 'code' => $code,
                 'name' => 'Synthetic ' . $code, 'amount' => $amount, 'sort_order' => '1'] + $stamp);
@@ -766,8 +768,8 @@ try {
             && ($nbBill['fields']['country'] ?? null) === 'BR'
             && ($nbBill['fields']['number'] ?? null) === 'NB 30'
             && ($nbBill['fields']['observed']['document_number'] ?? null) === ' Nb 30 '
-            && array_column($nbBill['money'] ?? [], 'minor', 'role') === ['total' => '3000', 'subtotal' => '3000', 'tax' => '0', 'paid' => '1250']
-            && ($nbBill['fields']['observed']['amount'] ?? null) === '30.0000');
+            && array_column($nbBill['money'] ?? [], 'minor', 'role') === ['total' => '2500', 'subtotal' => '2500', 'tax' => '0', 'paid' => '1250']
+            && ($nbBill['fields']['observed']['amount'] ?? null) === '25.0000');
         $nbLine = array_values(array_filter($records($nativeResult, 'bill_lines', 'akaunting-test:1'),
             static fn(array $r): bool => $r['id'] === '30'))[0] ?? [];
         $check('export preserves the exact whole quantity and unit price of the supported bill line',
@@ -775,6 +777,13 @@ try {
             && ($nbLine['fields']['quantity'] ?? null) === '2'
             && array_column($nbLine['money'] ?? [], 'minor', 'role') === ['unit_price' => '500', 'discount' => '0']
             && ($nbLine['fields']['observed']['total'] ?? null) === '10.0000');
+        $adjustment = array_values(array_filter($records($nativeResult, 'bill_lines', 'akaunting-test:1'),
+            static fn(array $r): bool => $r['id'] === '33'))[0] ?? [];
+        $check('export preserves the signed quantity and exact original negative total',
+            ($adjustment['fields']['layout'] ?? null) === 'librefinance.neutral.bill_line.v1'
+            && ($adjustment['fields']['quantity'] ?? null) === '-1'
+            && ($adjustment['fields']['observed']['total'] ?? null) === '-5.0000'
+            && array_column($adjustment['money'] ?? [], 'minor', 'role') === ['unit_price' => '500', 'discount' => '0']);
         $nbTax = array_values(array_filter($records($nativeResult, 'bills', 'akaunting-test:1'),
             static fn(array $r): bool => $r['id'] === '31'))[0] ?? [];
         $check('adapter withholds the bill with a non-zero tax row and keeps its raw fields',
@@ -841,9 +850,9 @@ try {
             && $itemRow['mapped'] + $itemRow['withheld'] === 3);
         $billRow = $recordsReview['bills'] ?? [];
         $lineRow = $recordsReview['bill_lines'] ?? [];
-        $check('native review maps exactly the one proven bill and its two lines; the USD, foreign-contact and taxed bills stay withheld',
+        $check('native review maps exactly the one proven bill and its three lines; the USD, foreign-contact and taxed bills stay withheld',
             ($billRow['verified'] ?? null) === 4 && ($billRow['mapped'] ?? null) === 1 && ($billRow['withheld'] ?? null) === 3
-            && ($lineRow['verified'] ?? null) === 4 && ($lineRow['mapped'] ?? null) === 2 && ($lineRow['withheld'] ?? null) === 2);
+            && ($lineRow['verified'] ?? null) === 5 && ($lineRow['mapped'] ?? null) === 3 && ($lineRow['withheld'] ?? null) === 2);
         $mappingHash = (string)($review['mappingHash'] ?? '');
         $batchCount = count($review['batches'] ?? []);
         $check('review offers deterministic batches and a mapping hash', $mappingHash !== '' && $batchCount >= 1);
@@ -1059,9 +1068,17 @@ try {
             [$detailCode, $detail] = $core('GET', $stageBase . '/invoices/' . (int)($bill['id'] ?? 0), null, $admin);
             $check('actual MySQL staged bill preserves independently expected total, historical paid and remaining amount',
                 $status === 200 && count($bills) === 1 && ($bill['number'] ?? null) === 'NB 30'
-                && $detailCode === 200 && (int)($detail['invoice']['total_minor'] ?? -1) === 3000
+                && $detailCode === 200 && (int)($detail['invoice']['total_minor'] ?? -1) === 2500
                 && (int)($detail['invoice']['historical_paid_minor'] ?? -1) === 1250
-                && (int)($detail['invoice']['remaining_minor'] ?? -1) === 1750);
+                && (int)($detail['invoice']['remaining_minor'] ?? -1) === 1250);
+            $storedAdjustment = array_values(array_filter($detail['lines'] ?? [],
+                static fn(array $row): bool => ($row['description'] ?? null) === 'Native historical adjustment'))[0] ?? [];
+            $check('native staged application stores the signed historical line and its separate reconciliation marker',
+                ($storedAdjustment['quantity'] ?? null) === -1
+                && (int)($storedAdjustment['unit_price_minor'] ?? -1) === 500
+                && (int)($storedAdjustment['base_minor'] ?? 0) === -500
+                && (int)($storedAdjustment['total_minor'] ?? 0) === -500
+                && ($storedAdjustment['tax_snapshot']['contractVersion'] ?? null) === 'librefinance.historical-adjustment.v1');
             [$status, $snap] = $core('GET', $stageBase . '/source-accounts?sourceCompanyId=' . rawurlencode($sourceWs)
                 . '&sourceSystem=akaunting', null, $admin);
             $check('actual MySQL staged account snapshot preserves exact balance without posting it',
@@ -1083,7 +1100,7 @@ try {
                 ($discard['state'] ?? null) === 'discarded');
         }
     } finally {
-        foreach (['transactions' => '30,31,32', 'accounts' => '30', 'items' => '30,31', 'document_totals' => '30,31,32,33,34,35', 'document_items' => '30,31,32',
+        foreach (['transactions' => '30,31,32', 'accounts' => '30', 'items' => '30,31', 'document_totals' => '30,31,32,33,34,35', 'document_items' => '30,31,32,33',
             'documents' => '30,31'] as $table => $ids) {
             $root->exec('DELETE FROM `' . FIXTURE_PREFIX . $table . '` WHERE `id` IN (' . $ids . ') AND `company_id`=1');
         }

@@ -240,3 +240,8 @@ Historical movements, reconciliation, unsupported tax layouts, attachments
 and other uncovered source collections remain explicit gaps, not an
 attestation of financial equivalence. It does not activate bank/fiscal
 integrations or make payments.
+
+A historical negative whole-quantity line is qualified only if its positive unit
+price, recorded signed total and explicit zero tax/discount agree exactly.
+The signed line participates in the complete document subtotal; it is never
+converted to a positive line, a payment or a new credit note.

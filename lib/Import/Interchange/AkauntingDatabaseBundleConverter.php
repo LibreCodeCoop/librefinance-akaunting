@@ -1101,10 +1101,10 @@ final class AkauntingDatabaseBundleConverter {
         // Match the native neutral import / TaxCalculator whole-quantity domain.
         // Preserve the exact observed source value; canonicalize only the proven integer.
         if (is_string($rawQuantity)
-            && preg_match('/^([0-9]{1,12})(?:\.0{1,8})?$/D', $rawQuantity, $match) === 1
-            && ($digits = ltrim($match[1], '0')) !== ''
+            && preg_match('/^(-?)([0-9]{1,12})(?:\.0{1,8})?$/D', $rawQuantity, $match) === 1
+            && ($digits = ltrim($match[2], '0')) !== ''
             && strlen($digits) <= 6 && (int)$digits <= 100000) {
-            $quantity = (int)$digits;
+            $quantity = (int)($match[1] . $digits);
         } else {
             $why[] = 'quantity_unqualified';
         }
@@ -1133,13 +1133,13 @@ final class AkauntingDatabaseBundleConverter {
         if ($quantity !== null && $price !== null) {
             // The destination limits the whole gross, not merely the unit price.
             // Check before multiplication; never coerce an overflowing amount.
-            if (strlen($price) > 13 || (int)$price > intdiv(NeutralRecordLayout::MAX_AMOUNT, $quantity)) {
+            if (strlen($price) > 13 || (int)$price > intdiv(NeutralRecordLayout::MAX_AMOUNT, abs($quantity))) {
                 $why[] = 'gross_out_of_range';
             } else {
                 $gross = (string)($quantity * (int)$price);
             }
         }
-        $total = $this->scaled($line['total'] ?? null, $p);
+        $total = $this->scaled($line['total'] ?? null, $p, $quantity !== null && $quantity < 0);
         if ($total === null || ($gross !== null && $total !== $gross)) {
             $why[] = 'total_mismatch';
         }
@@ -1287,12 +1287,12 @@ final class AkauntingDatabaseBundleConverter {
      * Non-negative exact minor units at the declared precision (0..4), or null when the text is not a provable
      * exact decimal, is negative, or would lose a digit at that precision.
      */
-    private function scaled(?string $text, int $precision): ?string {
+    private function scaled(?string $text, int $precision, bool $signed = false): ?string {
         if ($text === null) {
             return null;
         }
         $minor = $this->minor($text);
-        if ($minor === null || str_starts_with($minor, '-')) {
+        if ($minor === null || (!$signed && str_starts_with($minor, '-'))) {
             return null;
         }
         $drop = 4 - $precision;
