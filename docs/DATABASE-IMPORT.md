@@ -70,7 +70,8 @@ remove connection. All routes are administrator-only and require the CSRF reques
 
 Only explicit columns, always filtered by `company_id` (companies: by `id`), with keyset paging on the primary
 key (100 rows per page), of: `accounts`, `categories`, `items`, `contacts`, `documents`, `document_items`,
-`transactions`, `taxes`, `document_totals`, `document_item_taxes`. Every value is read as text (`CAST(col AS CHAR)`).
+`transactions`, `taxes`, `document_totals`, `document_item_taxes`, `item_taxes`, `transfers`,
+`reconciliations`, `currencies`, `media`. Every value is read as text (`CAST(col AS CHAR)`).
 
 Mapping to neutral resources: `accounts`, `categories`, `items`, `contacts`, `bills`/`bill_lines` (documents of
 type `bill`), `invoices`/`invoice_lines` (type `invoice`), `other_documents`/`other_document_lines` (any other
@@ -138,7 +139,12 @@ The three auxiliary tax and document-total resources are carried as source-only 
 references, raw values and numeric storage evidence. They do not establish canonical tax, subtotal,
 discount or payment semantics and cannot be applied as financial records on their own.
 
-Not extracted, reported as unavailable (never as empty): `item_taxes`, `transfers`, `reconciliations`, `media` (attachments), `currencies`, `settings`.
+Item tax assignments, transfer legs, reconciliation rows, currency/rate definitions and media metadata
+are captured with native IDs and scoped references as source-only evidence. Reconciliation membership
+remains raw text; transfer legs are not yet reconstructed as destination transfers. Attachment paths
+are metadata, not authorization to access files. Neither attachment bytes nor attachment associations
+are verified by this extractor. These are explicitly unavailable (never empty), as are settings,
+which may contain secrets.
 
 ## Schema qualification
 
@@ -190,7 +196,8 @@ authorizes an apply.
 
 - The LibreFinance settings section ID (`librefinance`) and the way core's import UI accepts a bundle file are
   not visible in the pinned public handoff and are unverified here.
-- Taxes, document totals, transfers, reconciliations and attachments are not extracted.
+- Native application of auxiliary tax assignments, transfers, reconciliation records and currency definitions is
+  not established by source capture. Attachment bytes and associations require a separate verified capture.
 - Only a MySQL 8 server with InnoDB is qualified.
 
 ## Large database: staged OCC workflow

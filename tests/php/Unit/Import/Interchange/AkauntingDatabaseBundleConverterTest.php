@@ -199,8 +199,14 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $declared = array_column(json_decode($result['manifest'], true)['workspaces'][0]['resources'], 'status', 'resource');
         $this->assertSame('empty', $declared['invoices']);
         $this->assertSame('complete', $declared['bills']);
-        $this->assertContains('item_taxes', $result['report']['unavailable']);
-        $this->assertArrayNotHasKey('item_taxes', $declared);
+        foreach (['item_taxes', 'transfers', 'reconciliations', 'currencies', 'media'] as $resource) {
+            $this->assertSame('empty', $declared[$resource]);
+            $this->assertNotContains($resource, $result['report']['unavailable']);
+        }
+        foreach (['settings', 'media_content', 'media_relationships'] as $resource) {
+            $this->assertContains($resource, $result['report']['unavailable']);
+            $this->assertArrayNotHasKey($resource, $declared);
+        }
         $this->assertSame('empty', $declared['taxes']);
         $this->assertSame('empty', $declared['document_totals']);
         $this->assertSame('empty', $declared['document_item_taxes']);
@@ -422,6 +428,46 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         }
     }
 
+    private static function coverageFixture(): array {
+        $x = self::sample();
+        $rows = &$x['companies'][1];
+        $rows['items'] = [self::row('items', ['id' => '1'])];
+        $rows['taxes'] = [self::row('taxes', ['id' => '1'])];
+        $rows['item_taxes'] = [self::row('item_taxes', ['id' => '1', 'item_id' => '1', 'tax_id' => '1'])];
+        $rows['transfers'] = [self::row('transfers', ['id' => '1', 'expense_transaction_id' => '1',
+            'income_transaction_id' => '99'])];
+        $rows['reconciliations'] = [self::row('reconciliations', ['id' => '1', 'account_id' => '1',
+            'closing_balance' => '12.3400', 'transactions' => '[1]', 'reconciled' => '1'])];
+        $rows['currencies'] = [self::row('currencies', ['id' => '1', 'code' => 'USD',
+            'rate' => '1.12345678', 'precision' => '2', 'enabled' => '0'])];
+        $rows['media'] = [self::row('media', ['id' => '1', 'filename' => 'synthetic.pdf', 'size' => '123']),
+            self::row('media', ['id' => '2', 'original_media_id' => '1', 'filename' => 'variant.pdf'])];
+        return $x;
+    }
+
+    public function testAuxiliaryFinancialAndMediaRowsPreserveScopedEvidence(): void {
+        $result = (new AkauntingDatabaseBundleConverter())->convert(self::coverageFixture(), 'synthetic-alpha');
+        $this->assertSame('complete', $result['inspection']['status']);
+        foreach (['item_taxes', 'transfers', 'reconciliations', 'currencies', 'media'] as $resource) {
+            foreach (self::records($result, $resource) as $row) {
+                $this->assertSame('source_only', $row['kind']);
+                $this->assertSame([], $row['money']);
+                $this->assertArrayNotHasKey('layout', $row['fields']);
+            }
+        }
+        $transfer = self::records($result, 'transfers')[0];
+        $this->assertSame('99', $transfer['fields']['observed']['income_transaction_id']);
+        $this->assertSame('unresolved_reference', $transfer['fields']['absent']['income_transaction_id']);
+        $this->assertSame([['workspaceId' => 'synthetic-alpha:1', 'resource' => 'settlements', 'id' => '1',
+            'role' => 'from_transaction', 'type' => 'reference']], $transfer['references']);
+        $this->assertSame('12.3400', self::records($result, 'reconciliations')[0]['fields']['observed']['closing_balance']);
+        $this->assertSame('[1]', self::records($result, 'reconciliations')[0]['fields']['observed']['transactions']);
+        $this->assertSame('1.12345678', self::records($result, 'currencies')[0]['fields']['observed']['rate']);
+        $this->assertSame('archived', self::records($result, 'currencies')[0]['state']);
+        $this->assertSame('media', self::records($result, 'media')[1]['references'][0]['resource']);
+        $this->assertFalse($result['inspection']['applyAuthorized']);
+    }
+
     public function testIndexedPagesPreserveTheFullConverterRecordContract(): void {
         $multi = self::positive();
         $multi['companies'][1]['transactions'] = [];
@@ -443,6 +489,7 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         ]);
         foreach ([
             [self::sample(), []],
+            [self::coverageFixture(), []],
             [self::positive(), self::evidence()],
             [self::positive('invoice'), self::evidence()],
             [self::masterData(), self::evidence(['catalogCurrency' => 'EUR', 'catalogPrecision' => 2])],

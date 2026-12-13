@@ -84,6 +84,16 @@ final class DatabaseSchemaTest extends TestCase {
         $this->assertContains('accounts.created_at:unexpected_type', DatabaseSchema::qualify($m)['problems']);
     }
 
+    public function testFinancialAndAttachmentMetadataTablesAreWithinTheQualifiedCapture(): void {
+        foreach (['item_taxes', 'transfers', 'reconciliations', 'currencies', 'media'] as $table) {
+            self::assertArrayHasKey($table, DatabaseSchema::tables());
+            self::assertContains($table, DatabaseSchema::order());
+            self::assertNotContains($table, DatabaseSchema::UNAVAILABLE);
+        }
+        self::assertContains('media_content', DatabaseSchema::UNAVAILABLE);
+        self::assertContains('settings', DatabaseSchema::UNAVAILABLE);
+    }
+
     public function testSecretBearingTablesAreNeverSelected(): void {
         $this->assertNotContains('settings', array_keys(DatabaseSchema::tables()));
         $this->assertContains('settings', DatabaseSchema::UNAVAILABLE);

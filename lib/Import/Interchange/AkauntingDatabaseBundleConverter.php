@@ -43,7 +43,8 @@ final class AkauntingDatabaseBundleConverter {
     public const SOURCE_SYSTEM = 'akaunting';
     private const RESOURCES = ['accounts', 'categories', 'items', 'contacts', 'bills', 'bill_lines', 'invoices',
         'invoice_lines', 'other_documents', 'other_document_lines', 'settlements',
-        'taxes', 'document_totals', 'document_item_taxes'];
+        'taxes', 'document_totals', 'document_item_taxes', 'item_taxes', 'transfers', 'reconciliations',
+        'currencies', 'media'];
     private const FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS;
     private const CHUNK_BYTES = 1000000;
     /** Core rejects a bundleJson string over this many bytes (stated by the pinned handoff; not read from core). */
@@ -556,8 +557,8 @@ final class AkauntingDatabaseBundleConverter {
                 continue;
             }
             if ($shape !== null) {
-                // Transfer legs, splits and child rows cannot be proven complete (the transfers table is
-                // not read): keep the raw text as evidence, never as ordinary settlement money.
+                // Transfer legs, splits and child rows are not yet qualified as destination operations.
+                // Preserve their raw amounts and the independently captured transfer relationship.
                 $absent[$column] = $shape;
                 ++$report['ambiguityCount'];
                 if (count($report['ambiguities']) < self::MAX_AMBIGUITY_LIST) {
@@ -591,7 +592,7 @@ final class AkauntingDatabaseBundleConverter {
             $targetResource = match ($target) {
                 'documents' => $context['docRes'][$value] ?? null,
                 'document_items' => $context['lineRes'][$value] ?? null,
-                default => $target,
+                default => DatabaseSchema::tables()[$target]['resource'],
             };
             if ($targetResource === null || !isset($context['ids'][$targetResource][$value])) {
                 // Absent or in another company: not a reference of this workspace.
@@ -707,7 +708,8 @@ final class AkauntingDatabaseBundleConverter {
      * @return array{0:?array<string,mixed>,1:list<string>} canonical fields (with `layout`) or null, and reasons
      */
     private function qualify(string $resource, array $row, array $references, string $state, array $context = []): array {
-        if (in_array($resource, ['taxes', 'document_totals', 'document_item_taxes'], true)) {
+        if (in_array($resource, ['taxes', 'document_totals', 'document_item_taxes', 'item_taxes',
+            'transfers', 'reconciliations', 'currencies', 'media'], true)) {
             return [null, ['auxiliary_source_evidence_only']];
         }
         if (in_array($resource, ['bills', 'invoices'], true)) {

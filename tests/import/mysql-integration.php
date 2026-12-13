@@ -245,8 +245,28 @@ try {
         && $result['report']['ambiguityCount'] >= 2);
     $check('archived and deleted states preserved', array_column($records($result, 'categories', $workspace), 'state', 'id')
         === [1 => 'active', 2 => 'archived'] && ($records($result, 'contacts', $workspace)[0]['state'] ?? null) === 'deleted');
-    $check('unsupported tables are reported unavailable, never empty', in_array('item_taxes', $result['report']['unavailable'], true)
-        && !str_contains($result['manifest'], '"resource":"item_taxes"'));
+    $check('settings and attachment contents and relationships are explicitly unavailable',
+        $result['report']['unavailable'] === ['media_content', 'media_relationships', 'settings']
+        && !str_contains($result['manifest'], '"resource":"settings"'));
+    $transfer = $records($result, 'transfers', $workspace)[0] ?? [];
+    $reconciliation = $records($result, 'reconciliations', $workspace)[0] ?? [];
+    $currency = $records($result, 'currencies', $workspace)[0] ?? [];
+    $media = $records($result, 'media', $workspace)[0] ?? [];
+    $itemTax = $records($result, 'item_taxes', $workspace)[0] ?? [];
+    $check('new auxiliary tables preserve exact raw evidence without applying financial operations',
+        count(array_filter([$transfer, $reconciliation, $currency, $media, $itemTax], static fn(array $r): bool =>
+            ($r['kind'] ?? null) === 'source_only' && ($r['money'] ?? null) === []
+            && !isset($r['fields']['layout']))) === 5
+        && ($reconciliation['fields']['observed']['closing_balance'] ?? null) === '90.4000'
+        && ($reconciliation['fields']['observed']['transactions'] ?? null) === '[1]'
+        && ($currency['fields']['observed']['rate'] ?? null) === '1.12345678'
+        && ($media['fields']['observed']['filename'] ?? null) === 'synthetic.pdf');
+    $check('transfer and item-tax relationships are scoped and do not invent missing targets',
+        ($transfer['references'] ?? []) === [['workspaceId' => $workspace, 'resource' => 'settlements', 'id' => '1',
+            'role' => 'from_transaction', 'type' => 'reference']]
+        && ($transfer['fields']['absent']['income_transaction_id'] ?? null) === 'unresolved_reference'
+        && ($itemTax['fields']['absent']['tax_id'] ?? null) === 'unresolved_reference'
+        && count($itemTax['references'] ?? []) === 1);
     $aux = $records($result, 'document_item_taxes', $workspace)[0] ?? [];
     $tax = $records($result, 'taxes', $workspace)[0] ?? [];
     $total = $records($result, 'document_totals', $workspace)[0] ?? [];
