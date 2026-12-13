@@ -392,6 +392,92 @@ try {
         $largeInventory['counts'] === $scan['counts'] && $largeInventory['valueBytes'] === $scan['valueBytes']
         && $largeInventory['singleBundle'] === 'exceeds_input_limits' && !isset($largeInventory['companies'])
         && $largeInventory['sourceAttested'] === false && $largeInventory['applyAuthorized'] === false);
+    // Actual producer-to-core capture on the installed, disposable Nextcloud.
+    // Test users/workspaces are synthetic. The capture must not create
+    // contacts or financial postings and must preserve the source checksum.
+    require_once dirname(__DIR__, 3) . '/librefinance/tests/integration/TestHarness.php';
+    $harness = new \LibreFinance\Tests\Integration\TestHarness();
+    $createdSpace = $harness->request('lfmaintestA', 'POST', '/spaces',
+        ['name' => 'Synthetic direct large capture', 'kind' => 'organization', 'currency' => 'BRL']);
+    if ($createdSpace['code'] !== 201 || !isset($createdSpace['body']['id'])) {
+        $failed[] = 'synthetic capture workspace setup HTTP ' . $createdSpace['code'];
+        throw new RuntimeException('synthetic_capture_workspace_failed');
+    }
+    $captureSpace = (int)$createdSpace['body']['id'];
+    $session = Server::get(\OCP\IUserSession::class);
+    $users = Server::get(\OCP\IUserManager::class);
+    $previousUser = $session->getUser();
+    $captureBefore = $fingerprint();
+    $session->setUser($users->get('lfmaintestA'));
+    try {
+        $stage = Server::get(\OCA\LibreFinance\Service\StagedSnapshotService::class);
+        $producer = Server::get(\OCA\LibreFinanceAkaunting\Service\AkauntingStagedCaptureService::class);
+        $captured = $producer->capture($scanner, 'akaunting-test', [2 => $captureSpace], []);
+        $run = $captured['captures'][2];
+        $captureId = $run['id'];
+        $check('direct producer persists the entire large source before allowing verification',
+            $run['state'] === 'verifying' && $run['rowCount'] === $scan['records']
+            && $run['counts']['contacts'] === 11202 && $run['source']['workspaceId'] === 'akaunting-test:2'
+            && $run['unavailable'] !== [] && $run['applyAuthorized'] === false);
+        $check('unsealed source cannot be read from staging',
+            $throws(fn() => $stage->read($captureSpace, $captureId, 'contacts'), 'capture_state_conflict'));
+        $verifySteps = 0;
+        while ($run['state'] === 'verifying') {
+            $previousCursor = $run['verifiedThrough'];
+            $run = $stage->verifyNext($captureSpace, $captureId);
+            if (++$verifySteps > $scan['records'] + 1 || $run['verifiedThrough'] <= $previousCursor
+                || $run['verifiedThrough'] - $previousCursor > 100) {
+                throw new RuntimeException('synthetic_capture_cursor_failed');
+            }
+        }
+        $check('cross-app capture seals only after complete durable verification',
+            $run['state'] === 'sealed' && $run['verifiedThrough'] === $scan['records']
+            && $run['sourceAttested'] === false && $run['applyAuthorized'] === false);
+        $seen = 0;
+        $hash = hash_init('sha256');
+        $after = 0;
+        do {
+            $page = $stage->read($captureSpace, $captureId, 'contacts', $after);
+            foreach ($page['records'] as $record) {
+                ++$seen;
+                hash_update($hash, $record['record']->id . "\n");
+            }
+            if ($page['nextAfter'] !== null && $page['nextAfter'] <= $after) {
+                throw new RuntimeException('synthetic_capture_read_cursor_failed');
+            }
+            $after = $page['nextAfter'];
+        } while ($after !== null);
+        $expected = hash_init('sha256');
+        foreach ([['6'], range(1000, 2199), range(3000, 13000)] as $group) {
+            foreach ($group as $id) hash_update($expected, (string)$id . "\n");
+        }
+        $check('sealed capture has every direct source contact exactly once in source keyset order',
+            $seen === 11202 && hash_final($hash) === hash_final($expected));
+        $session->setUser($users->get('lfmaintestB'));
+        $denied = false;
+        try {
+            $stage->status($captureSpace, $captureId);
+        } catch (Throwable) {
+            $denied = true;
+        }
+        $check('another actor cannot read a direct source capture', $denied);
+        $session->setUser($users->get('lfmaintestA'));
+        $dest = $harness->request('lfmaintestA', 'GET', '/spaces/' . $captureSpace . '/contacts');
+        $journal = $harness->request('lfmaintestA', 'GET', '/spaces/' . $captureSpace . '/journals');
+        $check('capture creates no destination contacts or posted journals',
+            $dest['code'] === 200 && $dest['body']['contacts'] === []
+            && $journal['code'] === 200 && ($journal['body']['journals'] ?? null) === []);
+        $check('direct capture leaves the MySQL source unchanged', $fingerprint() === $captureBefore);
+        $discarded = $stage->discardNext($captureSpace, $captureId);
+        for ($i = 0; $discarded['state'] === 'discarding' && $i <= $scan['records']; ++$i) {
+            $discarded = $stage->discardNext($captureSpace, $captureId);
+        }
+        $check('discard removes only the synthetic captured rows and pages',
+            $discarded['state'] === 'discarded'
+            && $throws(fn() => $stage->status($captureSpace, $captureId), 'capture_not_found'));
+    } finally {
+        $session->setUser($previousUser);
+    }
     $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'contacts` WHERE `id` >= 1000');
 
     // ---- Consistent snapshot ---------------------------------------------------------------------------------
