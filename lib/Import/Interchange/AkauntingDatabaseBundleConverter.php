@@ -851,8 +851,12 @@ final class AkauntingDatabaseBundleConverter {
         if (($row['currency_code'] ?? null) !== $ev['currency']) {
             $why[] = 'currency_evidence_mismatch';
         }
-        $number = $row['document_number'] ?? null;
-        if (!is_string($number) || preg_match('~^[A-Z0-9_./:-]{2,80}$~D', $number) !== 1) {
+        // The native invoice/bill mapper normalizes case and outer spaces.
+        // Keep the original document_number under fields.observed; never
+        // strip internal characters or invent a replacement identifier.
+        $rawNumber = $row['document_number'] ?? null;
+        $number = is_string($rawNumber) ? strtoupper(trim($rawNumber, ' ')) : null;
+        if ($number === null || preg_match('~^[A-Z0-9_./:-]{2,80}$~D', $number) !== 1) {
             $why[] = 'number_unqualified';
         }
         $status = $row['status'] ?? null;

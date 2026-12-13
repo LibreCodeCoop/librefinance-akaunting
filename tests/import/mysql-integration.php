@@ -684,7 +684,7 @@ try {
         $document = ['company_id' => '1', 'type' => 'bill', 'status' => 'partial', 'issued_at' => '2026-03-01 00:00:00',
             'due_at' => '2026-03-31 00:00:00', 'currency_code' => 'BRL', 'currency_rate' => '1', 'contact_id' => '10',
             'category_id' => '10', 'parent_id' => '0'] + $stamp;
-        $seed('documents', ['id' => '30', 'document_number' => 'NB-30', 'amount' => '30.0000'] + $document);
+        $seed('documents', ['id' => '30', 'document_number' => ' Nb-30 ', 'amount' => '30.0000'] + $document);
         $seed('documents', ['id' => '31', 'document_number' => 'NB-31', 'amount' => '5.0000', 'status' => 'received'] + $document);
         $line = ['company_id' => '1', 'type' => 'bill', 'quantity' => '1', 'tax' => '0', 'discount_type' => 'normal',
             'discount_rate' => '0'] + $stamp;
@@ -764,6 +764,8 @@ try {
         $check('adapter exports the supported bill as the pinned bill layout with exact money at the declared precision',
             ($nbBill['fields']['layout'] ?? null) === 'librefinance.neutral.bill.v1'
             && ($nbBill['fields']['country'] ?? null) === 'BR'
+            && ($nbBill['fields']['number'] ?? null) === 'NB-30'
+            && ($nbBill['fields']['observed']['document_number'] ?? null) === ' Nb-30 '
             && array_column($nbBill['money'] ?? [], 'minor', 'role') === ['total' => '3000', 'subtotal' => '3000', 'tax' => '0', 'paid' => '1250']
             && ($nbBill['fields']['observed']['amount'] ?? null) === '30.0000');
         $nbLine = array_values(array_filter($records($nativeResult, 'bill_lines', 'akaunting-test:1'),

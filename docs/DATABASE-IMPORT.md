@@ -98,7 +98,9 @@ With a line, a bill or invoice and its lines are offered under the pinned layout
 `fields.qualification.withheld` and the report's `withheldReasons`, and the raw columns stay in
 `fields.observed`):
 
-- active (not deleted), document currency equals the declared currency, canonical number and status (status
+- active (not deleted), document currency equals the declared currency, number canonicalizable by the native
+  ASCII uppercase and outer-space normalization (original retained verbatim, collisions remain subject to core
+  mapping/conflict checks), canonical status (status
   `cancelled` is not offered), valid issue and due dates, issue date not after the extraction cutoff;
 - exact total at the declared precision (no digit lost: `30.0050` at precision 2 is ambiguous), positive;
 - exactly one live `sub_total` row and one live `total` row that agree with the document amount and each other;
