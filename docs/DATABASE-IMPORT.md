@@ -192,3 +192,51 @@ authorizes an apply.
   not visible in the pinned public handoff and are unverified here.
 - Taxes, document totals, transfers, reconciliations and attachments are not extracted.
 - Only a MySQL 8 server with InnoDB is qualified.
+
+## Large database: staged OCC workflow
+
+With the core staged-migration contract v1 installed, the same saved direct
+database connection can be used without building or uploading an envelope.
+Run OCC as the Nextcloud server's operating-system user. Choose an enabled
+Nextcloud administrator who has the destination workspace's import capabilities.
+The reviewed connection revision and source company must match the saved
+configuration. The command never accepts a database password on its command
+line and reads the endpoint and credential from one stored revision.
+
+Example (synthetic identifiers; replace them with the authorized values):
+
+    php occ librefinance:akaunting:stage capture admin 123 --company=1 --revision=REVIEWED_REVISION
+    php occ librefinance:akaunting:stage status admin 123 --capture=CAPTURE_ID
+    php occ librefinance:akaunting:stage verify admin 123 --capture=CAPTURE_ID
+
+Repeat verify while state is verifying. A source interruption requires a new
+capture; verification and subsequent application resume over the same sealed
+capture. Inspect the binding evidence, then deliberately confirm its exact
+digest:
+
+    php occ librefinance:akaunting:stage evidence admin 123 --capture=CAPTURE_ID
+    php occ librefinance:akaunting:stage bind admin 123 --capture=CAPTURE_ID --evidence=DIGEST --confirmed
+
+Review resources in dependency order (accounts, contacts, categories, items,
+tax_rules when captured, bills, invoices). Each successful review yields
+mappingHash, mapped/withheld counts, diagnostics, and nextAfter. A mapped
+page must be planned and explicitly confirmed with its exact native plan
+hash. For example:
+
+    php occ librefinance:akaunting:stage review admin 123 --capture=CAPTURE_ID --resource=contacts --after=0
+    php occ librefinance:akaunting:stage plan admin 123 --capture=CAPTURE_ID --resource=contacts --after=0 --mapping=MAPPING_HASH
+    php occ librefinance:akaunting:stage apply admin 123 --capture=CAPTURE_ID --resource=contacts --after=0 --mapping=MAPPING_HASH --plan=PLAN_HASH --confirmed
+
+Follow nextAfter until null; do not apply pages with no mapping. The native
+origin evidence protects exact replay. If a plan is blocked, resolve the
+specific evidence conflict; do not silently skip it for a cutover claim.
+Use status to recover the capture receipt; keep private plan and review
+output on the authorized server. To remove owned staging rows, invoke
+discard with --confirmed until state is discarded. This is not a rollback of
+destination records already applied.
+
+This workflow covers the qualified native catalog/commercial mappings.
+Historical movements, reconciliation, unsupported tax layouts, attachments
+and other uncovered source collections remain explicit gaps, not an
+attestation of financial equivalence. It does not activate bank/fiscal
+integrations or make payments.

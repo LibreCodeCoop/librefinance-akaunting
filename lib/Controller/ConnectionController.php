@@ -143,15 +143,11 @@ class ConnectionController extends Controller {
     /** @param callable(array<string,mixed>,string):(JSONResponse|DataDownloadResponse) $action
      *  Returned DomainException codes (e.g. source_tls_unavailable) are stable and value-free. */
     private function guarded(callable $action): JSONResponse|DataDownloadResponse {
-        $config = $this->settings->get();
-        $password = $this->settings->password();
-        if ($config === null || $password === '') {
-            return new JSONResponse(['error' => 'not_configured'], Http::STATUS_CONFLICT);
-        }
         try {
-            return $action($config, $password);
+            return $this->settings->withConnection($action);
         } catch (DomainException $e) {
-            return $this->error($e, Http::STATUS_UNPROCESSABLE_ENTITY);
+            return $this->error($e, $e->getMessage() === 'not_configured'
+                ? Http::STATUS_CONFLICT : Http::STATUS_UNPROCESSABLE_ENTITY);
         } catch (Throwable) {
             return $this->failure();
         }

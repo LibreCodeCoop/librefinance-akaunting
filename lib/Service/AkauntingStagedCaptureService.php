@@ -9,7 +9,7 @@ namespace OCA\LibreFinanceAkaunting\Service;
 
 use DomainException;
 use OCA\LibreFinance\Import\Interchange\BundleValidator;
-use OCA\LibreFinance\Service\StagedSnapshotService;
+use OCA\LibreFinance\PublicAPI\StagedMigrationApi;
 use OCA\LibreFinanceAkaunting\Import\Database\AkauntingDatabaseExtractor;
 use OCA\LibreFinanceAkaunting\Import\Interchange\AkauntingDatabaseBundleConverter;
 
@@ -24,7 +24,7 @@ final class AkauntingStagedCaptureService {
     private const FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_LINE_TERMINATORS;
 
     public function __construct(
-        private StagedSnapshotService $staging,
+        private StagedMigrationApi $staging,
         private AkauntingDatabaseBundleConverter $converter = new AkauntingDatabaseBundleConverter(),
     ) {}
 
@@ -37,6 +37,9 @@ final class AkauntingStagedCaptureService {
             }
         }
         ksort($destinations, SORT_NUMERIC);
+        foreach ($destinations as $space) {
+            $this->staging->requireCaptureAccess($space);
+        }
         $runs = [];
         try {
             $result = $this->converter->stream($source, array_keys($destinations), $instanceId, $evidence,

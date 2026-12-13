@@ -936,6 +936,143 @@ try {
         $check('after apply every batch, including the proven bill, plans as already mapped (zero duplicates)', $allMapped);
         [, , $journalsAfter] = $core('GET', $base . '/journals', null, $admin);
         $check('the native import posted no journal entries', $journalsBefore !== '' && $journalsAfter === $journalsBefore);
+        // Use the actual configured-source OCC path, not the small-envelope
+        // transport. Keep the source data and destination expectations identical.
+        [$status, $stagedSpace] = $core('POST', '/spaces', ['name' => 'Synthetic configured staged import',
+            'kind' => 'organization', 'currency' => 'BRL'], $admin);
+        if ($status !== 201 || !isset($stagedSpace['id'])) throw new RuntimeException('synthetic_stage_destination_failed');
+        $stageSpaceId = (int)$stagedSpace['id'];
+        $stageBase = '/spaces/' . $stageSpaceId;
+        $command = Server::get(\OCA\LibreFinanceAkaunting\Command\StageMigration::class);
+        $invoke = static function (string $action, array $options = [], ?string $actor = null)
+            use ($command, $adminUser, $stageSpaceId): array {
+            $input = new \Symfony\Component\Console\Input\ArrayInput(['action' => $action,
+                'actor' => $actor ?? $adminUser, 'space' => (string)$stageSpaceId] + $options);
+            $input->setInteractive(false);
+            $output = new \Symfony\Component\Console\Output\BufferedOutput();
+            $code = $command->run($input, $output);
+            $body = $output->fetch();
+            return [$code, json_decode($body, true, 32, JSON_THROW_ON_ERROR), $body];
+        };
+        $opts = ['--company' => '1', '--revision' => $nativeRevision];
+        [$code, $reply, $raw] = $invoke('capture', ['--revision' => str_repeat('0', 16)] + $opts);
+        $check('staged command rejects stale connection revision before reading', $code !== 0
+            && ($reply['error'] ?? null) === 'revision_mismatch' && !$leaks($raw));
+        [$code, $reply] = $invoke('capture', ['--company' => '2'] + $opts);
+        $check('staged command rejects unauthorized source company', $code !== 0
+            && ($reply['error'] ?? null) === 'database_company_scope_invalid');
+        [$code, $reply] = $invoke('capture', $opts, $plainUser);
+        $check('ordinary actor cannot use administrator configured source credential', $code !== 0
+            && ($reply['error'] ?? null) === 'permission_denied');
+        $sourceBeforeStage = $fingerprint();
+        [$code, $reply, $raw] = $invoke('capture', $opts);
+        $run = $reply['captures'][1] ?? [];
+        if ($code !== 0 || ($run['state'] ?? null) !== 'verifying' || !isset($run['id'])) {
+            $failed[] = 'configured stage capture failed: ' . ($reply['error'] ?? 'invalid_state');
+            throw new RuntimeException('configured_stage_capture_failed');
+        }
+        $cap = ['--capture' => $run['id']];
+        $check('configured credential feeds the persistent store without a JSON envelope',
+            !$leaks($raw) && !isset($reply['manifest'], $reply['chunks'])
+            && $run['counts']['bills'] === 4 && $run['counts']['contacts'] === 2
+            && $reply['applyAuthorized'] === false);
+        try {
+            [$code, $reply] = $invoke('review', $cap + ['--resource' => 'contacts']);
+            $check('configured capture cannot be mapped before sealing', $code !== 0
+                && ($reply['error'] ?? null) === 'capture_state_conflict');
+            for ($step = 0; $run['state'] === 'verifying'; ++$step) {
+                [$code, $next] = $invoke('verify', $cap);
+                if ($code !== 0 || $step > $run['rowCount']
+                    || ($next['verifiedThrough'] ?? -1) <= $run['verifiedThrough']) {
+                    throw new RuntimeException('configured_stage_verification_failed');
+                }
+                $run = $next;
+            }
+            [$code, $ev] = $invoke('evidence', $cap);
+            $check('configured capture seals and yields immutable binding evidence',
+                $run['state'] === 'sealed' && $code === 0 && $ev['applyAuthorized'] === false);
+            [$code, $reply] = $invoke('bind', $cap + ['--evidence' => $ev['evidenceDigest']]);
+            $check('configured stage binding requires explicit confirmation',
+                $code !== 0 && ($reply['error'] ?? null) === 'import_confirmation_required');
+            [$code, $reply] = $invoke('bind', $cap + ['--evidence' => $ev['evidenceDigest'], '--confirmed' => true]);
+            if ($code !== 0) throw new RuntimeException('configured_stage_binding_failed');
+            $stagedCreated = 0;
+            $reviewed = [];
+            $replayOk = true;
+            $confirmedOnce = false;
+            foreach (['accounts', 'contacts', 'categories', 'items', 'bills', 'invoices'] as $resource) {
+                $after = 0;
+                $reviewed[$resource] = ['verified' => 0, 'mapped' => 0, 'withheld' => 0];
+                do {
+                    $pageOptions = $cap + ['--resource' => $resource, '--after' => (string)$after];
+                    [$code, $page] = $invoke('review', $pageOptions);
+                    if ($code !== 0) {
+                        $failed[] = 'configured staged review ' . $resource . ': ' . ($page['error'] ?? 'unknown');
+                        throw new RuntimeException('configured_stage_review_failed');
+                    }
+                    foreach (array_keys($reviewed[$resource]) as $key) $reviewed[$resource][$key] += $page[$key];
+                    if ($page['mapped'] > 0) {
+                        $mapOptions = $pageOptions + ['--mapping' => $page['mappingHash']];
+                        [$code, $plan] = $invoke('plan', $mapOptions);
+                        if ($code !== 0 || ($plan['plan']['ready'] ?? false) !== true) {
+                            $failed[] = 'configured staged plan blocked for ' . $resource;
+                            throw new RuntimeException('configured_stage_plan_failed');
+                        }
+                        $applyOptions = $mapOptions + ['--plan' => $plan['plan']['planHash']];
+                        if (!$confirmedOnce) {
+                            [$code, $reply] = $invoke('apply', $applyOptions);
+                            $check('configured stage apply requires confirmation of native plan',
+                                $code !== 0 && ($reply['error'] ?? null) === 'import_confirmation_required');
+                            $confirmedOnce = true;
+                        }
+                        [$code, $result] = $invoke('apply', $applyOptions + ['--confirmed' => true]);
+                        if ($code !== 0 || ($result['complete'] ?? false) !== true) {
+                            $failed[] = 'configured staged apply ' . $resource . ': ' . ($result['error'] ?? 'incomplete');
+                            throw new RuntimeException('configured_stage_apply_failed');
+                        }
+                        $stagedCreated += $result['created'];
+                        [$code, $repeat] = $invoke('apply', $applyOptions + ['--confirmed' => true]);
+                        $replayOk = $replayOk && $code === 0 && $repeat['created'] === 0 && $repeat['complete'] === true;
+                    }
+                    if ($page['nextAfter'] !== null && $page['nextAfter'] <= $after) {
+                        throw new RuntimeException('configured_stage_cursor_failed');
+                    }
+                    $after = $page['nextAfter'];
+                } while ($after !== null);
+            }
+            $check('configured source reaches native pages and every plan can be replayed without duplicate writes',
+                $stagedCreated === $created && $stagedCreated >= 5 && $replayOk
+                && $reviewed['contacts'] === ['verified' => 2, 'mapped' => 1, 'withheld' => 1]
+                && $reviewed['bills'] === ['verified' => 4, 'mapped' => 1, 'withheld' => 3]);
+            [$status, $docs] = $core('GET', $stageBase . '/invoices?kind=bill', null, $admin);
+            $bills = $docs['invoices'] ?? [];
+            $bill = $bills[0] ?? [];
+            [$detailCode, $detail] = $core('GET', $stageBase . '/invoices/' . (int)($bill['id'] ?? 0), null, $admin);
+            $check('actual MySQL staged bill preserves independently expected total, historical paid and remaining amount',
+                $status === 200 && count($bills) === 1 && ($bill['number'] ?? null) === 'NB-30'
+                && $detailCode === 200 && (int)($detail['invoice']['total_minor'] ?? -1) === 3000
+                && (int)($detail['invoice']['historical_paid_minor'] ?? -1) === 1250
+                && (int)($detail['invoice']['remaining_minor'] ?? -1) === 1750);
+            [$status, $snap] = $core('GET', $stageBase . '/source-accounts?sourceCompanyId=' . rawurlencode($sourceWs)
+                . '&sourceSystem=akaunting', null, $admin);
+            $check('actual MySQL staged account snapshot preserves exact balance without posting it',
+                $status === 200 && count($snap['accounts'] ?? []) === 1
+                && ($snap['accounts'][0]['openingBalanceMinor'] ?? null) === 10050
+                && ($snap['accounts'][0]['sourceCurrentBalanceMinor'] ?? null) === 11725
+                && ($snap['accounts'][0]['ledgerBalanceMinor'] ?? null) === 0);
+            [$status, $journal] = $core('GET', $stageBase . '/journals', null, $admin);
+            $check('configured staged commercial import creates no journals and does not alter source data',
+                $status === 200 && ($journal['journals'] ?? null) === [] && $fingerprint() === $sourceBeforeStage);
+            echo "LF_AKAUNTING_STAGED_NATIVE_MAPPING_PASS\n";
+        } finally {
+            for ($step = 0; $step <= $run['rowCount'] + 10; ++$step) {
+                [$code, $discard] = $invoke('discard', $cap + ['--confirmed' => true]);
+                if ($code !== 0) throw new RuntimeException('configured_stage_cleanup_failed');
+                if (($discard['state'] ?? null) === 'discarded') break;
+            }
+            $check('configured command removes only the owned capture after native application',
+                ($discard['state'] ?? null) === 'discarded');
+        }
     } finally {
         foreach (['transactions' => '30,31,32', 'accounts' => '30', 'items' => '30,31', 'document_totals' => '30,31,32,33,34,35', 'document_items' => '30,31,32',
             'documents' => '30,31'] as $table => $ids) {
