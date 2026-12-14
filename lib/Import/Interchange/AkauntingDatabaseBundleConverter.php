@@ -258,6 +258,8 @@ final class AkauntingDatabaseBundleConverter {
         // Legs of verified AND of unverified transfer rows are never ordinary settlement money: the first are
         // proven transfer movements, the second are incomplete or contradictory evidence kept as raw text only.
         $cash['transferLegs'] = array_values(array_unique(array_merge($cash['transferLegs'], $cash['quarantinedLegs'])));
+        // Keyed once per company so every per-record check is an isset() lookup, not a list scan.
+        $cash['legSet'] = array_fill_keys($cash['transferLegs'], true);
         $report['cashRelationships'][$label] = [
             'transfers' => array_count_values(array_column($cash['transfers'], 'status')),
             'reconciliations' => array_count_values(array_column($cash['reconciliations'], 'status')),
@@ -313,7 +315,7 @@ final class AkauntingDatabaseBundleConverter {
             }
         }
         $money = [];
-        $shape = $this->unsupportedShape($table, $row, $context['cash']['transferLegs'] ?? []);
+        $shape = $this->unsupportedShape($table, $row, $context['cash']['legSet'] ?? []);
         foreach ($cfg['money'] as $column => $currencySource) {
             $text = $row[$column] ?? null;
             if ($text === null) {
@@ -794,7 +796,7 @@ final class AkauntingDatabaseBundleConverter {
             if (($tx['deleted_at'] ?? null) !== null) {
                 continue;
             }
-            if ($this->unsupportedShape('transactions', $tx, $context['cash']['transferLegs'] ?? []) !== null
+            if ($this->unsupportedShape('transactions', $tx, $context['cash']['legSet'] ?? []) !== null
                 || ($tx['type'] ?? null) !== ($bill ? 'expense' : 'income')) {
                 $why[] = 'paid_ambiguous';
                 continue;
@@ -968,7 +970,7 @@ final class AkauntingDatabaseBundleConverter {
             if (($tx['deleted_at'] ?? null) !== null) {
                 continue;
             }
-            if ($this->unsupportedShape('transactions', $tx, $context['cash']['transferLegs'] ?? []) !== null
+            if ($this->unsupportedShape('transactions', $tx, $context['cash']['legSet'] ?? []) !== null
                 || ($tx['company_id'] ?? null) !== ($row['company_id'] ?? null)
                 || ($tx['currency_code'] ?? null) !== $currency
                 || preg_match('/^1(?:\.0{1,8})?$/D', (string)($tx['currency_rate'] ?? '')) !== 1) {
@@ -1127,7 +1129,7 @@ final class AkauntingDatabaseBundleConverter {
             return null;
         }
         // A plain income/expense row proven to be one leg of an explicit transfer is not an ordinary payment.
-        if (in_array((string)($row['id'] ?? ''), $provenLegs, true)) {
+        if (isset($provenLegs[(string)($row['id'] ?? '')])) {
             return 'unsupported_transfer_leg';
         }
         $type = $row['type'] ?? null;

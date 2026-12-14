@@ -398,6 +398,53 @@ final class CashRelationshipExtractorTest extends TestCase {
         $this->assertSame('100000', $a['2']['income']);
     }
 
+    public function testSplitAndChildRowsAreNotOrdinaryPayments(): void {
+        $t = self::base() + ['transactions' => [
+            self::tx('1', 'income', '1', 'USD', '1'),
+            self::tx('2', 'income', '1', 'USD', '1', ['parent_id' => '7']),
+            self::tx('3', 'expense', '1', 'USD', '1', ['split_id' => '5'])]];
+        $r = CashRelationshipExtractor::analyze(self::tables($t));
+        $this->assertSame(1, $r['payments']['standalone']);
+        $this->assertSame(2, $r['payments']['splitOrChild']);
+        $this->assertFalse($r['accounts']['1']['complete']);
+    }
+
+    public function testFractionalSecondPeriodsAreValidAndOrdered(): void {
+        $row = static fn(string $id, string $from, string $to): array => self::row('reconciliations', [
+            'id' => $id, 'account_id' => '1', 'started_at' => $from, 'ended_at' => $to,
+            'transactions' => '[10]', 'reconciled' => '0']);
+        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5')], 'reconciliations' => [
+            $row('1', '2026-01-01 00:00:00.100000', '2026-01-01 00:00:00.200000'),
+            $row('2', '2026-01-01 00:00:00', '2026-01-31 00:00:00'),
+            $row('3', '2026-01-01 00:00:00.200000', '2026-01-01 00:00:00.100000'),
+            $row('4', '2026-01-01 00:00:00.5', '2026-01-01 00:00:00.25')]];
+        $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+        $this->assertNotContains('period_invalid', $r['1']['reasons']);
+        $this->assertNotContains('period_invalid', $r['2']['reasons']);
+        $this->assertContains('period_invalid', $r['3']['reasons']);
+        $this->assertContains('period_invalid', $r['4']['reasons']);
+    }
+
+    public function testStatusCountsAgreeWithTheReferenceLimit(): void {
+        $count = static function (int $members): array {
+            $transactions = [];
+            $keys = [];
+            for ($i = 1; $i <= $members; ++$i) {
+                $transactions[] = self::tx((string)$i, 'income', '1', 'USD', '1');
+                $keys[] = $i;
+            }
+            $t = self::base() + ['transactions' => $transactions,
+                'reconciliations' => [self::reconRow('1', json_encode($keys))]];
+            $extraction = ['cutoff' => '2026-12-02T23:23:01Z', 'companies' => [1 => self::tables($t)],
+                'storage' => [], 'unavailable' => DatabaseSchema::UNAVAILABLE];
+            $result = (new AkauntingDatabaseBundleConverter())->convert($extraction, 'synthetic-alpha');
+            return $result['report']['cashRelationships']['synthetic-alpha:1']['reconciliations'];
+        };
+        // 31 members + the account reference fit the 32 references of the neutral record; 32 do not.
+        $this->assertSame(['verified' => 1], $count(31));
+        $this->assertSame(['unverified' => 1], $count(32));
+    }
+
     public function testDocumentationListsEveryReadTableAndGrant(): void {
         $docs = (string)file_get_contents(__DIR__ . '/../../../../../docs/DATABASE-IMPORT.md');
         $this->assertNotSame('', $docs);

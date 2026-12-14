@@ -81,6 +81,7 @@ final class CashRelationshipExtractor {
         $linked = 0;
         $dangling = 0;
         $quarantinedCount = 0;
+        $shapeUnsupported = 0;
         $byDocument = [];
         foreach ($tx as $id => $row) {
             if (!in_array($row['type'] ?? null, ['income', 'expense'], true) || ($row['deleted_at'] ?? null) !== null
@@ -89,6 +90,12 @@ final class CashRelationshipExtractor {
             }
             if (isset($quarantined[(string)$id])) {
                 ++$quarantinedCount;
+                continue;
+            }
+            // Same shape rule as the converter: a split or child row is never an ordinary payment.
+            if (!in_array($row['parent_id'] ?? null, [null, '', '0'], true)
+                || !in_array($row['split_id'] ?? null, [null, '', '0'], true)) {
+                ++$shapeUnsupported;
                 continue;
             }
             $doc = (string)($row['document_id'] ?? '');
@@ -106,7 +113,7 @@ final class CashRelationshipExtractor {
 
         return ['transfers' => $transfers, 'reconciliations' => $reconciliations,
             'payments' => ['standalone' => $standalone, 'documentLinked' => $linked, 'danglingDocument' => $dangling,
-                'quarantinedTransferEvidence' => $quarantinedCount,
+                'quarantinedTransferEvidence' => $quarantinedCount, 'splitOrChild' => $shapeUnsupported,
                 'documentsWithMultiplePayments' => array_map('strval', $multiple)],
             'transferLegs' => array_map('strval', array_keys($transferLegs)),
             'quarantinedLegs' => array_map('strval', array_keys($quarantined)),
@@ -225,10 +232,19 @@ final class CashRelationshipExtractor {
             }
             $start = $row['started_at'] ?? null;
             $end = $row['ended_at'] ?? null;
-            $pattern = '/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/D';
+            // DATETIME(6)/TIMESTAMP(6) are qualified, so up to six fractional digits are valid; compare them
+            // padded to microseconds. No time zone is required or assumed for a DATETIME.
+            $pattern = '/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$/D';
+            $micro = static fn(string $v): string => str_contains($v, '.')
+                ? str_pad($v, 26, '0') : $v . '.000000';
             if (!is_string($start) || !is_string($end) || preg_match($pattern, $start) !== 1
-                || preg_match($pattern, $end) !== 1 || $end < $start) {
+                || preg_match($pattern, $end) !== 1 || $micro($end) < $micro($start)) {
                 $reasons[] = 'period_invalid';
+            }
+            // The neutral record carries the account reference plus at most 31 member references.
+            $overLimit = count($members) > self::MAX_MEMBERS - 1;
+            if ($overLimit) {
+                $reasons[] = 'membership_references_over_limit';
             }
             foreach ($members as $member) {
                 $leg = $tx[$member] ?? null;
@@ -258,7 +274,8 @@ final class CashRelationshipExtractor {
             $result[$id] = ['status' => 'unverified', 'reasons' => array_values(array_unique($reasons)),
                 'members' => $members, 'closed' => ($row['reconciled'] ?? null) === '1',
                 'member_count' => count($members),
-                'members_sha256' => hash('sha256', implode(',', $sorted))];
+                'members_sha256' => hash('sha256', implode(',', $sorted))]
+                + ($overLimit ? ['unresolved_dependency' => 'neutral_reference_limit'] : []);
         }
         foreach ($result as $id => &$item) {
             foreach ($item['members'] as $member) {
