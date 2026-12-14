@@ -374,17 +374,32 @@ final class CashRelationshipExtractor {
                 return [[], ['membership_format_unrecognized'], []];
             }
             $members = [];
+            $malformed = false;
             foreach ($decoded as $value) {
                 $id = is_int($value) ? (string)$value : $value;
                 if (!is_string($id) || preg_match('/^[1-9][0-9]{0,19}$/D', $id) !== 1 || isset($members[$id])) {
-                    return [[], ['membership_format_unrecognized'], []];
+                    // A repeated or unusable element makes the list unverifiable, but every individually
+                    // identifiable positive id stays a (deduplicated) claim so a competing reconciliation
+                    // on the same account is still seen as contested. Nothing is inferred from the bad element.
+                    $malformed = true;
+                    if (is_string($id) && preg_match('/^[1-9][0-9]{0,19}$/D', $id) === 1) {
+                        $members[$id] = true;
+                    }
+                    continue;
                 }
                 $members[$id] = true;
             }
             $ids = array_map('strval', array_keys($members));
+            $reasons = [];
+            if ($malformed) {
+                $reasons[] = 'membership_format_unrecognized';
+            }
             // An oversized list is still returned so competing reconciliations can see its claims, but it is
             // never verified: the neutral record cannot carry more than MAX_MEMBERS references.
-            return [$ids, count($ids) > self::MAX_MEMBERS ? ['membership_too_large'] : [], []];
+            if (count($ids) > self::MAX_MEMBERS) {
+                $reasons[] = 'membership_too_large';
+            }
+            return [$ids, $reasons, []];
         }
         if (!$decoded instanceof \stdClass) {
             return [[], ['membership_format_unrecognized'], []];

@@ -372,12 +372,33 @@ final class CashRelationshipExtractorTest extends TestCase {
 
     public function testEscapedDuplicateSelectionKeyIsRejectedButSingleKeyStaysValid(): void {
         $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5')], 'reconciliations' => [
-            self::reconRow('1', '{"income_10":false,"income_10":"1"}'),
+            // The first key is the escaped spelling of income_10 (a JSON unicode escape for "o").
+            self::reconRow('1', '{"inc\\u006fme_10":false,"income_10":"1"}'),
             self::reconRow('2', '{"income_10":"1"}')]];
         $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
         $this->assertContains('membership_duplicate_key', $r['1']['reasons']);
         $this->assertSame('unverified', $r['1']['status']);
         $this->assertSame('verified', $r['2']['status']);
+    }
+
+    public function testDuplicateIdListStillClaimsItsMembersAgainstCompetitors(): void {
+        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5')], 'reconciliations' => [
+            self::reconRow('1', '[10,10]'), self::reconRow('2', '[10]')]];
+        $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+        $this->assertContains('membership_format_unrecognized', $r['1']['reasons']);
+        $this->assertSame('unverified', $r['1']['status']);
+        $this->assertContains('member_in_multiple_reconciliations', $r['1']['reasons']);
+        $this->assertSame('unverified', $r['2']['status']);
+        $this->assertContains('member_in_multiple_reconciliations', $r['2']['reasons']);
+    }
+
+    public function testListWithUnusableElementKeepsValidIdsAsClaims(): void {
+        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5')], 'reconciliations' => [
+            self::reconRow('1', '[10,"x"]'), self::reconRow('2', '[10]')]];
+        $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+        $this->assertSame('unverified', $r['1']['status']);
+        $this->assertSame('unverified', $r['2']['status']);
+        $this->assertContains('member_in_multiple_reconciliations', $r['2']['reasons']);
     }
 
     public function testOmittedMembershipMakesCompetingReconciliationOnSameAccountUnverified(): void {
