@@ -350,7 +350,9 @@ final class CashRelationshipExtractor {
      * - a JSON object whose keys are `income_<id>` / `expense_<id>` (source 3.3.3 selection map). The VALUE is only
      *   selection evidence: a non-empty string other than the literal `false`, or boolean true, selects the key;
      *   an empty string, null, boolean false or the literal `false` leaves it unselected. Any other value type
-     *   (numbers, arrays, `0`) is ambiguous and rejects the whole field. Values are never read as identifiers.
+     *   (numbers, arrays, `0`) is ambiguous: the field is never verified, but each identifiable key stays a claim so
+     *   competing reconciliations are contested. With repeated keys every recognizable key is retained as a claim.
+     *   Values are never read as identifiers.
      *
      * @return array{0:list<string>,1:list<string>,2:array<string,string>} members, reasons, direction by member
      */
@@ -408,36 +410,44 @@ final class CashRelationshipExtractor {
         if ($data === []) {
             return [[], ['membership_format_unrecognized'], []];
         }
+        // PHP keeps the last of repeated keys. Every JSON string followed by a colon is a key, whatever its
+        // escaping (`income_10` and `income_10` are the same key); more of them than decoded keys is a duplicate.
+        // An earlier repeated value may have selected a key the final value hides, so every recognizable key is
+        // then retained as a claim, even when its final value is false.
+        $duplicate = self::keyCount($text) !== count($data);
+        $reasons = [];
+        if ($duplicate) {
+            $reasons[] = 'membership_duplicate_key';
+        }
         $members = [];
         $direction = [];
         foreach ($data as $key => $value) {
             if (preg_match('/^(income|expense)_([1-9][0-9]{0,19})$/D', (string)$key, $m) !== 1) {
-                return [[], ['membership_format_unrecognized'], []];
-            }
-            if ($value === null || $value === false || $value === '' || $value === 'false') {
+                // Unrecognizable key: the field is unverifiable, but identifiable keys remain claims.
+                $reasons[] = 'membership_format_unrecognized';
                 continue;
             }
-            if ($value !== true && !is_string($value)) {
-                return [[], ['membership_format_unrecognized'], []];
+            $unselected = $value === null || $value === false || $value === '' || $value === 'false';
+            if ($unselected && !$duplicate) {
+                continue;
             }
-            if ($value === '0') {
-                return [[], ['membership_format_unrecognized'], []];
+            if (!$unselected && ($value === '0' || ($value !== true && !is_string($value)))) {
+                // Ambiguous selection evidence is a possible claim, never verified membership.
+                $reasons[] = 'membership_format_unrecognized';
             }
             if (isset($direction[$m[2]])) {
-                return [[], ['membership_contradictory_direction'], []];
+                if ($direction[$m[2]] !== $m[1]) {
+                    $reasons[] = 'membership_contradictory_direction';
+                }
+                continue;
             }
             $direction[$m[2]] = $m[1];
             $members[] = $m[2];
         }
-        // PHP keeps the last of repeated keys. Every JSON string followed by a colon is a key, whatever its
-        // escaping (`income_10` and `income_10` are the same key); more of them than decoded keys is a duplicate.
-        if (self::keyCount($text) !== count($data)) {
-            return [[], ['membership_duplicate_key'], []];
-        }
-        if ($members === []) {
+        if ($members === [] && $reasons === []) {
             return [[], ['membership_none_selected'], []];
         }
-        return [$members, [], $direction];
+        return [$members, array_values(array_unique($reasons)), $direction];
     }
 
     /**

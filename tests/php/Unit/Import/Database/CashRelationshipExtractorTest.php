@@ -371,13 +371,52 @@ final class CashRelationshipExtractorTest extends TestCase {
     }
 
     public function testEscapedDuplicateSelectionKeyIsRejectedButSingleKeyStaysValid(): void {
-        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5')], 'reconciliations' => [
+        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5'),
+            self::tx('20', 'income', '2', 'EUR', '5', ['account_id' => '2'])], 'reconciliations' => [
             // The first key is the escaped spelling of income_10 (a JSON unicode escape for "o").
             self::reconRow('1', '{"inc\\u006fme_10":false,"income_10":"1"}'),
-            self::reconRow('2', '{"income_10":"1"}')]];
+            // A competitor on the same account contests the duplicate-key claim; both stay unverified.
+            self::reconRow('2', '{"income_10":"1"}'),
+            // Isolated positive control on another account.
+            self::reconRow('3', '{"income_20":"1"}', '2')]];
         $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
         $this->assertContains('membership_duplicate_key', $r['1']['reasons']);
         $this->assertSame('unverified', $r['1']['status']);
+        $this->assertSame('unverified', $r['2']['status']);
+        $this->assertContains('member_in_multiple_reconciliations', $r['2']['reasons']);
+        $this->assertSame('verified', $r['3']['status']);
+    }
+
+    public function testRejectedSelectionObjectsStillClaimTheirIdentifiableKeys(): void {
+        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5'),
+            self::tx('11', 'income', '1', 'USD', '5'),
+            self::tx('20', 'income', '2', 'EUR', '5', ['account_id' => '2'])]];
+        $cases = [
+            'ambiguous number' => '{"income_10":"1","income_11":7}',
+            'string zero' => '{"income_10":"0"}',
+            'numeric zero' => '{"income_10":0}',
+            'contradictory direction' => '{"income_10":"1","expense_10":"1"}',
+            'duplicate final false' => '{"income_10":"1","income_10":false}',
+            'ambiguous same key' => '{"income_10":"1","income_10":7}',
+        ];
+        foreach ($cases as $label => $json) {
+            $t['reconciliations'] = [self::reconRow('1', $json), self::reconRow('2', '[10]'),
+                self::reconRow('3', '{"income_20":"1"}', '2')];
+            $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+            $this->assertSame('unverified', $r['1']['status'], $label);
+            $this->assertSame('unverified', $r['2']['status'], $label);
+            $this->assertContains('member_in_multiple_reconciliations', $r['2']['reasons'], $label);
+            $this->assertSame('verified', $r['3']['status'], $label);
+        }
+    }
+
+    public function testUnselectedNonDuplicateKeysStayExcludedAndDisjointAccountsVerify(): void {
+        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5'),
+            self::tx('11', 'income', '1', 'USD', '5')], 'reconciliations' => [
+            self::reconRow('1', '{"income_10":"1","income_11":false}'), self::reconRow('2', '[11]')]];
+        $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+        $this->assertSame(['10'], $r['1']['members']);
+        $this->assertSame('verified', $r['1']['status']);
         $this->assertSame('verified', $r['2']['status']);
     }
 
