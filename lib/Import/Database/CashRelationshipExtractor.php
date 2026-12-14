@@ -232,7 +232,7 @@ final class CashRelationshipExtractor {
             $accountOf[$id] = $account;
             if (($row['deleted_at'] ?? null) === null && in_array('membership_omitted', $reasons, true)) {
                 // Hidden membership may select any transaction: it cannot be excluded from other claims.
-                $hidden[$account][$id] = ($row['reconciled'] ?? null) === '1';
+                $hidden[$account][$id] = true;
             }
             if (!isset($accounts[$account])) {
                 $reasons[] = 'account_unresolved';
@@ -285,7 +285,8 @@ final class CashRelationshipExtractor {
                 }
             }
             $sorted = $members;
-            sort($sorted, SORT_NUMERIC);
+            // Exact decimal-string order (ids have no leading zeros): shorter is smaller, then lexicographic.
+            usort($sorted, static fn(string $a, string $b): int => strlen($a) <=> strlen($b) ?: strcmp($a, $b));
             $result[$id] = ['status' => 'unverified', 'reasons' => array_values(array_unique($reasons)),
                 'members' => $members, 'closed' => ($row['reconciled'] ?? null) === '1',
                 'member_count' => count($members),
@@ -293,10 +294,9 @@ final class CashRelationshipExtractor {
                 + ($overLimit ? ['unresolved_dependency' => 'neutral_reference_limit'] : []);
         }
         foreach ($result as $id => &$item) {
-            foreach ($hidden[$accountOf[$id] ?? ''] ?? [] as $other => $otherClosed) {
-                // A closed reconciliation whose members are each flagged reconciled stands on that evidence
-                // (member_not_marked_reconciled); only a hidden CLOSED one could contest it.
-                if ((string)$other !== (string)$id && (!$item['closed'] || $otherClosed)) {
+            foreach ($hidden[$accountOf[$id] ?? ''] ?? [] as $other => $unused) {
+                // Open or closed, a live reconciliation with hidden membership may select the same transactions.
+                if ((string)$other !== (string)$id) {
                     $item['reasons'][] = 'competing_membership_unavailable';
                     break;
                 }
@@ -365,7 +365,10 @@ final class CashRelationshipExtractor {
             $text = substr($text, strlen(DatabaseSchema::LITERAL_MARKER));
         }
         // Decoded as objects so a JSON array and a JSON object with numeric keys (`{"0":10}`) stay distinguishable.
-        $decoded = json_decode($text, false, 8);
+        // Wide (BIGINT) ids in a list stay exact decimal strings; object values keep the default decoding so a
+        // large number there is still ambiguous (float) and rejected.
+        $flags = str_starts_with(ltrim($text), '[') ? JSON_BIGINT_AS_STRING : 0;
+        $decoded = json_decode($text, false, 8, $flags);
         if (is_array($decoded)) {
             if ($decoded === []) {
                 return [[], ['membership_format_unrecognized'], []];
@@ -373,7 +376,7 @@ final class CashRelationshipExtractor {
             $members = [];
             foreach ($decoded as $value) {
                 $id = is_int($value) ? (string)$value : $value;
-                if (!is_string($id) || preg_match('/^[1-9][0-9]{0,9}$/D', $id) !== 1 || isset($members[$id])) {
+                if (!is_string($id) || preg_match('/^[1-9][0-9]{0,19}$/D', $id) !== 1 || isset($members[$id])) {
                     return [[], ['membership_format_unrecognized'], []];
                 }
                 $members[$id] = true;
@@ -393,7 +396,7 @@ final class CashRelationshipExtractor {
         $members = [];
         $direction = [];
         foreach ($data as $key => $value) {
-            if (preg_match('/^(income|expense)_([1-9][0-9]{0,9})$/D', (string)$key, $m) !== 1) {
+            if (preg_match('/^(income|expense)_([1-9][0-9]{0,19})$/D', (string)$key, $m) !== 1) {
                 return [[], ['membership_format_unrecognized'], []];
             }
             if ($value === null || $value === false || $value === '' || $value === 'false') {

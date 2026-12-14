@@ -237,7 +237,7 @@ final class CashRelationshipExtractorTest extends TestCase {
                     'ended_at' => '2026-01-01 00:00:00', 'transactions' => '[999]', 'reconciled' => '0']),
                 self::row('reconciliations', ['id' => '5', 'account_id' => '1', 'started_at' => '2026-01-01 00:00:00',
                     'ended_at' => '2026-01-31 00:00:00', 'transactions' => null, 'reconciled' => '0']),
-                self::row('reconciliations', ['id' => '6', 'account_id' => '1', 'started_at' => '2026-01-01 00:00:00',
+                self::row('reconciliations', ['id' => '6', 'account_id' => '2', 'started_at' => '2026-01-01 00:00:00',
                     'ended_at' => '2026-01-31 00:00:00',
                     'transactions' => DatabaseSchema::OMITTED_MARKER . '9000:' . str_repeat('a', 64), 'reconciled' => '0'])]];
         $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
@@ -372,6 +372,35 @@ final class CashRelationshipExtractorTest extends TestCase {
         $this->assertSame('unverified', $r['2']['status']);
         $this->assertContains('competing_membership_unavailable', $r['2']['reasons']);
         $this->assertSame('verified', $r['3']['status']);
+    }
+
+    public function testHiddenOpenMembershipContestsClosedReconciliationOnlyOnSameAccount(): void {
+        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5', ['reconciled' => '1'])],
+            'reconciliations' => [
+                self::reconRow('1', '[10]') ,
+                self::reconRow('2', DatabaseSchema::OMITTED_MARKER . '9000:' . str_repeat('a', 64)),
+                self::reconRow('3', DatabaseSchema::OMITTED_MARKER . '9000:' . str_repeat('b', 64), '2')]];
+        $t['reconciliations'][0]['reconciled'] = '1';
+        $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+        $this->assertSame('unverified', $r['1']['status']);
+        $this->assertContains('competing_membership_unavailable', $r['1']['reasons']);
+        // Without a same-account hidden claim the closed reconciliation verifies.
+        unset($t['reconciliations'][1]);
+        $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+        $this->assertSame('verified', $r['1']['status']);
+    }
+
+    public function testWideBigintIdsAreExactMembersAndStillClaimed(): void {
+        $t = self::base() + ['transactions' => [self::tx('10000000000', 'income', '1', 'USD', '5'),
+            self::tx('11', 'income', '1', 'USD', '5')], 'reconciliations' => [
+            self::reconRow('1', '[10000000000,11]'), self::reconRow('2', '[11]'),
+            self::reconRow('3', '{"income_10000000000":"1"}')]];
+        $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+        $this->assertEqualsCanonicalizing(['10000000000', '11'], $r['1']['members']);
+        $this->assertSame(['10000000000'], $r['3']['members']);
+        $this->assertContains('member_in_multiple_reconciliations', $r['1']['reasons']);
+        $this->assertContains('member_in_multiple_reconciliations', $r['2']['reasons']);
+        $this->assertContains('member_in_multiple_reconciliations', $r['3']['reasons']);
     }
 
     public function testImpossibleCalendarPeriodIsRejected(): void {
