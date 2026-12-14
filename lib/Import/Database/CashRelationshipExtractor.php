@@ -32,7 +32,8 @@ final class CashRelationshipExtractor {
     /**
      * @param array<string,list<array<string,?string>>> $tables Rows of one company, keyed by table name.
      * @return array{transfers:array<string,array<string,mixed>>,reconciliations:array<string,array<string,mixed>>,
-     *     payments:array<string,mixed>,accounts:array<string,array<string,mixed>>}
+     *     payments:array<string,mixed>,transferLegs:list<string>,quarantinedLegs:list<string>,
+     *     accounts:array<string,array<string,mixed>>}
      */
     public static function analyze(array $tables): array {
         $tx = [];
@@ -321,8 +322,19 @@ final class CashRelationshipExtractor {
     private static function keyCount(string $text): int {
         $length = strlen($text);
         $count = 0;
+        $depth = 0;
         $i = 0;
         while ($i < $length) {
+            if ($text[$i] === '{' || $text[$i] === '[') {
+                ++$depth;
+                ++$i;
+                continue;
+            }
+            if ($text[$i] === '}' || $text[$i] === ']') {
+                --$depth;
+                ++$i;
+                continue;
+            }
             if ($text[$i] !== '"') {
                 ++$i;
                 continue;
@@ -337,7 +349,9 @@ final class CashRelationshipExtractor {
                 ++$i;
             }
             if ($i < $length && $text[$i] === ':') {
-                ++$count;
+                if ($depth === 1) {
+                    ++$count;
+                }
                 ++$i;
             }
         }

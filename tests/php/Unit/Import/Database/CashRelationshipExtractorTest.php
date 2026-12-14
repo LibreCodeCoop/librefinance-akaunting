@@ -420,6 +420,16 @@ final class CashRelationshipExtractorTest extends TestCase {
         $this->assertSame('verified', $r['2']['status']);
     }
 
+    public function testNestedValuesDoNotCountAsTopLevelDuplicateKeys(): void {
+        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5'),
+            self::tx('11', 'income', '1', 'USD', '5')], 'reconciliations' => [
+            self::reconRow('1', '{"income_10":false,"income_11":{"x":1}}'), self::reconRow('2', '[10]')]];
+        $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+        $this->assertSame('unverified', $r['1']['status']);
+        $this->assertSame('verified', $r['2']['status']);
+        $this->assertNotContains('member_in_multiple_reconciliations', $r['2']['reasons']);
+    }
+
     public function testDuplicateIdListStillClaimsItsMembersAgainstCompetitors(): void {
         $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5')], 'reconciliations' => [
             self::reconRow('1', '[10,10]'), self::reconRow('2', '[10]')]];
