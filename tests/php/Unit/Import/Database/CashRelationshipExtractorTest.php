@@ -345,4 +345,65 @@ final class CashRelationshipExtractorTest extends TestCase {
         $this->assertFalse($recon['fields']['relationship']['authoritative']);
         $this->assertSame(['verified' => 1, 'unverified' => 1], $a['report']['cashRelationships']['synthetic-alpha:1']['transfers']);
     }
+
+    private static function reconRow(string $id, string $transactions, string $account = '1'): array {
+        return self::row('reconciliations', ['id' => $id, 'account_id' => $account,
+            'started_at' => '2026-01-01 00:00:00', 'ended_at' => '2026-01-31 00:00:00',
+            'transactions' => $transactions, 'reconciled' => '0']);
+    }
+
+    public function testEscapedDuplicateSelectionKeyIsRejectedButSingleKeyStaysValid(): void {
+        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5')], 'reconciliations' => [
+            self::reconRow('1', '{"income_10":false,"income_10":"1"}'),
+            self::reconRow('2', '{"income_10":"1"}')]];
+        $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+        $this->assertContains('membership_duplicate_key', $r['1']['reasons']);
+        $this->assertSame('unverified', $r['1']['status']);
+        $this->assertSame('verified', $r['2']['status']);
+    }
+
+    public function testOversizedListStillClaimsMembersAndNeverVerifies(): void {
+        $ids = range(1, 33);
+        $transactions = [];
+        foreach ($ids as $i) {
+            $transactions[] = self::tx((string)$i, 'income', '1', 'USD', '1');
+        }
+        $t = self::base() + ['transactions' => $transactions, 'reconciliations' => [
+            self::reconRow('1', json_encode($ids)), self::reconRow('2', '[10]')]];
+        $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+        $this->assertContains('membership_too_large', $r['1']['reasons']);
+        $this->assertSame('unverified', $r['1']['status']);
+        $this->assertContains('member_in_multiple_reconciliations', $r['2']['reasons']);
+        $this->assertSame('unverified', $r['2']['status']);
+    }
+
+    public function testNumericKeyObjectIsNotAnIdList(): void {
+        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5')], 'reconciliations' => [
+            self::reconRow('1', '{"0":10}'), self::reconRow('2', '[10]')]];
+        $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+        $this->assertContains('membership_format_unrecognized', $r['1']['reasons']);
+        $this->assertSame([], $r['1']['members']);
+        $this->assertSame('verified', $r['2']['status']);
+    }
+
+    public function testMissingCurrencyEvidenceIsExcludedFromAccountTotals(): void {
+        $t = ['accounts' => [self::row('accounts', ['id' => '1', 'currency_code' => null]),
+            self::row('accounts', ['id' => '2', 'currency_code' => 'USD'])],
+            'transactions' => [self::tx('1', 'income', '1', 'USD', '10', ['currency_code' => null]), self::tx('2', 'income', '2', 'USD', '10')]];
+        $a = CashRelationshipExtractor::analyze(self::tables($t))['accounts'];
+        $this->assertFalse($a['1']['complete']);
+        $this->assertSame('0', $a['1']['income']);
+        $this->assertSame(1, $a['1']['excluded']);
+        $this->assertTrue($a['2']['complete']);
+        $this->assertSame('100000', $a['2']['income']);
+    }
+
+    public function testDocumentationListsEveryReadTableAndGrant(): void {
+        $docs = (string)file_get_contents(__DIR__ . '/../../../../../docs/DATABASE-IMPORT.md');
+        $this->assertNotSame('', $docs);
+        foreach (array_keys(DatabaseSchema::tables()) as $table) {
+            $this->assertStringContainsString('`' . $table . '`', $docs, $table);
+        }
+        $this->assertStringContainsString('`companies`', $docs);
+    }
 }

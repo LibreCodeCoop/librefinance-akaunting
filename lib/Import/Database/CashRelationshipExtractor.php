@@ -294,53 +294,62 @@ final class CashRelationshipExtractor {
         if (str_starts_with($text, DatabaseSchema::LITERAL_MARKER)) {
             $text = substr($text, strlen(DatabaseSchema::LITERAL_MARKER));
         }
-        $data = json_decode($text, true, 8);
-        if (!is_array($data) || $data === []) {
-            return [[], ['membership_format_unrecognized'], []];
-        }
-        if (!array_is_list($data)) {
-            $members = [];
-            $direction = [];
-            foreach ($data as $key => $value) {
-                if (preg_match('/^(income|expense)_([1-9][0-9]{0,9})$/D', (string)$key, $m) !== 1) {
-                    return [[], ['membership_format_unrecognized'], []];
-                }
-                if ($value === null || $value === false || $value === '' || $value === 'false') {
-                    continue;
-                }
-                if ($value !== true && !is_string($value)) {
-                    return [[], ['membership_format_unrecognized'], []];
-                }
-                if ($value === '0') {
-                    return [[], ['membership_format_unrecognized'], []];
-                }
-                if (isset($direction[$m[2]])) {
-                    return [[], ['membership_contradictory_direction'], []];
-                }
-                $direction[$m[2]] = $m[1];
-                $members[] = $m[2];
-            }
-            // PHP keeps the last of repeated keys; more key spellings in the text than decoded keys is a duplicate.
-            if (preg_match_all('/"(?:income|expense)_[0-9]+"\s*:/', $text) !== count($data)) {
-                return [[], ['membership_duplicate_key'], []];
-            }
-            if ($members === []) {
-                return [[], ['membership_none_selected'], []];
-            }
-            return [$members, [], $direction];
-        }
-        if (count($data) > self::MAX_MEMBERS) {
-            return [[], ['membership_too_large'], []];
-        }
-        $members = [];
-        foreach ($data as $value) {
-            $text = is_int($value) ? (string)$value : $value;
-            if (!is_string($text) || preg_match('/^[1-9][0-9]{0,9}$/D', $text) !== 1 || isset($members[$text])) {
+        // Decoded as objects so a JSON array and a JSON object with numeric keys (`{"0":10}`) stay distinguishable.
+        $decoded = json_decode($text, false, 8);
+        if (is_array($decoded)) {
+            if ($decoded === []) {
                 return [[], ['membership_format_unrecognized'], []];
             }
-            $members[$text] = true;
+            $members = [];
+            foreach ($decoded as $value) {
+                $id = is_int($value) ? (string)$value : $value;
+                if (!is_string($id) || preg_match('/^[1-9][0-9]{0,9}$/D', $id) !== 1 || isset($members[$id])) {
+                    return [[], ['membership_format_unrecognized'], []];
+                }
+                $members[$id] = true;
+            }
+            $ids = array_map('strval', array_keys($members));
+            // An oversized list is still returned so competing reconciliations can see its claims, but it is
+            // never verified: the neutral record cannot carry more than MAX_MEMBERS references.
+            return [$ids, count($ids) > self::MAX_MEMBERS ? ['membership_too_large'] : [], []];
         }
-        return [array_map('strval', array_keys($members)), [], []];
+        if (!$decoded instanceof \stdClass) {
+            return [[], ['membership_format_unrecognized'], []];
+        }
+        $data = get_object_vars($decoded);
+        if ($data === []) {
+            return [[], ['membership_format_unrecognized'], []];
+        }
+        $members = [];
+        $direction = [];
+        foreach ($data as $key => $value) {
+            if (preg_match('/^(income|expense)_([1-9][0-9]{0,9})$/D', (string)$key, $m) !== 1) {
+                return [[], ['membership_format_unrecognized'], []];
+            }
+            if ($value === null || $value === false || $value === '' || $value === 'false') {
+                continue;
+            }
+            if ($value !== true && !is_string($value)) {
+                return [[], ['membership_format_unrecognized'], []];
+            }
+            if ($value === '0') {
+                return [[], ['membership_format_unrecognized'], []];
+            }
+            if (isset($direction[$m[2]])) {
+                return [[], ['membership_contradictory_direction'], []];
+            }
+            $direction[$m[2]] = $m[1];
+            $members[] = $m[2];
+        }
+        // PHP keeps the last of repeated keys. Every JSON string followed by a colon is a key, whatever its
+        // escaping (`income_10` and `income_10` are the same key); more of them than decoded keys is a duplicate.
+        if (preg_match_all('/"(?:[^"\\\\]|\\\\.)*"\s*:/s', $text) !== count($data)) {
+            return [[], ['membership_duplicate_key'], []];
+        }
+        if ($members === []) {
+            return [[], ['membership_none_selected'], []];
+        }
+        return [$members, [], $direction];
     }
 
     /**
@@ -378,7 +387,9 @@ final class CashRelationshipExtractor {
             }
             $minor = self::minor($row['amount'] ?? null);
             if (!in_array($type, ['income', 'expense'], true) || $minor === null
-                || ($row['currency_code'] ?? null) !== $out[$account]['currency']
+                || !is_string($row['currency_code'] ?? null)
+                || preg_match('/^[A-Z]{3}$/D', $row['currency_code']) !== 1
+                || $row['currency_code'] !== $out[$account]['currency']
                 || !in_array($row['parent_id'] ?? null, [null, '', '0'], true)
                 || !in_array($row['split_id'] ?? null, [null, '', '0'], true)) {
                 ++$out[$account]['excluded'];

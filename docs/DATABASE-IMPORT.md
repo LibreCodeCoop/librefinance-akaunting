@@ -70,7 +70,9 @@ remove connection. All routes are administrator-only and require the CSRF reques
 
 Only explicit columns, always filtered by `company_id` (companies: by `id`), with keyset paging on the primary
 key (100 rows per page), of: `accounts`, `categories`, `items`, `contacts`, `documents`, `document_items`,
-`transactions`, `taxes`, `document_totals`, `document_item_taxes`. Every value is read as text (`CAST(col AS CHAR)`).
+`transactions`, `taxes`, `document_totals`, `document_item_taxes`, `transfers`, `reconciliations`. A reader
+with table-level grants must therefore hold SELECT on all of these tables and on `companies`; without any one of
+them qualification fails closed (`database_schema_mismatch`). Every value is read as text (`CAST(col AS CHAR)`).
 
 Mapping to neutral resources: `accounts`, `categories`, `items`, `contacts`, `bills`/`bill_lines` (documents of
 type `bill`), `invoices`/`invoice_lines` (type `invoice`), `other_documents`/`other_document_lines` (any other
