@@ -220,6 +220,8 @@ final class CashRelationshipExtractor {
     private static function reconciliations(array $rows, array $tx, array $accounts): array {
         $result = [];
         $claims = [];
+        $hidden = [];
+        $accountOf = [];
         foreach ($rows as $row) {
             $id = (string)$row['id'];
             [$members, $reasons, $direction] = self::members($row['transactions'] ?? null);
@@ -227,6 +229,11 @@ final class CashRelationshipExtractor {
                 $reasons[] = 'reconciliation_deleted';
             }
             $account = (string)($row['account_id'] ?? '');
+            $accountOf[$id] = $account;
+            if (($row['deleted_at'] ?? null) === null && in_array('membership_omitted', $reasons, true)) {
+                // Hidden membership may select any transaction: it cannot be excluded from other claims.
+                $hidden[$account][$id] = ($row['reconciled'] ?? null) === '1';
+            }
             if (!isset($accounts[$account])) {
                 $reasons[] = 'account_unresolved';
             }
@@ -237,8 +244,16 @@ final class CashRelationshipExtractor {
             $pattern = '/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$/D';
             $micro = static fn(string $v): string => str_contains($v, '.')
                 ? str_pad($v, 26, '0') : $v . '.000000';
+            $real = static function (string $v): bool {
+                // Pattern already matched: the date part must also be a real calendar date (year >= 1).
+                return (int)substr($v, 0, 4) >= 1
+                    && checkdate((int)substr($v, 5, 2), (int)substr($v, 8, 2), (int)substr($v, 0, 4))
+                    && (int)substr($v, 11, 2) <= 23 && (int)substr($v, 14, 2) <= 59
+                    && (int)substr($v, 17, 2) <= 59;
+            };
             if (!is_string($start) || !is_string($end) || preg_match($pattern, $start) !== 1
-                || preg_match($pattern, $end) !== 1 || $micro($end) < $micro($start)) {
+                || preg_match($pattern, $end) !== 1 || !$real($start) || !$real($end)
+                || $micro($end) < $micro($start)) {
                 $reasons[] = 'period_invalid';
             }
             // The neutral record carries the account reference plus at most 31 member references.
@@ -278,6 +293,14 @@ final class CashRelationshipExtractor {
                 + ($overLimit ? ['unresolved_dependency' => 'neutral_reference_limit'] : []);
         }
         foreach ($result as $id => &$item) {
+            foreach ($hidden[$accountOf[$id] ?? ''] ?? [] as $other => $otherClosed) {
+                // A closed reconciliation whose members are each flagged reconciled stands on that evidence
+                // (member_not_marked_reconciled); only a hidden CLOSED one could contest it.
+                if ((string)$other !== (string)$id && (!$item['closed'] || $otherClosed)) {
+                    $item['reasons'][] = 'competing_membership_unavailable';
+                    break;
+                }
+            }
             foreach ($item['members'] as $member) {
                 if (count($claims[$member] ?? []) > 1) {
                     $item['reasons'][] = 'member_in_multiple_reconciliations';
@@ -289,6 +312,36 @@ final class CashRelationshipExtractor {
         }
         unset($item);
         return $result;
+    }
+
+    /**
+     * Counts JSON strings that are object keys (followed by optional whitespace and a colon) in one linear pass.
+     * Escapes are skipped, so escaped spellings of one key are each counted; no backtracking is involved.
+     */
+    private static function keyCount(string $text): int {
+        $length = strlen($text);
+        $count = 0;
+        $i = 0;
+        while ($i < $length) {
+            if ($text[$i] !== '"') {
+                ++$i;
+                continue;
+            }
+            for (++$i; $i < $length && $text[$i] !== '"'; ++$i) {
+                if ($text[$i] === '\\') {
+                    ++$i;
+                }
+            }
+            ++$i;
+            while ($i < $length && ctype_space($text[$i])) {
+                ++$i;
+            }
+            if ($i < $length && $text[$i] === ':') {
+                ++$count;
+                ++$i;
+            }
+        }
+        return $count;
     }
 
     /**
@@ -360,7 +413,7 @@ final class CashRelationshipExtractor {
         }
         // PHP keeps the last of repeated keys. Every JSON string followed by a colon is a key, whatever its
         // escaping (`income_10` and `income_10` are the same key); more of them than decoded keys is a duplicate.
-        if (preg_match_all('/"(?:[^"\\\\]|\\\\.)*"\s*:/s', $text) !== count($data)) {
+        if (self::keyCount($text) !== count($data)) {
             return [[], ['membership_duplicate_key'], []];
         }
         if ($members === []) {

@@ -362,6 +362,41 @@ final class CashRelationshipExtractorTest extends TestCase {
         $this->assertSame('verified', $r['2']['status']);
     }
 
+    public function testOmittedMembershipMakesCompetingReconciliationOnSameAccountUnverified(): void {
+        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5'),
+            self::tx('20', 'income', '2', 'EUR', '5', ['account_id' => '2'])], 'reconciliations' => [
+            self::reconRow('1', DatabaseSchema::OMITTED_MARKER), self::reconRow('2', '[10]'),
+            self::reconRow('3', '[20]', '2')]];
+        $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+        $this->assertContains('membership_omitted', $r['1']['reasons']);
+        $this->assertSame('unverified', $r['2']['status']);
+        $this->assertContains('competing_membership_unavailable', $r['2']['reasons']);
+        $this->assertSame('verified', $r['3']['status']);
+    }
+
+    public function testImpossibleCalendarPeriodIsRejected(): void {
+        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5')]];
+        foreach (['0000-00-00 00:00:00', '2026-13-01 00:00:00', '0000-00-00 00:00:00.123456',
+            '2026-02-30 00:00:00.5'] as $start) {
+            $row = self::reconRow('1', '[10]');
+            $row['started_at'] = $start;
+            $row['ended_at'] = '2027-01-31 00:00:00';
+            $t['reconciliations'] = [$row];
+            $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations']['1'];
+            $this->assertSame('unverified', $r['status'], $start);
+            $this->assertContains('period_invalid', $r['reasons'], $start);
+        }
+    }
+
+    public function testEscapedQuoteHeavyMembershipIsScannedInLinearTime(): void {
+        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5')]];
+        $t['reconciliations'] = [self::reconRow('1', '{"income_10":"' . str_repeat('\\"', 1990) . '"}')];
+        $started = microtime(true);
+        $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations']['1'];
+        $this->assertLessThan(1.0, microtime(true) - $started);
+        $this->assertNotContains('membership_duplicate_key', $r['reasons']);
+    }
+
     public function testOversizedListStillClaimsMembersAndNeverVerifies(): void {
         $ids = range(1, 33);
         $transactions = [];
