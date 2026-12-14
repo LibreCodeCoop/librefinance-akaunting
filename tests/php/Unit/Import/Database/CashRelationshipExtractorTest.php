@@ -211,6 +211,24 @@ final class CashRelationshipExtractorTest extends TestCase {
         $this->assertSame(1, count($recon['references']));
     }
 
+    public function testPreviewCountsReconciliationStatusAfterReferenceLimit(): void {
+        foreach ([31 => 'verified', 32 => 'unverified'] as $count => $expected) {
+            $keys = [];
+            $transactions = [];
+            for ($i = 1; $i <= $count; ++$i) {
+                $keys[] = '"income_' . $i . '":"1"';
+                $transactions[] = self::tx((string)$i, 'income', '1', 'USD', '1');
+            }
+            $t = self::base() + ['transactions' => $transactions, 'reconciliations' => [self::row('reconciliations', [
+                'id' => '1', 'account_id' => '1', 'started_at' => '2026-01-01 00:00:00',
+                'ended_at' => '2026-01-31 00:00:00', 'reconciled' => '0', 'transactions' => '{' . implode(',', $keys) . '}'])]];
+            $extraction = ['cutoff' => '2026-12-02T23:23:01Z', 'companies' => [1 => self::tables($t)], 'storage' => [],
+                'unavailable' => DatabaseSchema::UNAVAILABLE];
+            $result = (new AkauntingDatabaseBundleConverter())->convert($extraction, 'synthetic-alpha');
+            $this->assertSame([$expected => 1], $result['report']['cashRelationships']['synthetic-alpha:1']['reconciliations'], (string)$count);
+        }
+    }
+
     public function testSharedLegBetweenTwoTransferRowsVerifiesNeither(): void {
         $t = self::base() + ['transactions' => [
             self::tx('10', 'expense-transfer', '1', 'USD', '10'), self::tx('11', 'income-transfer', '2', 'EUR', '9'),

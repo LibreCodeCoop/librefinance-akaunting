@@ -261,8 +261,9 @@ final class AkauntingDatabaseBundleConverter {
         // Keyed once per company so every per-record check is an isset() lookup, not a list scan.
         $cash['legSet'] = array_fill_keys($cash['transferLegs'], true);
         $report['cashRelationships'][$label] = [
-            'transfers' => array_count_values(array_column($cash['transfers'], 'status')),
-            'reconciliations' => array_count_values(array_column($cash['reconciliations'], 'status')),
+            // Counted per emitted record in record(), after the converter's own downgrades.
+            'transfers' => [],
+            'reconciliations' => [],
             'payments' => $cash['payments'], 'accounts' => $cash['accounts']];
         $context = ['cash' => $cash, 'accountTransactions' => $accountTransactions,
             'transactionsComplete' => isset($tables['transactions']) && is_array($tables['transactions']),
@@ -404,6 +405,9 @@ final class AkauntingDatabaseBundleConverter {
             if ($table === 'reconciliations' && $relationship['status'] !== 'verified') {
                 $relationship['members'] = [];
             }
+            // The preview counts the FINAL status of the emitted record, after every downgrade above.
+            $report['cashRelationships'][$label][$table][$relationship['status']]
+                = ($report['cashRelationships'][$label][$table][$relationship['status']] ?? 0) + 1;
             // Evidence only: no amount, posting, balance or settlement is derived from a relationship.
             $relationship['authoritative'] = false;
             $relationship['destination_reference'] = 'unresolved';
