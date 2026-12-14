@@ -280,6 +280,122 @@ try {
     $check('unknown company is refused', $throws(fn() => $extract($reader, [999]), 'database_company_not_found'));
     $check('source unchanged by extraction', $fingerprint() === $before);
 
+    // ---- Cash relationships (#5): same connection, same consistent snapshot, synthetic rows only ---------------
+    $cashInsert = static function (string $table, array $row) use ($root): void {
+        $columns = array_keys($row);
+        $statement = $root->prepare('INSERT INTO `' . FIXTURE_PREFIX . $table . '` (`' . implode('`,`', $columns)
+            . '`) VALUES (' . implode(',', array_fill(0, count($columns), '?')) . ')');
+        $statement->execute(array_values($row));
+    };
+    $cashStamp = ['created_at' => '2026-01-01 00:00:00', 'updated_at' => '2026-01-02 00:00:00'];
+    $cashTx = static fn(string $id, string $company, string $type, string $account, string $currency, string $amount): array => [
+        'id' => $id, 'company_id' => $company, 'type' => $type, 'number' => 'CT-' . $id, 'paid_at' => '2026-03-11 00:00:00',
+        'amount' => $amount, 'currency_code' => $currency, 'currency_rate' => '1', 'account_id' => $account,
+        'category_id' => '1', 'payment_method' => 'offline-payments.cash.1', 'parent_id' => '0', 'reconciled' => '0'] + $cashStamp;
+    try {
+        $cashInsert('accounts', ['id' => '31', 'company_id' => '1', 'type' => 'bank', 'name' => 'Synthetic Euro Account',
+            'number' => 'A-31', 'currency_code' => 'EUR', 'opening_balance' => '0', 'enabled' => '1'] + $cashStamp);
+        $cashInsert('transactions', $cashTx('41', '1', 'expense-transfer', '1', 'USD', '10'));
+        $cashInsert('transactions', $cashTx('42', '1', 'income-transfer', '31', 'EUR', '9'));
+        $cashInsert('transactions', $cashTx('43', '1', 'expense-transfer', '1', 'USD', '5'));
+        $cashInsert('transactions', $cashTx('44', '2', 'income-transfer', '5', 'EUR', '5'));
+        $cashInsert('transfers', ['id' => '31', 'company_id' => '1', 'expense_transaction_id' => '41',
+            'income_transaction_id' => '42'] + $cashStamp);
+        // The income leg belongs to ANOTHER company: never a verified pair, never a cross-tenant reference.
+        $cashInsert('transfers', ['id' => '32', 'company_id' => '1', 'expense_transaction_id' => '43',
+            'income_transaction_id' => '44'] + $cashStamp);
+        $cashRecon = static fn(string $id, string $members, string $reconciled): array => ['id' => $id, 'company_id' => '1',
+            'account_id' => '1', 'started_at' => '2026-03-01 00:00:00', 'ended_at' => '2026-03-31 00:00:00',
+            'closing_balance' => '90.5', 'transactions' => $members, 'reconciled' => $reconciled] + $cashStamp;
+        $cashInsert('reconciliations', $cashRecon('31', '[1]', '1'));
+        $cashInsert('reconciliations', $cashRecon('32', '[41]', '0'));
+        $cashInsert('reconciliations', $cashRecon('33', '{"1":"on"}', '0'));
+        $cashExtraction = $extract($reader, [1]);
+        $cashResult = $convert($cashExtraction);
+        $cashAgain = $convert($extract($reader, [1]));
+        $byId = static fn(array $list): array => array_column($list, null, 'id');
+        $transferRecords = $byId($records($cashResult, 'transfers', $workspace));
+        $reconRecords = $byId($records($cashResult, 'reconciliations', $workspace));
+        $cashBundle = $cashResult['manifest'] . implode('', $cashResult['chunks']);
+        $check('transfers and reconciliations are read in company scope through the same connection',
+            array_column($cashExtraction['companies'][1]['transfers'], 'id') === ['31', '32']
+            && array_column($cashExtraction['companies'][1]['reconciliations'], 'id') === ['31', '32', '33']
+            && $cashResult['inspection']['status'] === 'complete' && $cashResult['inspection']['applyAuthorized'] === false);
+        $check('paired transfer with distinct currencies is verified and links both legs without any money',
+            ($transferRecords['31']['fields']['relationship']['status'] ?? null) === 'verified'
+            && ($transferRecords['31']['fields']['relationship']['distinct_currencies'] ?? null) === true
+            && ($transferRecords['31']['fields']['relationship']['authoritative'] ?? null) === false
+            && ($transferRecords['31']['money'] ?? null) === [] && ($transferRecords['31']['kind'] ?? null) === 'source_only'
+            && in_array(['workspaceId' => $workspace, 'resource' => 'settlements', 'id' => '41',
+                'role' => 'expense_leg', 'type' => 'reference'], $transferRecords['31']['references'] ?? [], true)
+            && in_array(['workspaceId' => $workspace, 'resource' => 'settlements', 'id' => '42',
+                'role' => 'income_leg', 'type' => 'reference'], $transferRecords['31']['references'] ?? [], true));
+        $check('cross-company transfer leg stays unresolved and unverified, with no foreign content',
+            ($transferRecords['32']['fields']['relationship']['status'] ?? null) === 'unverified'
+            && ($transferRecords['32']['fields']['absent']['income_transaction_id'] ?? null) === 'unresolved_reference'
+            && array_filter($transferRecords['32']['references'] ?? [], static fn(array $r): bool => $r['id'] === '44') === []
+            && !str_contains($cashBundle, 'CT-44'));
+        $check('reconciliation membership is verified only for an explicit recognized list with consistent evidence',
+            ($reconRecords['32']['fields']['relationship']['status'] ?? null) === 'verified'
+            && in_array(['workspaceId' => $workspace, 'resource' => 'settlements', 'id' => '41',
+                'role' => 'member', 'type' => 'reference'], $reconRecords['32']['references'] ?? [], true)
+            && ($reconRecords['31']['fields']['relationship']['status'] ?? null) === 'unverified'
+            && in_array('member_not_marked_reconciled', $reconRecords['31']['fields']['relationship']['reasons'] ?? [], true)
+            && in_array('membership_format_unrecognized', $reconRecords['33']['fields']['relationship']['reasons'] ?? [], true)
+            && ($reconRecords['33']['fields']['observed']['transactions'] ?? null) === '{"1":"on"}'
+            && ($reconRecords['32']['money'] ?? null) === []
+            && ($reconRecords['32']['fields']['observed']['closing_balance'] ?? null) === '90.5000');
+        $check('account movement is incomplete whenever transfer legs or ambiguity are excluded',
+            ($cashResult['report']['cashRelationships'][$workspace]['accounts']['1']['complete'] ?? null) === false
+            && ($cashResult['report']['cashRelationships'][$workspace]['transfers']['verified'] ?? null) === 1);
+        $check('relationship preview is repeatable with identical identities and no duplicated movements',
+            $cashAgain['chunks'] === $cashResult['chunks']
+            && count($records($cashResult, 'settlements', $workspace)) === count(array_unique(array_column(
+                $records($cashResult, 'settlements', $workspace), 'id'))));
+    } finally {
+        foreach (['reconciliations' => '31,32,33', 'transfers' => '31,32', 'transactions' => '41,42,43,44'] as $table => $ids) {
+            $root->exec('DELETE FROM `' . FIXTURE_PREFIX . $table . '` WHERE `id` IN (' . $ids . ')');
+        }
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'accounts` WHERE `id`=31');
+    }
+    $check('source unchanged by the relationship fixture cleanup', $fingerprint() === $before);
+
+    // Legacy shape: an explicit transfers row pairs a plain expense and a plain income transaction.
+    try {
+        $cashInsert('accounts', ['id' => '32', 'company_id' => '1', 'type' => 'bank', 'name' => 'Synthetic Second USD',
+            'number' => 'A-32', 'currency_code' => 'USD', 'opening_balance' => '0', 'enabled' => '1'] + $cashStamp);
+        $cashInsert('transactions', $cashTx('51', '1', 'expense', '1', 'USD', '7'));
+        $cashInsert('transactions', $cashTx('52', '1', 'income', '32', 'USD', '7'));
+        $cashInsert('transfers', ['id' => '41', 'company_id' => '1', 'expense_transaction_id' => '51',
+            'income_transaction_id' => '52'] + $cashStamp);
+        $cashInsert('reconciliations', ['id' => '41', 'company_id' => '1', 'account_id' => '1',
+            'started_at' => '2026-03-01 00:00:00', 'ended_at' => '2026-03-31 00:00:00', 'closing_balance' => '1',
+            'transactions' => '{"expense_51":"1","income_1":"false"}', 'reconciled' => '0'] + $cashStamp);
+        $legacy = $convert($extract($reader, [1]));
+        $legacyAgain = $convert($extract($reader, [1]));
+        $legacyTransfer = array_column($records($legacy, 'transfers', $workspace), null, 'id')['41'] ?? [];
+        $legacySettlements = array_column($records($legacy, 'settlements', $workspace), null, 'id');
+        $legacyRecon = array_column($records($legacy, 'reconciliations', $workspace), null, 'id')['41'] ?? [];
+        $check('legacy plain-leg transfer is verified, never an ordinary payment or account total',
+            ($legacyTransfer['fields']['relationship']['status'] ?? null) === 'verified'
+            && ($legacyTransfer['fields']['relationship']['plain_legs'] ?? null) === true
+            && ($legacySettlements['51']['money'] ?? null) === [] && ($legacySettlements['52']['money'] ?? null) === []
+            && ($legacySettlements['51']['fields']['absent']['amount'] ?? null) === 'unsupported_transfer_leg'
+            && ($legacy['report']['cashRelationships'][$workspace]['accounts']['32']['income'] ?? null) === '0');
+        $check('source selection object yields membership from keys only and replays identically',
+            ($legacyRecon['fields']['relationship']['status'] ?? null) === 'verified'
+            && ($legacyRecon['fields']['relationship']['members'] ?? null) === ['51']
+            && $legacyAgain['chunks'] === $legacy['chunks']
+            && count(array_unique(array_column($records($legacy, 'settlements', $workspace), 'id')))
+                === count($records($legacy, 'settlements', $workspace)));
+    } finally {
+        foreach (['reconciliations' => '41', 'transfers' => '41', 'transactions' => '51,52'] as $table => $ids) {
+            $root->exec('DELETE FROM `' . FIXTURE_PREFIX . $table . '` WHERE `id` IN (' . $ids . ')');
+        }
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'accounts` WHERE `id`=32');
+    }
+    $check('source unchanged after the legacy relationship fixture cleanup', $fingerprint() === $before);
+
     // ---- Core layout qualification of the generated bundle (public BundleValidator records option) ----------
     // An explicit upper-case code and type expense must qualify next to the raw evidence; ambiguous or
     // incomplete evidence (accounts, items, bills, lines, deleted contact) must stay unqualified.

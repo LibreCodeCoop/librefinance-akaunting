@@ -1,0 +1,421 @@
+<?php
+/**
+ * SPDX-FileCopyrightText: 2026 LibreCode Coop and contributors
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+declare(strict_types=1);
+
+namespace OCA\LibreFinanceAkaunting\Import\Database;
+
+/**
+ * Pure verification of cash relationships among the rows of ONE company that AkauntingDatabaseExtractor
+ * already read in a single consistent snapshot. No I/O, no framework, no destination knowledge.
+ *
+ * - A transfer is `verified` only when an explicit `transfers` row names two distinct, live, plain
+ *   transactions of this company (expense/expense-transfer out, income/income-transfer in, no document link,
+ *   parent or split), each used by exactly one transfer row, on two distinct existing accounts whose currency
+ *   matches the leg currency. With one currency the exact amounts must be equal; with distinct currencies no
+ *   conversion is inferred or checked. Amount alone never pairs rows. Proven legs are exposed as `transferLegs`
+ *   and excluded from ordinary payment counts and account totals.
+ * - A reconciliation is `verified` only when its `transactions` text is a JSON list of positive integer ids or
+ *   the source selection object (`income_<id>` / `expense_<id>` keys; values are selection flags only), every
+ *   member is a live transaction of the same account and matching direction, no member belongs to another
+ *   live reconciliation, and the period is ordered. Anything else is reported, never guessed.
+ * - Anything partial, contradictory or cross-company is `unverified` with stable reason codes; it never
+ *   contributes to account totals and never becomes a posting.
+ * - Account movement sums only plain income/expense transactions with exact scale-4 amounts and a currency
+ *   equal to the account currency; the total is `complete` only when nothing had to be excluded.
+ */
+final class CashRelationshipExtractor {
+    public const MAX_MEMBERS = 32;
+
+    /**
+     * @param array<string,list<array<string,?string>>> $tables Rows of one company, keyed by table name.
+     * @return array{transfers:array<string,array<string,mixed>>,reconciliations:array<string,array<string,mixed>>,
+     *     payments:array<string,mixed>,accounts:array<string,array<string,mixed>>}
+     */
+    public static function analyze(array $tables): array {
+        $tx = [];
+        foreach ($tables['transactions'] ?? [] as $row) {
+            $tx[(string)$row['id']] = $row;
+        }
+        $accounts = [];
+        foreach ($tables['accounts'] ?? [] as $row) {
+            $accounts[(string)$row['id']] = $row;
+        }
+        $documents = [];
+        foreach ($tables['documents'] ?? [] as $row) {
+            $documents[(string)$row['id']] = true;
+        }
+        $legUse = [];
+        foreach ($tables['transfers'] ?? [] as $row) {
+            foreach (['expense_transaction_id', 'income_transaction_id'] as $column) {
+                $legUse[(string)($row[$column] ?? '')] = ($legUse[(string)($row[$column] ?? '')] ?? 0) + 1;
+            }
+        }
+        $transfers = [];
+        $transferLegs = [];
+        foreach ($tables['transfers'] ?? [] as $row) {
+            $id = (string)$row['id'];
+            $transfers[$id] = self::transfer($row, $tx, $accounts, $legUse);
+            if ($transfers[$id]['status'] === 'verified') {
+                $transferLegs[$transfers[$id]['expense']] = true;
+                $transferLegs[$transfers[$id]['income']] = true;
+            }
+        }
+        $reconciliations = self::reconciliations($tables['reconciliations'] ?? [], $tx, $accounts);
+
+        // Every leg named by ANY transfers row that did not verify is incomplete or contradictory transfer
+        // evidence: it is quarantined from ordinary payments and totals, never counted as a plain payment.
+        $quarantined = [];
+        foreach ($tables['transfers'] ?? [] as $row) {
+            foreach (['expense_transaction_id', 'income_transaction_id'] as $column) {
+                $leg = (string)($row[$column] ?? '');
+                if ($leg !== '' && $leg !== '0' && !isset($transferLegs[$leg])) {
+                    $quarantined[$leg] = true;
+                }
+            }
+        }
+
+        $standalone = 0;
+        $linked = 0;
+        $dangling = 0;
+        $quarantinedCount = 0;
+        $byDocument = [];
+        foreach ($tx as $id => $row) {
+            if (!in_array($row['type'] ?? null, ['income', 'expense'], true) || ($row['deleted_at'] ?? null) !== null
+                || isset($transferLegs[(string)$id])) {
+                continue;
+            }
+            if (isset($quarantined[(string)$id])) {
+                ++$quarantinedCount;
+                continue;
+            }
+            $doc = (string)($row['document_id'] ?? '');
+            if ($doc === '' || $doc === '0') {
+                ++$standalone;
+            } elseif (isset($documents[$doc])) {
+                ++$linked;
+                $byDocument[$doc][] = $id;
+            } else {
+                ++$dangling;
+            }
+        }
+        ksort($byDocument, SORT_STRING);
+        $multiple = array_keys(array_filter($byDocument, static fn(array $ids): bool => count($ids) > 1));
+
+        return ['transfers' => $transfers, 'reconciliations' => $reconciliations,
+            'payments' => ['standalone' => $standalone, 'documentLinked' => $linked, 'danglingDocument' => $dangling,
+                'quarantinedTransferEvidence' => $quarantinedCount,
+                'documentsWithMultiplePayments' => array_map('strval', $multiple)],
+            'transferLegs' => array_map('strval', array_keys($transferLegs)),
+            'quarantinedLegs' => array_map('strval', array_keys($quarantined)),
+            'accounts' => self::accountMovement($accounts, $tx, $transferLegs, $quarantined)];
+    }
+
+    /**
+     * @param array<string,?string> $row
+     * @param array<string,array<string,?string>> $tx
+     * @param array<string,array<string,?string>> $accounts
+     * @param array<string,int> $legUse
+     * @return array<string,mixed>
+     */
+    private static function transfer(array $row, array $tx, array $accounts, array $legUse): array {
+        $reasons = [];
+        if (($row['deleted_at'] ?? null) !== null) {
+            $reasons[] = 'transfer_deleted';
+        }
+        $expense = (string)($row['expense_transaction_id'] ?? '');
+        $income = (string)($row['income_transaction_id'] ?? '');
+        $out = $tx[$expense] ?? null;
+        $in = $tx[$income] ?? null;
+        if ($out === null) {
+            $reasons[] = 'expense_leg_unresolved';
+        }
+        if ($in === null) {
+            $reasons[] = 'income_leg_unresolved';
+        }
+        if ($expense === $income) {
+            $reasons[] = 'legs_not_distinct';
+        }
+        foreach ([$expense, $income] as $leg) {
+            if (($legUse[$leg] ?? 0) > 1) {
+                $reasons[] = 'leg_shared';
+                break;
+            }
+        }
+        $currencies = ['expense' => null, 'income' => null];
+        $plain = false;
+        if ($out !== null && $in !== null) {
+            // The suffixed transfer types and the plain income/expense types are both observed as transfer legs
+            // (source 3.3.3). The explicit transfers row is the only evidence of pairing; the type only has to
+            // agree with the leg's direction, and a plain leg must not be used for anything else (no document).
+            if (!in_array($out['type'] ?? null, ['expense-transfer', 'expense'], true)) {
+                $reasons[] = 'expense_leg_type_mismatch';
+            }
+            if (!in_array($in['type'] ?? null, ['income-transfer', 'income'], true)) {
+                $reasons[] = 'income_leg_type_mismatch';
+            }
+            foreach (['expense' => $out, 'income' => $in] as $side => $leg) {
+                if (!in_array($leg['document_id'] ?? null, [null, '', '0'], true)) {
+                    $reasons[] = $side . '_leg_document_linked';
+                }
+            }
+            $plain = ($out['type'] ?? null) === 'expense' || ($in['type'] ?? null) === 'income';
+            foreach (['expense' => $out, 'income' => $in] as $side => $leg) {
+                if (($leg['deleted_at'] ?? null) !== null) {
+                    $reasons[] = $side . '_leg_deleted';
+                }
+                if (!in_array($leg['parent_id'] ?? null, [null, '', '0'], true)
+                    || !in_array($leg['split_id'] ?? null, [null, '', '0'], true)) {
+                    $reasons[] = $side . '_leg_shape_unsupported';
+                }
+                $account = $accounts[(string)($leg['account_id'] ?? '')] ?? null;
+                if ($account === null) {
+                    $reasons[] = $side . '_account_unresolved';
+                }
+                $currency = $leg['currency_code'] ?? null;
+                if (!is_string($currency) || preg_match('/^[A-Z]{3}$/D', $currency) !== 1) {
+                    $reasons[] = $side . '_currency_unavailable';
+                } else {
+                    $currencies[$side] = $currency;
+                    if ($account !== null && ($account['currency_code'] ?? null) !== $currency) {
+                        $reasons[] = $side . '_currency_account_mismatch';
+                    }
+                }
+                if (self::minor($leg['amount'] ?? null) === null) {
+                    $reasons[] = $side . '_amount_ambiguous';
+                }
+            }
+            if (($out['account_id'] ?? null) === ($in['account_id'] ?? null)) {
+                $reasons[] = 'same_account';
+            }
+            $a = self::minor($out['amount'] ?? null);
+            $b = self::minor($in['amount'] ?? null);
+            if ($currencies['expense'] !== null && $currencies['expense'] === $currencies['income']
+                && $a !== null && $b !== null && $a !== $b) {
+                $reasons[] = 'amount_mismatch';
+            }
+        }
+        $reasons = array_values(array_unique($reasons));
+        return ['status' => $reasons === [] ? 'verified' : 'unverified', 'reasons' => $reasons,
+            'expense' => $expense, 'income' => $income, 'plain_legs' => $plain,
+            'distinct_currencies' => $currencies['expense'] !== null && $currencies['income'] !== null
+                && $currencies['expense'] !== $currencies['income']];
+    }
+
+    /**
+     * @param list<array<string,?string>> $rows
+     * @param array<string,array<string,?string>> $tx
+     * @param array<string,array<string,?string>> $accounts
+     * @return array<string,array<string,mixed>>
+     */
+    private static function reconciliations(array $rows, array $tx, array $accounts): array {
+        $result = [];
+        $claims = [];
+        foreach ($rows as $row) {
+            $id = (string)$row['id'];
+            [$members, $reasons, $direction] = self::members($row['transactions'] ?? null);
+            if (($row['deleted_at'] ?? null) !== null) {
+                $reasons[] = 'reconciliation_deleted';
+            }
+            $account = (string)($row['account_id'] ?? '');
+            if (!isset($accounts[$account])) {
+                $reasons[] = 'account_unresolved';
+            }
+            $start = $row['started_at'] ?? null;
+            $end = $row['ended_at'] ?? null;
+            $pattern = '/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/D';
+            if (!is_string($start) || !is_string($end) || preg_match($pattern, $start) !== 1
+                || preg_match($pattern, $end) !== 1 || $end < $start) {
+                $reasons[] = 'period_invalid';
+            }
+            foreach ($members as $member) {
+                $leg = $tx[$member] ?? null;
+                if ($leg === null) {
+                    $reasons[] = 'member_unresolved';
+                    continue;
+                }
+                if (($leg['account_id'] ?? null) !== $account) {
+                    $reasons[] = 'member_account_mismatch';
+                }
+                if (isset($direction[$member]) && !in_array($leg['type'] ?? null,
+                    [$direction[$member], $direction[$member] . '-transfer'], true)) {
+                    $reasons[] = 'member_direction_mismatch';
+                }
+                if (($leg['deleted_at'] ?? null) !== null) {
+                    $reasons[] = 'member_deleted';
+                }
+                if (($row['reconciled'] ?? null) === '1' && ($leg['reconciled'] ?? null) !== '1') {
+                    $reasons[] = 'member_not_marked_reconciled';
+                }
+                if (($row['deleted_at'] ?? null) === null) {
+                    $claims[$member][] = $id;
+                }
+            }
+            $sorted = $members;
+            sort($sorted, SORT_NUMERIC);
+            $result[$id] = ['status' => 'unverified', 'reasons' => array_values(array_unique($reasons)),
+                'members' => $members, 'closed' => ($row['reconciled'] ?? null) === '1',
+                'member_count' => count($members),
+                'members_sha256' => hash('sha256', implode(',', $sorted))];
+        }
+        foreach ($result as $id => &$item) {
+            foreach ($item['members'] as $member) {
+                if (count($claims[$member] ?? []) > 1) {
+                    $item['reasons'][] = 'member_in_multiple_reconciliations';
+                    break;
+                }
+            }
+            $item['reasons'] = array_values(array_unique($item['reasons']));
+            $item['status'] = $item['reasons'] === [] ? 'verified' : 'unverified';
+        }
+        unset($item);
+        return $result;
+    }
+
+    /**
+     * Two explicit spellings are recognized, nothing else:
+     * - a JSON list of positive integer transaction ids (kept for compatibility, at most MAX_MEMBERS);
+     * - a JSON object whose keys are `income_<id>` / `expense_<id>` (source 3.3.3 selection map). The VALUE is only
+     *   selection evidence: a non-empty string other than the literal `false`, or boolean true, selects the key;
+     *   an empty string, null, boolean false or the literal `false` leaves it unselected. Any other value type
+     *   (numbers, arrays, `0`) is ambiguous and rejects the whole field. Values are never read as identifiers.
+     *
+     * @return array{0:list<string>,1:list<string>,2:array<string,string>} members, reasons, direction by member
+     */
+    private static function members(?string $text): array {
+        if ($text === null || $text === '') {
+            return [[], ['membership_not_evidenced'], []];
+        }
+        if (str_starts_with($text, DatabaseSchema::OMITTED_MARKER)) {
+            return [[], ['membership_omitted'], []];
+        }
+        if (str_starts_with($text, DatabaseSchema::LITERAL_MARKER)) {
+            $text = substr($text, strlen(DatabaseSchema::LITERAL_MARKER));
+        }
+        $data = json_decode($text, true, 8);
+        if (!is_array($data) || $data === []) {
+            return [[], ['membership_format_unrecognized'], []];
+        }
+        if (!array_is_list($data)) {
+            $members = [];
+            $direction = [];
+            foreach ($data as $key => $value) {
+                if (preg_match('/^(income|expense)_([1-9][0-9]{0,9})$/D', (string)$key, $m) !== 1) {
+                    return [[], ['membership_format_unrecognized'], []];
+                }
+                if ($value === null || $value === false || $value === '' || $value === 'false') {
+                    continue;
+                }
+                if ($value !== true && !is_string($value)) {
+                    return [[], ['membership_format_unrecognized'], []];
+                }
+                if ($value === '0') {
+                    return [[], ['membership_format_unrecognized'], []];
+                }
+                if (isset($direction[$m[2]])) {
+                    return [[], ['membership_contradictory_direction'], []];
+                }
+                $direction[$m[2]] = $m[1];
+                $members[] = $m[2];
+            }
+            // PHP keeps the last of repeated keys; more key spellings in the text than decoded keys is a duplicate.
+            if (preg_match_all('/"(?:income|expense)_[0-9]+"\s*:/', $text) !== count($data)) {
+                return [[], ['membership_duplicate_key'], []];
+            }
+            if ($members === []) {
+                return [[], ['membership_none_selected'], []];
+            }
+            return [$members, [], $direction];
+        }
+        if (count($data) > self::MAX_MEMBERS) {
+            return [[], ['membership_too_large'], []];
+        }
+        $members = [];
+        foreach ($data as $value) {
+            $text = is_int($value) ? (string)$value : $value;
+            if (!is_string($text) || preg_match('/^[1-9][0-9]{0,9}$/D', $text) !== 1 || isset($members[$text])) {
+                return [[], ['membership_format_unrecognized'], []];
+            }
+            $members[$text] = true;
+        }
+        return [array_map('strval', array_keys($members)), [], []];
+    }
+
+    /**
+     * @param array<string,array<string,?string>> $accounts
+     * @param array<string,array<string,?string>> $tx
+     * @param array<string,bool> $transferLegs
+     * @return array<string,array<string,mixed>>
+     */
+    private static function accountMovement(array $accounts, array $tx, array $transferLegs, array $quarantined = []): array {
+        $out = [];
+        foreach ($accounts as $id => $account) {
+            $out[$id] = ['currency' => $account['currency_code'] ?? null, 'income' => 0, 'expense' => 0,
+                'included' => 0, 'excluded' => 0, 'verifiedTransferLegs' => 0, 'complete' => true];
+        }
+        ksort($out, SORT_STRING);
+        foreach ($tx as $id => $row) {
+            $account = (string)($row['account_id'] ?? '');
+            if (!isset($out[$account])) {
+                continue;
+            }
+            if (($row['deleted_at'] ?? null) !== null) {
+                continue;
+            }
+            $type = $row['type'] ?? null;
+            if (isset($transferLegs[$id])) {
+                // Verified legs are movements between accounts; never added to an ordinary total here.
+                ++$out[$account]['verifiedTransferLegs'];
+                continue;
+            }
+            if (isset($quarantined[(string)$id])) {
+                // Referenced by an unverified transfer row: never an authoritative ordinary amount.
+                ++$out[$account]['excluded'];
+                $out[$account]['complete'] = false;
+                continue;
+            }
+            $minor = self::minor($row['amount'] ?? null);
+            if (!in_array($type, ['income', 'expense'], true) || $minor === null
+                || ($row['currency_code'] ?? null) !== $out[$account]['currency']
+                || !in_array($row['parent_id'] ?? null, [null, '', '0'], true)
+                || !in_array($row['split_id'] ?? null, [null, '', '0'], true)) {
+                ++$out[$account]['excluded'];
+                $out[$account]['complete'] = false;
+                continue;
+            }
+            $sum = $out[$account][$type] + (int)$minor;
+            if (!is_int($sum)) {
+                ++$out[$account]['excluded'];
+                $out[$account]['complete'] = false;
+                continue;
+            }
+            $out[$account][$type] = $sum;
+            ++$out[$account]['included'];
+        }
+        foreach ($out as &$item) {
+            if ($item['verifiedTransferLegs'] > 0) {
+                // Transfer legs are not part of ordinary movement, so the ordinary total is not a balance.
+                $item['complete'] = false;
+            }
+            $item['income'] = (string)$item['income'];
+            $item['expense'] = (string)$item['expense'];
+        }
+        unset($item);
+        return $out;
+    }
+
+    /** Exact scale-4 minor units of a plain decimal text of at most 15 significant digits, else null. */
+    public static function minor(?string $text): ?string {
+        if ($text === null || preg_match('/^(-?)(0|[1-9][0-9]*)(?:\.([0-9]{1,4}))?$/D', $text, $m) !== 1) {
+            return null;
+        }
+        $fraction = $m[3] ?? '';
+        if (strlen(ltrim($m[2] . $fraction, '0')) > 15) {
+            return null;
+        }
+        $digits = ltrim($m[2] . str_pad($fraction, 4, '0'), '0');
+        return $digits === '' ? '0' : $m[1] . $digits;
+    }
+}
