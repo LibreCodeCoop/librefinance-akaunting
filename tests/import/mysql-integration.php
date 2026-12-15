@@ -310,6 +310,28 @@ try {
     $check('valid company selection starts capture before its first page', array_slice($scanEvents, 0, 2) === ['start', 'page']);
     $check('source unchanged by extraction', $fingerprint() === $before);
 
+    // Real MyS`L collation: an empty text is not a leading NUL marker.
+    $projectionBefore = $fingerprint();
+    try {
+        $insertProjection = $root->prepare('INSERT INTO `' . FIXTURE_PREFIX . 'categories` (`id`,`company_id`,`code`,`name`,`type`,`enabled`) VALUES (?,1,?,?,?,1)');
+        foreach (['70' => null, '71' => '', '72' => "\0source-code"] as $projectionId => $projectionCode) {
+            $insertProjection->execute([$projectionId, $projectionCode, 'Synthetic projection', 'income']);
+        }
+        $projectionRows = array_column($extract($reader, [1])['companies'][1]['categories'], null, 'id');
+        $check('projection distinguishes SQL NULL, empty text and leading NUL',
+            array_key_exists('code', $projectionRows['70']) && $projectionRows['70']['code'] === null
+            && $projectionRows['71']['code'] === ''
+            && $projectionRows['72']['code'] === DatabaseSchema::LITERAL_MARKER . "\0source-code");
+        $projectionBundle = array_column($records($convert($extract($reader, [1])), 'categories', $workspace), null, 'id');
+        $check('literal NUL and empty code remain distinct observed source values',
+            ($projectionBundle['71']['fields']['observed']['code'] ?? null) === ''
+            && ($projectionBundle['72']['fields']['observed']['code'] ?? null) === "\0source-code");
+    } finally {
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'categories` WHERE `id` IN (70,71,72)');
+    }
+    $check('source restored after projection fixture', $fingerprint() === $projectionBefore);
+
+
     // ---- Cash relationships (#5): same connection, same consistent snapshot, synthetic rows only ---------------
     $cashInsert = static function (string $table, array $row) use ($root): void {
         $columns = array_keys($row);

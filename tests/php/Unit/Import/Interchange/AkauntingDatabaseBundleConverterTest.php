@@ -1133,4 +1133,27 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertCount(3, self::records($result, 'document_totals'));
         $this->assertSame('invoice', self::records($result, 'document_totals')[0]['fields']['observed']['type']);
     }
+
+    public function testNegativeSignedLineRequiresExplicitZeroDiscountNotNull(): void {
+        $x = self::positive('bill');
+        $x['companies'][1]['documents'][0]['amount'] = '25.0000';
+        foreach ([0, 2] as $index) $x['companies'][1]['document_totals'][$index]['amount'] = '25.0000';
+        $x['companies'][1]['document_items'][] = self::row('document_items', [
+            'id' => '3', 'type' => 'bill-item', 'document_id' => '1', 'name' => 'Historical adjustment',
+            'quantity' => '-1.0000', 'price' => '5.0000', 'tax' => '0.0000', 'discount_rate' => null,
+            'discount_type' => 'normal', 'total' => '-5.0000']);
+        $doc = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()), 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $doc['fields']);
+        $this->assertContains('line_discount_ambiguous', $doc['fields']['qualification']['withheld']);
+    }
+
+    public function testDeletedTotalRowsNeverCountTowardTheLiveEvidenceCap(): void {
+        $x = self::positive();
+        $template = $x['companies'][1]['document_totals'][0];
+        for ($i = 0; $i < 300; $i++) {
+            $x['companies'][1]['document_totals'][] = ['id' => (string)(1000 + $i), 'deleted_at' => '2020-01-01 00:00:00'] + $template;
+        }
+        $doc = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()), 'bills')[0];
+        $this->assertNotContains('too_many_total_rows', $doc['fields']['qualification']['withheld'] ?? []);
+    }
 }

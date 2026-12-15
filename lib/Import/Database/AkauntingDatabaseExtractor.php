@@ -226,7 +226,8 @@ final class AkauntingDatabaseExtractor {
             $cast = 'CAST(`' . $c . '` AS CHAR CHARACTER SET utf8mb4)';
             return 'IF(LENGTH(' . $cast . ') > ' . DatabaseSchema::MAX_VALUE_BYTES
                 . ", CONCAT(CHAR(0 USING utf8mb4), 'lfa-omitted:', LENGTH(" . $cast . "), ':', SHA2(" . $cast
-                . ', 256)), IF(LEFT(' . $cast . ', 1) = CHAR(0 USING utf8mb4), CONCAT(CHAR(0 USING utf8mb4), '
+                // Compare actual bytes; Unicode collations can equate empty text and NUL.
+                . ', 256)), IF(LEFT(CAST(' . $cast . " AS BINARY), 1) = X'00', CONCAT(CHAR(0 USING utf8mb4), "
                 . "'lfa-literal:', " . $cast . '), ' . $cast . ')) AS `' . $c . '`';
         }, $list));
     }
