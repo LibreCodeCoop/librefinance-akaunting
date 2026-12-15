@@ -1156,4 +1156,155 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $doc = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()), 'bills')[0];
         $this->assertNotContains('too_many_total_rows', $doc['fields']['qualification']['withheld'] ?? []);
     }
+
+    private static function derived(string $resource, string $label, string $id): string {
+        return ($resource === 'items' ? 'AKI-' : 'AKC-') . strtoupper(substr(hash('sha256',
+            'librefinance-akaunting-derived-v1|' . $resource . '|' . $label . '|' . $id), 0, 32));
+    }
+
+    private static function derivedFixture(): array {
+        $one = 'synthetic-alpha:1';
+        return self::extraction([
+            1 => [
+                'categories' => [
+                    self::row('categories', ['id' => '1', 'name' => 'Null code', 'type' => 'income']),
+                    self::row('categories', ['id' => '2', 'code' => '', 'name' => 'Empty code', 'type' => 'expense']),
+                    self::row('categories', ['id' => '3', 'code' => 'bad code', 'name' => 'Malformed', 'type' => 'income']),
+                    self::row('categories', ['id' => '4', 'code' => 'REAL-1', 'name' => 'Real', 'type' => 'income']),
+                    self::row('categories', ['id' => '5', 'code' => self::derived('categories', $one, '6'),
+                        'name' => 'Squatter', 'type' => 'income']),
+                    self::row('categories', ['id' => '6', 'name' => 'Collides', 'type' => 'income']),
+                ],
+                'items' => [
+                    self::row('items', ['id' => '1', 'type' => 'product', 'name' => 'Widget', 'sale_price' => '12.50']),
+                    self::row('items', ['id' => '2', 'type' => 'service', 'name' => 'Gadget', 'sku' => '', 'sale_price' => '3.00']),
+                    self::row('items', ['id' => '3', 'type' => 'product', 'name' => 'Bad', 'sku' => 'bad sku', 'sale_price' => '1.00']),
+                    self::row('items', ['id' => '4', 'type' => 'product', 'name' => 'Real', 'sku' => 'REAL-SKU', 'sale_price' => '1.00']),
+                    self::row('items', ['id' => '5', 'type' => 'product', 'name' => 'Squatter', 'sale_price' => '1.00',
+                        'sku' => self::derived('items', $one, '6')]),
+                    self::row('items', ['id' => '6', 'type' => 'product', 'name' => 'Collides', 'sale_price' => '1.00']),
+                ],
+            ],
+            // Another source company holding the very value company 1 would derive must never collide with it.
+            2 => ['categories' => [
+                self::row('categories', ['id' => '1', 'company_id' => '2', 'code' => self::derived('categories', $one, '1'),
+                    'name' => 'Foreign', 'type' => 'income']),
+                self::row('categories', ['id' => '2', 'company_id' => '2', 'name' => 'Own two', 'type' => 'income']),
+            ]],
+        ]);
+    }
+
+    public function testMissingCodeAndSkuAreDerivedStablyWithProvenanceAndNeverRewriteRealValues(): void {
+        $ev = self::evidence(['catalogCurrency' => 'EUR', 'catalogPrecision' => 2]);
+        $x = self::derivedFixture();
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', $ev);
+        $cat = array_column(self::records($result, 'categories'), null, 'id');
+        $first = self::derived('categories', 'synthetic-alpha:1', '1');
+        $this->assertMatchesRegularExpression('/^[A-Z0-9_-]{2,40}$/D', $first);
+        $this->assertSame($first, $cat['1']['fields']['code']);
+        $this->assertNull($cat['1']['fields']['observed']['code']);
+        $this->assertSame(['field' => 'code', 'source_value' => 'null', 'method' => 'sha256_workspace_resource_row_id',
+            'workspace' => 'synthetic-alpha:1', 'row_id' => '1', 'collision_checked' => true],
+            $cat['1']['fields']['evidence']['derived_identity']);
+        $this->assertSame(self::derived('categories', 'synthetic-alpha:1', '2'), $cat['2']['fields']['code']);
+        $this->assertSame('', $cat['2']['fields']['observed']['code']);
+        $this->assertSame('empty', $cat['2']['fields']['evidence']['derived_identity']['source_value']);
+        // A present value is copied as-is when valid and withheld when malformed; it is never replaced.
+        $this->assertSame('REAL-1', $cat['4']['fields']['code']);
+        $this->assertArrayNotHasKey('derived_identity', $cat['4']['fields']['evidence']);
+        $this->assertArrayNotHasKey('layout', $cat['3']['fields']);
+        $this->assertSame('bad code', $cat['3']['fields']['observed']['code']);
+        $this->assertContains('code_unqualified', $cat['3']['fields']['qualification']['withheld']);
+        $this->assertArrayNotHasKey('derived_identity', $cat['3']['fields']['evidence']);
+        // A valid source code equal to a derived value is a collision: the missing-code row is quarantined.
+        $this->assertSame(self::derived('categories', 'synthetic-alpha:1', '6'), $cat['5']['fields']['code']);
+        $this->assertArrayNotHasKey('derived_identity', $cat['5']['fields']['evidence']);
+        $this->assertArrayNotHasKey('layout', $cat['6']['fields']);
+        $this->assertSame(['derived_code_collision'], $cat['6']['fields']['qualification']['withheld']);
+        $this->assertNull($cat['6']['fields']['observed']['code']);
+        $this->assertEquals(['derivedIdentities' => ['categories' => 3, 'items' => 2],
+            'derivedIdentityCollisions' => ['categories' => 1, 'items' => 1]],
+            array_intersect_key($result['report'], ['derivedIdentities' => 1, 'derivedIdentityCollisions' => 1]));
+
+        $items = array_column(self::records($result, 'items'), null, 'id');
+        $this->assertSame(self::derived('items', 'synthetic-alpha:1', '1'), $items['1']['fields']['sku']);
+        $this->assertMatchesRegularExpression('/^[A-Z0-9._-]{1,48}$/D', $items['1']['fields']['sku']);
+        $this->assertNull($items['1']['fields']['observed']['sku']);
+        $this->assertSame('derived_from_source_identity', $items['1']['fields']['evidence']['catalog']['sku']);
+        $this->assertSame('1250', array_column($items['1']['money'], 'minor', 'role')['sale_price']);
+        $this->assertSame('empty', $items['2']['fields']['evidence']['derived_identity']['source_value']);
+        $this->assertSame('REAL-SKU', $items['4']['fields']['sku']);
+        $this->assertSame(['catalog_identity_unqualified'], $items['3']['fields']['qualification']['withheld']);
+        $this->assertSame(['derived_sku_collision'], $items['6']['fields']['qualification']['withheld']);
+        $this->assertArrayNotHasKey('layout', $items['6']['fields']);
+
+        // Source company isolation: company 2 holds company 1's derived value yet company 1 still derives it.
+        $other = array_column(self::records($result, 'categories', 'synthetic-alpha:2'), null, 'id');
+        $this->assertSame($first, $other['1']['fields']['code']);
+        $this->assertArrayNotHasKey('derived_identity', $other['1']['fields']['evidence']);
+        $this->assertSame(self::derived('categories', 'synthetic-alpha:2', '2'), $other['2']['fields']['code']);
+        $this->assertNotSame($first, $other['2']['fields']['code']);
+
+        // Replay is byte-identical; another instance derives different values from the same rows.
+        $again = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', $ev);
+        $this->assertSame($result['chunks'], $again['chunks']);
+        $beta = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-beta', $ev);
+        $this->assertSame(self::derived('categories', 'synthetic-beta:1', '1'),
+            self::records($beta, 'categories', 'synthetic-beta:1')[0]['fields']['code']);
+        // Without declared catalog evidence a missing SKU is not derived (and no lookup is needed).
+        $plain = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha');
+        $this->assertArrayNotHasKey('layout', array_column(self::records($plain, 'items'), null, 'id')['1']['fields']);
+    }
+
+    public function testDerivedIdentityDirectAndIndexedPagesAgreeWithBoundedExactLookups(): void {
+        $ev = self::evidence(['catalogCurrency' => 'EUR', 'catalogPrecision' => 2]);
+        $x = self::derivedFixture();
+        $converter = new AkauntingDatabaseBundleConverter();
+        $whole = $converter->convert($x, 'synthetic-alpha', $ev);
+        $source = $x['companies'][1];
+        $calls = [];
+        $lookup = static function (string $table, string $column, array $ids) use ($source, &$calls): iterable {
+            $calls[] = [$table, $column, count($ids)];
+            $rows = array_values(array_filter($source[$table] ?? [], static fn(array $r): bool =>
+                in_array((string)$r[$column], $ids, true) && $r['company_id'] === '1'));
+            usort($rows, static fn(array $a, array $b): int => (int)$a['id'] <=> (int)$b['id']);
+            yield from $rows;
+        };
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => $x['storage']];
+        $evidence = $ev[0];
+        unset($evidence['company']);
+        $pages = [];
+        foreach (['categories', 'items'] as $table) {
+            foreach (array_chunk($source[$table], 1) as $part) {
+                foreach ($converter->convertPage(1, $table, $part, $lookup, 'synthetic-alpha:1', self::CUTOFF,
+                    $report, $evidence) as $resource => $records) {
+                    foreach ($records as $record) {
+                        $pages[$resource][$record['id']] = json_decode(json_encode($record, JSON_THROW_ON_ERROR),
+                            true, 32, JSON_THROW_ON_ERROR);
+                    }
+                }
+            }
+        }
+        foreach (['categories', 'items'] as $resource) {
+            $this->assertSame(array_column(self::records($whole, $resource), null, 'id'), $pages[$resource], $resource);
+        }
+        // One exact, single-value, company-scoped lookup per genuinely missing identity; none for real values.
+        $this->assertCount(6, $calls);
+        foreach ($calls as [$table, $column, $count]) {
+            $this->assertSame(1, $count);
+            $this->assertContains([$table, $column], [['categories', 'code'], ['items', 'sku']]);
+        }
+    }
+
+    public function testFailingCollisionLookupFailsThePageClosed(): void {
+        $x = self::derivedFixture();
+        $lookup = static function (string $table, string $column, array $ids): iterable {
+            throw new DomainException('database_invalid_related_scope');
+            yield [];
+        };
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => []];
+        $this->expectException(DomainException::class);
+        (new AkauntingDatabaseBundleConverter())->convertPage(1, 'categories', [$x['companies'][1]['categories'][0]],
+            $lookup, 'synthetic-alpha:1', self::CUTOFF, $report, null);
+    }
 }

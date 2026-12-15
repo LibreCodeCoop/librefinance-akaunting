@@ -139,6 +139,29 @@ price must also be exact. Overprecision or unsupported records stay withheld. No
 Original row values remain available for review. The installed mapping must still pass review, explicit
 confirmation, application and idempotent replay before any claim of supported migration.
 
+### Derived category code and item SKU (provenance and limits)
+
+A category `code` or item `sku` that is genuinely absent in the source (`NULL` or empty) receives a derived value
+`AKC-`/`AKI-` plus the first 32 upper-case hex characters of
+`SHA-256("librefinance-akaunting-derived-v1|<resource>|<instance>:<company>|<row id>")`. The value is a
+LibreFinance-derived identity, not a source value: the raw absence stays in `fields.observed`, and the record
+carries `fields.evidence.derived_identity` (`source_value` `null`/`empty`, method `sha256_workspace_resource_row_id`,
+workspace, row id, `collision_checked`). A present value, valid or not, is never rewritten. The identity is exact
+per instance label, company and row id, so it is deterministic across whole and staged conversion and replays.
+
+Collision proof: the derived value must equal no code/SKU of any row (live, archived or deleted) of the same
+company, compared byte-for-byte. The whole conversion compares against the complete company tables; the staged
+conversion performs one exact, company-scoped read per page and resource (at most 10 derived values), not per
+row. Another company's identical value is not a collision. A collision withholds the row
+(`derived_code_collision` / `derived_sku_collision`) and is counted in `derivedIdentityCollisions`; a failing
+lookup fails the page closed.
+
+Limits: the schema qualification proves no index on `code`/`sku`, so the staged lookup is a company-scoped,
+primary-key-paged scan (indexed only by `company_id`, as in the synthetic fixture). It is bounded in memory and in
+rows returned, but its time is proportional to the company's row count for every page that contains a derived
+row; there is no unindexed per-row query, yet no sub-linear guarantee. The proof covers the snapshot in which it is
+read; a later source code equal to a derived value is not detected.
+
 The three auxiliary tax and document-total resources are carried as source-only records with scoped
 references, raw values and numeric storage evidence. They do not establish canonical tax, subtotal,
 discount or payment semantics and cannot be applied as financial records on their own.

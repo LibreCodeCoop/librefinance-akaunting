@@ -1554,6 +1554,101 @@ try {
     }
     $check('source unchanged by the native mapping workflow', $fingerprint() === $beforeHttp);
     $nativeExecuted = count($failed) === $failedBeforeNative;
+
+    // ---- Derived code/SKU: genuinely missing values only, collision-safe, whole/staged parity ---------------------
+    $preDerived = $fingerprint();
+    $derivedValue = static fn(string $resource, string $label, string $id): string
+        => ($resource === 'items' ? 'AKI-' : 'AKC-') . strtoupper(substr(hash('sha256',
+            'librefinance-akaunting-derived-v1|' . $resource . '|' . $label . '|' . $id), 0, 32));
+    $insertRow = static function (string $table, array $row) use ($root): void {
+        $columns = array_keys($row);
+        $root->prepare('INSERT INTO `' . FIXTURE_PREFIX . $table . '` (`' . implode('`,`', $columns) . '`) VALUES ('
+            . implode(',', array_fill(0, count($columns), '?')) . ')')->execute(array_values($row));
+    };
+    try {
+        foreach ([
+            ['70', '1', null, 'Derived null', 'income'], ['71', '1', '', 'Derived empty', 'expense'],
+            ['72', '1', 'bad code', 'Derived malformed', 'income'], ['73', '1', 'REAL-70', 'Derived real', 'income'],
+            ['74', '1', $derivedValue('categories', 'akaunting-test:1', '75'), 'Derived squatter', 'income'],
+            ['75', '1', null, 'Derived collides', 'income'],
+            // Another source company holding company 1's derived value for row 70 is not a collision.
+            ['76', '2', $derivedValue('categories', 'akaunting-test:1', '70'), 'Foreign squatter', 'income'],
+            ['77', '1', "\0source-code", 'Literal NUL', 'income'],
+        ] as [$id, $company, $code, $name, $type]) {
+            $insertRow('categories', ['id' => $id, 'company_id' => $company, 'code' => $code, 'name' => $name,
+                'type' => $type, 'enabled' => '1']);
+        }
+        foreach ([
+            ['70', null, 'Derived item null', 'product'], ['71', '', 'Derived item empty', 'service'],
+            ['72', 'bad sku', 'Derived item malformed', 'product'], ['73', 'REAL-ITEM', 'Derived item real', 'product'],
+            ['74', $derivedValue('items', 'akaunting-test:1', '75'), 'Derived item squatter', 'product'],
+            ['75', null, 'Derived item collides', 'product'],
+        ] as [$id, $sku, $name, $type]) {
+            $insertRow('items', ['id' => $id, 'company_id' => '1', 'type' => $type, 'name' => $name, 'sku' => $sku,
+                'sale_price' => '1.5', 'enabled' => '1']);
+        }
+        $derivedEvidence = ['company' => 1, 'country' => 'BR', 'region' => '', 'currency' => 'USD', 'precision' => 2,
+            'catalogCurrency' => 'EUR', 'catalogPrecision' => 2];
+        $derivedConverter = new AkauntingDatabaseBundleConverter();
+        $derivedExtraction = $extract($reader, [1]);
+        $sourceCats = array_column($derivedExtraction['companies'][1]['categories'], null, 'id');
+        $sourceItems = array_column($derivedExtraction['companies'][1]['items'], null, 'id');
+        $check('source projection distinguishes SQL NULL, empty text and a literal leading NUL',
+            array_key_exists('code', $sourceCats['70']) && $sourceCats['70']['code'] === null
+            && $sourceCats['71']['code'] === '' && $sourceItems['71']['sku'] === ''
+            && $sourceCats['77']['code'] === DatabaseSchema::LITERAL_MARKER . "\0source-code");
+        $derivedWhole = $derivedConverter->convert($derivedExtraction, 'akaunting-test', [$derivedEvidence]);
+        $derivedReplay = $derivedConverter->convert($extract($reader, [1]), 'akaunting-test', [$derivedEvidence]);
+        $streamed = [];
+        $derivedConverter->stream(new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX), [1], 'akaunting-test',
+            [$derivedEvidence], static function (): void {},
+            static function (int $company, string $resource, array $rows) use (&$streamed): void {
+                foreach ($rows as $row) {
+                    $streamed[$resource][$row['id']] = json_decode(json_encode($row, JSON_THROW_ON_ERROR), true);
+                }
+            });
+        $pick = static function (array $byId): array {
+            $kept = array_filter($byId, static fn($id): bool => (int)$id >= 70, ARRAY_FILTER_USE_KEY);
+            ksort($kept, SORT_NUMERIC);
+            return $kept;
+        };
+        $wholeCat = array_column($records($derivedWhole, 'categories', $workspace), null, 'id');
+        $wholeItem = array_column($records($derivedWhole, 'items', $workspace), null, 'id');
+        $check('derived code: absent values get the stable derived code with provenance, observed absence kept',
+            ($wholeCat['70']['fields']['code'] ?? null) === $derivedValue('categories', 'akaunting-test:1', '70')
+            && array_key_exists('code', $wholeCat['70']['fields']['observed'] ?? []) && $wholeCat['70']['fields']['observed']['code'] === null
+            && ($wholeCat['70']['fields']['evidence']['derived_identity']['source_value'] ?? null) === 'null'
+            && ($wholeCat['71']['fields']['code'] ?? null) === $derivedValue('categories', 'akaunting-test:1', '71')
+            && ($wholeCat['71']['fields']['observed']['code'] ?? null) === ''
+            && ($wholeCat['71']['fields']['evidence']['derived_identity']['source_value'] ?? null) === 'empty');
+        $check('derived code: real and malformed codes are never rewritten',
+            ($wholeCat['73']['fields']['code'] ?? null) === 'REAL-70' && !isset($wholeCat['73']['fields']['evidence']['derived_identity'])
+            && !isset($wholeCat['72']['fields']['layout']) && !isset($wholeCat['72']['fields']['evidence']['derived_identity'])
+            && ($wholeCat['72']['fields']['observed']['code'] ?? null) === 'bad code'
+            && ($wholeCat['74']['fields']['code'] ?? null) === $derivedValue('categories', 'akaunting-test:1', '75'));
+        $check('derived code: a colliding source code quarantines the missing-code row, another company does not collide',
+            !isset($wholeCat['75']['fields']['layout'])
+            && ($wholeCat['75']['fields']['qualification']['withheld'] ?? null) === ['derived_code_collision']
+            && !str_contains($derivedWhole['manifest'] . implode('', $derivedWhole['chunks']), 'Foreign squatter'));
+        $check('derived sku: absent values derive, real/malformed stay, collisions are quarantined',
+            ($wholeItem['70']['fields']['sku'] ?? null) === $derivedValue('items', 'akaunting-test:1', '70')
+            && ($wholeItem['70']['fields']['evidence']['catalog']['sku'] ?? null) === 'derived_from_source_identity'
+            && ($wholeItem['71']['fields']['sku'] ?? null) === $derivedValue('items', 'akaunting-test:1', '71')
+            && !isset($wholeItem['72']['fields']['layout']) && ($wholeItem['73']['fields']['sku'] ?? null) === 'REAL-ITEM'
+            && ($wholeItem['75']['fields']['qualification']['withheld'] ?? null) === ['derived_sku_collision']);
+        $check('derived identity: replay is byte-identical', $derivedWhole['chunks'] === $derivedReplay['chunks']);
+        $check('derived identity: streaming equals whole conversion for categories and items',
+            $pick($wholeCat) === $pick($streamed['categories'] ?? []) && $pick($wholeItem) === $pick($streamed['items'] ?? [])
+            && count($pick($wholeCat)) === 7 && count($pick($wholeItem)) === 6);
+        $check('a literal NUL stays observed and is never derived as an absent code',
+            ($wholeCat['77']['fields']['observed']['code'] ?? null) === "\0source-code"
+            && !isset($wholeCat['77']['fields']['layout'])
+            && !isset($wholeCat['77']['fields']['evidence']['derived_identity']));
+    } finally {
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'categories` WHERE `id` BETWEEN 70 AND 77');
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'items` WHERE `id` BETWEEN 70 AND 75');
+    }
+    $check('source restored after the derived identity fixture', $fingerprint() === $preDerived);
 } catch (Throwable $e) {
     // Class and location only: a driver message could carry connection details.
     $failed[] = 'exception ' . get_class($e) . ' at line ' . $e->getLine();

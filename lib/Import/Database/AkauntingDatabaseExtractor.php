@@ -226,7 +226,7 @@ final class AkauntingDatabaseExtractor {
             $cast = 'CAST(`' . $c . '` AS CHAR CHARACTER SET utf8mb4)';
             return 'IF(LENGTH(' . $cast . ') > ' . DatabaseSchema::MAX_VALUE_BYTES
                 . ", CONCAT(CHAR(0 USING utf8mb4), 'lfa-omitted:', LENGTH(" . $cast . "), ':', SHA2(" . $cast
-                // Compare actual bytes; Unicode collations can equate empty text and NUL.
+                // Compare the actual first byte: Unicode collations can equate an empty string with NUL.
                 . ', 256)), IF(LEFT(CAST(' . $cast . " AS BINARY), 1) = X'00', CONCAT(CHAR(0 USING utf8mb4), "
                 . "'lfa-literal:', " . $cast . '), ' . $cast . ')) AS `' . $c . '`';
         }, $list));
@@ -247,6 +247,13 @@ final class AkauntingDatabaseExtractor {
             'transfers' => ['expense_transaction_id', 'income_transaction_id'],
             // Read all explicit claims inside the same company snapshot.
             'reconciliations' => ['account_id', 'company_id']];
+        if (($table === 'categories' && $column === 'code') || ($table === 'items' && $column === 'sku')) {
+            if ($liveLineLimit !== null) {
+                throw new DomainException('database_invalid_related_scope');
+            }
+            yield from $this->relatedText($company, $table, $column, $ids, $lease);
+            return;
+        }
         if (!isset(DatabaseSchema::tables()[$table]) || ($column !== 'id' && !in_array($column, $allowed[$table] ?? [], true))
             || !array_is_list($ids) || count($ids) > DatabaseSchema::PAGE) {
             throw new DomainException('database_invalid_related_scope');
@@ -292,6 +299,48 @@ final class AkauntingDatabaseExtractor {
                 yield $row;
             }
         } while ($liveLineLimit === null && count($page) === $limit);
+    }
+
+    /**
+     * Company-scoped rows (any state) whose code/SKU equals one of the bounded values EXACTLY. The server
+     * comparison may be case/accent-insensitive; every candidate is re-compared byte-for-byte here and only
+     * exact matches are yielded, ordered and paged by primary key. Values must be in the neutral code alphabet.
+     */
+    private function relatedText(int $company, string $table, string $column, array $values, \stdClass $lease): iterable {
+        if (!array_is_list($values) || count($values) > DatabaseSchema::PAGE) {
+            throw new DomainException('database_invalid_related_scope');
+        }
+        foreach ($values as $value) {
+            if (!is_string($value) || preg_match('/^[A-Z0-9._-]{1,48}$/D', $value) !== 1) {
+                throw new DomainException('database_invalid_related_scope');
+            }
+        }
+        if ($values === []) {
+            return;
+        }
+        $values = array_values(array_unique($values));
+        $wanted = array_fill_keys($values, true);
+        $sql = 'SELECT ' . $this->projection($table) . ' FROM ' . $this->table($table)
+            . ' AS `src` WHERE `src`.`company_id` = ? AND `src`.`' . $column . '` IN ('
+            . implode(', ', array_fill(0, count($values), '?'))
+            . ') AND `src`.`id` > CAST(? AS DECIMAL(20,0)) ORDER BY `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE;
+        $lastId = '0';
+        do {
+            if (!$lease->active) throw new DomainException('database_related_snapshot_closed');
+            $page = $this->run($sql, [$company, ...$values, $lastId]);
+            foreach ($page as $row) {
+                if (!$lease->active) throw new DomainException('database_related_snapshot_closed');
+                $id = (string)$row['id'];
+                if ((string)$row['company_id'] !== (string)$company
+                    || preg_match('/^[1-9][0-9]{0,19}$/D', $id) !== 1 || self::compareId($id, $lastId) <= 0) {
+                    throw new DomainException('database_scope_violation');
+                }
+                $lastId = $id;
+                if (is_string($row[$column] ?? null) && isset($wanted[$row[$column]])) {
+                    yield $row;
+                }
+            }
+        } while (count($page) === DatabaseSchema::PAGE);
     }
 
     private static function compareId(string $a, string $b): int {

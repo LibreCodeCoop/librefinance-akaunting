@@ -319,13 +319,55 @@ final class AkauntingDatabaseBundleConverter {
             $contactActive[$id] = $state === 'active';
             if ($this->qualify('contacts', $row, [], $state)[0] !== null) $contactQualified[$id] = true;
         }
+        $owners = [];
         // Per-row transfer-leg membership is looked up in bounded batches and carried on the row annotation.
         $context = ['cash' => ['legSet' => [], 'annotated' => true] + $cashProof,
             'accountTransactions' => [], 'transactionsComplete' => true, 'ids' => $ids,
             'docRes' => $docRes, 'docCurrency' => $docCurrency, 'lineRes' => $lineRes,
             'contactType' => $contactType, 'lineDoc' => $lineDoc, 'totals' => [], 'evidence' => $evidence,
             'cutoff' => $cutoff, 'contactActive' => $contactActive, 'lines' => [], 'taxDocs' => [],
-            'taxLines' => [], 'taxCatalog' => [], 'payments' => [], 'contactQualified' => $contactQualified, 'docQualified' => []];
+            'taxLines' => [], 'taxCatalog' => [], 'payments' => [], 'contactQualified' => $contactQualified, 'docQualified' => [],
+            // Exact, company-scoped, bounded source lookup of a derived code/SKU: any other row carrying exactly
+            // that value (live, archived or deleted) is a collision. A failing lookup fails the page closed.
+            // The lookup is batched once per page and resource (at most 10 derived values, the page limit), not
+            // once per row. The source schema proves no index on code/sku, so each lookup is a company-scoped
+            // paged scan; batching bounds the scans per page but does not make them indexed.
+            'collide' => static function (string $resource, string $value, string $id) use ($lookup, $page, $table, $label, &$owners): bool {
+                $column = $resource === 'items' ? 'sku' : 'code';
+                $key = $label . '|' . $resource;
+                if (!isset($owners[$key])) {
+                    $values = [$value];
+                    if ($table === $resource) {
+                        foreach ($page as $r) {
+                            $raw = $r[$column] ?? null;
+                            $rid = (string)($r['id'] ?? '');
+                            if (($raw === null || $raw === '') && preg_match('/^[1-9][0-9]{0,19}$/D', $rid) === 1) {
+                                $values[] = self::derivedValue($label, $resource, $rid);
+                            }
+                        }
+                    }
+                    $values = array_values(array_unique($values));
+                    $owners[$key] = ['queried' => array_fill_keys($values, true), 'owners' => []];
+                    foreach ($lookup($resource, $column, $values) as $found) {
+                        if (is_string($found[$column] ?? null) && isset($owners[$key]['queried'][$found[$column]])) {
+                            $owners[$key]['owners'][$found[$column]][(string)($found['id'] ?? '')] = true;
+                        }
+                    }
+                } elseif (!isset($owners[$key]['queried'][$value])) {
+                    $owners[$key]['queried'][$value] = true;
+                    foreach ($lookup($resource, $column, [$value]) as $found) {
+                        if (($found[$column] ?? null) === $value) {
+                            $owners[$key]['owners'][$value][(string)($found['id'] ?? '')] = true;
+                        }
+                    }
+                }
+                foreach (array_keys($owners[$key]['owners'][$value] ?? []) as $owner) {
+                    if ($owner !== $id) {
+                        return true;
+                    }
+                }
+                return false;
+            }];
 
         // Preserve every relevant total amount up to an explicit document
         // capacity, including one overflow row. Compressing nonzero taxes
@@ -646,6 +688,15 @@ final class AkauntingDatabaseBundleConverter {
             'transfers' => [],
             'reconciliations' => [],
             'payments' => $cash['payments'], 'accounts' => $cash['accounts']];
+        // Every source code/SKU of this company only, compared exactly; nothing from another company counts.
+        $known = ['categories' => [], 'items' => []];
+        foreach (['categories' => 'code', 'items' => 'sku'] as $resource => $column) {
+            foreach ($tables[$resource] ?? [] as $r) {
+                if (is_string($r[$column] ?? null)) {
+                    $known[$resource][$r[$column]] = true;
+                }
+            }
+        }
         $context = ['cash' => $cash, 'accountTransactions' => $accountTransactions,
             'transactionsComplete' => isset($tables['transactions']) && is_array($tables['transactions']),
             'ids' => $ids, 'docRes' => $docRes, 'docCurrency' => $docCurrency, 'lineRes' => $lineRes,
@@ -653,7 +704,9 @@ final class AkauntingDatabaseBundleConverter {
             'evidence' => $evidence, 'cutoff' => $cutoff, 'contactActive' => $contactActive, 'lines' => $lines,
             'taxDocs' => $taxDocs, 'taxLines' => $taxLines, 'taxCatalog' => array_column($tables['taxes'] ?? [], null, 'id'),
             'payments' => $payments,
-            'contactQualified' => [], 'docQualified' => []];
+            'contactQualified' => [], 'docQualified' => [],
+            'collide' => static fn(string $resource, string $value, string $id): bool
+                => isset($known[$resource][$value])];
         $built = [];
         foreach ($plan as [$table, $resource, $row]) {
             $record = $this->record($label, $table, $resource, $row, $context, $cutoff, $report);
@@ -829,10 +882,27 @@ final class AkauntingDatabaseBundleConverter {
                 $storage[$column] = $report['numericStorage'][$table . '.' . $column];
             }
         }
+        // A stable identity is derived only for a genuinely absent (NULL or empty) source code/SKU. A present
+        // value, valid or not, is never rewritten. The derived value is proven not to equal any source value
+        // of the same company, otherwise the row is conservatively withheld.
+        $derived = null;
+        if ($resource === 'categories' || ($resource === 'items' && isset($context['evidence']['catalogCurrency'],
+            $context['evidence']['catalogPrecision']))) {
+            $derived = $this->derivedIdentity($label, $resource, $row, $context);
+            $context['derived'] = $derived;
+        }
         $qualified = $this->qualify($resource, $row, $references, $state, $context);
         $canonical = $qualified[0];
         $withheld = $qualified[1];
         $override = $qualified[2] ?? null;
+        $usedDerived = $derived !== null && $canonical !== null && $derived['collision'] === false
+            && ($canonical['code'] ?? $canonical['sku'] ?? null) === $derived['value'];
+        if ($derived !== null) {
+            $key = $usedDerived ? 'derivedIdentities' : ($derived['collision'] ? 'derivedIdentityCollisions' : null);
+            if ($key !== null) {
+                $report[$key][$resource] = ($report[$key][$resource] ?? 0) + 1;
+            }
+        }
         if ($canonical === null && in_array($resource, ['accounts', 'items', 'bills', 'invoices', 'bill_lines', 'invoice_lines'], true)) {
             foreach ($withheld as $reason) {
                 $report['withheldReasons'][$resource][$reason] = ($report['withheldReasons'][$resource][$reason] ?? 0) + 1;
@@ -867,11 +937,16 @@ final class AkauntingDatabaseBundleConverter {
                 $fields['evidence']->$key = (object)$override['evidence'];
             }
             // Positively qualified: canonical layout fields next to (never instead of) the raw evidence.
+            if ($usedDerived) {
+                $fields['evidence']->derived_identity = (object)['field' => $derived['column'],
+                    'source_value' => $derived['source'], 'method' => 'sha256_workspace_resource_row_id',
+                    'workspace' => $label, 'row_id' => $id, 'collision_checked' => true];
+            }
             $fields = $canonical + $fields;
         } elseif ($withheld !== []) {
             $fields['qualification'] = (object)['layout' => null, 'withheld' => $withheld];
         }
-        $versionEvidence = $override !== null && (in_array($resource, ['accounts', 'items'], true)
+        $versionEvidence = ($override !== null || $usedDerived) && ($usedDerived || in_array($resource, ['accounts', 'items'], true)
             || isset($canonical['recorded_withholdings'])
             || in_array('withheld', array_column($override['money'], 'role'), true))
             ? [$row, $canonical, $override] : $row;
@@ -921,7 +996,7 @@ final class AkauntingDatabaseBundleConverter {
             return $this->qualifyAccount($row, $state, $context);
         }
         if ($resource === 'items' && isset($context['evidence']['catalogCurrency'], $context['evidence']['catalogPrecision'])) {
-            return $this->qualifyItem($row, $state, $context['evidence']);
+            return $this->qualifyItem($row, $state, $context['evidence'], $context['derived'] ?? null);
         }
         if (isset(self::MISSING[$resource])) {
             return [null, self::MISSING[$resource]];
@@ -946,6 +1021,13 @@ final class AkauntingDatabaseBundleConverter {
         if ($resource === 'categories') {
             $code = $text('code');
             $type = $text('type');
+            $derived = $context['derived'] ?? null;
+            if ($code === null && $derived !== null) {
+                if ($derived['collision']) {
+                    return [null, ['derived_code_collision']];
+                }
+                $code = $derived['value'];
+            }
             if ($code === null || preg_match('/^[A-Z0-9_-]{2,40}$/D', $code) !== 1) {
                 return [null, ['code_unqualified']];
             }
@@ -1540,13 +1622,21 @@ final class AkauntingDatabaseBundleConverter {
     }
 
     /** The catalog currency is explicitly declared separately from the document currency. */
-    private function qualifyItem(array $row, string $state, array $ev): array {
+    private function qualifyItem(array $row, string $state, array $ev, ?array $derived = null): array {
         $layout = NeutralRecordLayout::forResource('items');
         $sku = $row['sku'] ?? null;
         $name = $row['name'] ?? null;
         $kind = $row['type'] ?? null;
         if ($layout === null || !in_array($state, $layout['states'], true)) {
             return [null, ['state_not_qualified']];
+        }
+        $skuDerived = false;
+        if ($derived !== null && ($sku === null || $sku === '')) {
+            if ($derived['collision']) {
+                return [null, ['derived_sku_collision']];
+            }
+            $sku = $derived['value'];
+            $skuDerived = true;
         }
         if (!is_string($sku) || preg_match('/^[A-Z0-9._-]{1,48}$/D', $sku) !== 1
             || $this->canonicalText($name, 160) === null
@@ -1577,7 +1667,34 @@ final class AkauntingDatabaseBundleConverter {
         }
         return [$fields, [], ['money' => $money, 'references' => [], 'evidence' => [
             'currency' => 'administrator_declared_catalog_currency', 'precision' => $p,
-            'unit_price' => 'source_sale_price']]];
+            'unit_price' => 'source_sale_price'] + ($skuDerived ? ['sku' => 'derived_from_source_identity'] : [])]];
+    }
+
+    /**
+     * Stable derived code/SKU for a genuinely absent (NULL or empty) source value, else null. The value is
+     * derived only from the exact workspace label (instance and source company), resource and row id, and stays
+     * in the neutral alphabet. `collision` is true unless a company-scoped, exact comparison proves that no
+     * source row of the same company carries that value (and true whenever no such proof is available).
+     *
+     * @return ?array{column:string,value:string,source:string,collision:bool}
+     */
+    private function derivedIdentity(string $label, string $resource, array $row, array $context): ?array {
+        $column = $resource === 'items' ? 'sku' : 'code';
+        $raw = $row[$column] ?? null;
+        if (($raw !== null && $raw !== '') || preg_match('/^[1-9][0-9]{0,19}$/D', (string)($row['id'] ?? '')) !== 1) {
+            return null;
+        }
+        $value = self::derivedValue($label, $resource, (string)$row['id']);
+        $collide = $context['collide'] ?? null;
+        $collision = !is_callable($collide) || $collide($resource, $value, (string)$row['id']) !== false;
+        return ['column' => $column, 'value' => $value, 'source' => $raw === null ? 'null' : 'empty',
+            'collision' => $collision];
+    }
+
+    /** Deterministic neutral-alphabet identity of one source row within one exact workspace label. */
+    private static function derivedValue(string $label, string $resource, string $id): string {
+        return ($resource === 'items' ? 'AKI-' : 'AKC-') . strtoupper(substr(hash('sha256',
+            'librefinance-akaunting-derived-v1|' . $resource . '|' . $label . '|' . $id), 0, 32));
     }
 
     /** True when the exact decimal text is zero, false when not, null when it is not provably exact. */
