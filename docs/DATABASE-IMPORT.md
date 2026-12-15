@@ -71,7 +71,9 @@ remove connection. All routes are administrator-only and require the CSRF reques
 Only explicit columns, always filtered by `company_id` (companies: by `id`), with keyset paging on the primary
 key (100 rows per page), of: `accounts`, `categories`, `items`, `contacts`, `documents`, `document_items`,
 `transactions`, `taxes`, `document_totals`, `document_item_taxes`, `item_taxes`, `transfers`,
-`reconciliations`, `currencies`, `media`. Every value is read as text (`CAST(col AS CHAR)`).
+`reconciliations`, `currencies`, `media`. A reader with table-level grants must therefore hold SELECT on all of
+these tables and on `companies`; without any one of them qualification fails closed
+(`database_schema_mismatch`). Every value is read as text (`CAST(col AS CHAR)`).
 
 Mapping to neutral resources: `accounts`, `categories`, `items`, `contacts`, `bills`/`bill_lines` (documents of
 type `bill`), `invoices`/`invoice_lines` (type `invoice`), `other_documents`/`other_document_lines` (any other
@@ -141,10 +143,44 @@ discount or payment semantics and cannot be applied as financial records on thei
 
 Item tax assignments, transfer legs, reconciliation rows, currency/rate definitions and media metadata
 are captured with native IDs and scoped references as source-only evidence. Reconciliation membership
-remains raw text; transfer legs are not yet reconstructed as destination transfers. Attachment paths
+is kept as raw text and is only turned into member references when verified (see below); transfer legs are
+not reconstructed as destination transfers. Attachment paths
 are metadata, not authorization to access files. Neither attachment bytes nor attachment associations
 are verified by this extractor. These are explicitly unavailable (never empty), as are settings,
 which may contain secrets.
+
+### Transfers, reconciliations and payments (issue #5)
+
+`transfers` and `reconciliations` are read through the same connection and consistent snapshot as every other
+table, as **source-only, non-authoritative evidence**: no money row, no posting, no balance and no destination
+journal reference is produced (`authoritative: false`, `destination_reference: unresolved`).
+
+- A transfer is `verified` only when an explicit `transfers` row names two distinct, live legs of the same company
+  (`expense`/`expense-transfer` out, `income`/`income-transfer` in), on two different existing accounts, with exact
+  amounts and a currency equal to each account's, no document, parent or split, and each leg used by exactly one
+  transfer row. With one currency the amounts must be equal; with two currencies no conversion is inferred.
+  Amount alone never pairs rows.
+- Verified legs are excluded from ordinary payment counts and account totals. Legs named by any transfer row that
+  does not verify (shared, deleted, unresolved, cross-company, contradictory) are quarantined: they are reported
+  as `quarantinedLegs`, never counted as ordinary payments, kept as raw text only, and make the account total
+  `complete: false`.
+- A reconciliation is `verified` only when its `transactions` text is a JSON list of positive ids (at most 32) or
+  the selection object `income_<id>` / `expense_<id>` (a non-empty value other than `false` means selected; the
+  value is never an identifier), and every member is a live transaction of the same account with a matching
+  direction, with an ordered period, a reconciled flag for closed records, and no member claimed by another live
+  reconciliation. Anything else is reported with a reason code and never guessed.
+- A selection with more than 32 members cannot be represented by the neutral record (32 references): it stays
+  `unverified` with `unresolved_dependency: neutral_reference_limit`, keeping only the member count and digest.
+  Values over 4096 bytes are replaced by a length and SHA-256 marker and reported as omitted membership.
+- Transfer leg references use the roles `expense_leg` and `income_leg`; a leg that does not resolve inside the
+  company is omitted and marked `unresolved_reference`.
+- The staged (OCC) capture applies the same rules per bounded source page with the same analyzer. Only rows named by
+  the page are fetched, always scoped to one company inside the same read-only snapshot: legs and accounts by id,
+  other `transfers` rows by leg column, and other reconciliations of the same account. At most two competing rows
+  are kept per leg or member (and per account for hidden membership), so memory stays bounded. A transaction named
+  by any `transfers` row, verified or not, is quarantined exactly as in the direct path. A reconciliation with more
+  than 32 members is never verified and reports `member_proof_over_limit` for members it did not look up. Whatever
+  the bounded evidence cannot establish stays `unverified`; staged capture never authorizes an apply.
 
 ## Schema qualification
 
@@ -198,6 +234,10 @@ authorizes an apply.
   not visible in the pinned public handoff and are unverified here.
 - Native application of auxiliary tax assignments, transfers, reconciliation records and currency definitions is
   not established by source capture. Attachment bytes and associations require a separate verified capture.
+  Taxes, document totals, transfers and reconciliations are extracted only as source-only evidence (see above),
+  never as postings.
+- The `income_<id>` / `expense_<id>` reconciliation selection grammar and the plain-leg transfer shape come from
+  an independent read-only observation of Akaunting 3.3.3 and are otherwise unverified.
 - Only a MySQL 8 server with InnoDB is qualified.
 
 ## Large database: staged OCC workflow

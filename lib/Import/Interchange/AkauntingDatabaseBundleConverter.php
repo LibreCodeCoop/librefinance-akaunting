@@ -12,6 +12,7 @@ use DateTimeZone;
 use DomainException;
 use OCA\LibreFinance\Import\Interchange\BundleValidator;
 use OCA\LibreFinance\Import\Interchange\NeutralRecordLayout;
+use OCA\LibreFinanceAkaunting\Import\Database\CashRelationshipExtractor;
 use OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema;
 use OCA\LibreFinanceAkaunting\Import\Database\AkauntingDatabaseExtractor;
 use OCA\LibreFinanceAkaunting\Import\Database\RelatedRowCursor;
@@ -254,6 +255,9 @@ final class AkauntingDatabaseBundleConverter {
             foreach ($needed as $target => $ids) $fetch($target, $ids);
         };
         $fetchReferences($table, $page);
+        // Transfer/reconciliation relationships are proven from bounded, company-scoped evidence of this page only.
+        $cashProof = in_array($table, ['transfers', 'reconciliations'], true)
+            ? $this->streamCashProof($table, $page, $tables, $fetch, $lookup) : [];
         // A line's neutral resource and currency are properties of its parent,
         // not of the row that happens to reference the line.
         $fetch('documents', array_column($tables['document_items'] ?? [], 'document_id'));
@@ -301,7 +305,9 @@ final class AkauntingDatabaseBundleConverter {
             $contactActive[$id] = $state === 'active';
             if ($this->qualify('contacts', $row, [], $state)[0] !== null) $contactQualified[$id] = true;
         }
-        $context = ['accountTransactions' => [], 'transactionsComplete' => true, 'ids' => $ids,
+        // Per-row transfer-leg membership is looked up in bounded batches and carried on the row annotation.
+        $context = ['cash' => ['legSet' => [], 'annotated' => true] + $cashProof,
+            'accountTransactions' => [], 'transactionsComplete' => true, 'ids' => $ids,
             'docRes' => $docRes, 'docCurrency' => $docCurrency, 'lineRes' => $lineRes,
             'contactType' => $contactType, 'lineDoc' => $lineDoc, 'totals' => [], 'evidence' => $evidence,
             'cutoff' => $cutoff, 'contactActive' => $contactActive, 'lines' => [], 'taxDocs' => [],
@@ -351,7 +357,8 @@ final class AkauntingDatabaseBundleConverter {
                 }
                 $fetch('taxes', $taxIds);
                 $context['taxCatalog'] = $tables['taxes'] ?? [];
-                $payments = new RelatedRowCursor($lookup('transactions', 'document_id', $docIds), 'document_id');
+                $payments = new RelatedRowCursor(
+                    $this->annotateLegs($lookup('transactions', 'document_id', $docIds), $lookup), 'document_id');
                 foreach ($docIds as $id) $context['payments'][$id] = $payments->forId($id);
                 if ($table === 'document_items') {
                     // Parent qualification is reproduced from the same source
@@ -367,8 +374,13 @@ final class AkauntingDatabaseBundleConverter {
         }
         if ($table === 'accounts' && $evidence !== null) {
             $accountIds = array_map('strval', array_column($page, 'id'));
-            $transactions = new RelatedRowCursor($lookup('transactions', 'account_id', $accountIds), 'account_id');
+            $transactions = new RelatedRowCursor(
+                $this->annotateLegs($lookup('transactions', 'account_id', $accountIds), $lookup), 'account_id');
             foreach ($accountIds as $id) $context['accountTransactions'][$id] = $transactions->forId($id);
+        }
+        if ($table === 'transactions') {
+            // The page's own rows may be legs of a transfer: look both legs up for exactly these ids.
+            $page = iterator_to_array($this->annotateLegs($page, $lookup), false);
         }
         $built = [];
         foreach ($page as $row) {
@@ -381,6 +393,136 @@ final class AkauntingDatabaseBundleConverter {
             $built[$resource][] = $this->record($label, $table, $resource, $row, $context, $cutoff, $report);
         }
         return $built;
+    }
+
+    /**
+     * Bounded per-page proof of transfer / reconciliation relationships, using the same pure analyzer as the
+     * whole-company path. Only rows named by this page are fetched (company-scoped, by id); sharing and
+     * competing-claim evidence keeps at most two distinct rows per leg / member and per account for hidden
+     * membership, so memory stays bounded however many related rows stream past. Nothing is guessed: whatever the
+     * bounded evidence cannot establish stays unverified with the analyzer's reason codes.
+     *
+     * @param array<string,array<string,array<string,?string>>> $tables
+     * @return array<string,array<string,array<string,mixed>>>
+     */
+    private function streamCashProof(string $table, array $page, array &$tables, callable $fetch, callable $lookup): array {
+        $valid = static fn(string $id): bool => preg_match('/^[1-9][0-9]{0,19}$/D', $id) === 1;
+        $pageIds = [];
+        foreach ($page as $row) {
+            $pageIds[(string)$row['id']] = true;
+        }
+        $rows = [];
+        foreach ($page as $row) {
+            $rows[(string)$row['id']] = $row;
+        }
+        if ($table === 'transfers') {
+            $columns = ['expense_transaction_id', 'income_transaction_id'];
+            $legs = [];
+            foreach ($page as $row) {
+                foreach ($columns as $column) {
+                    $leg = (string)($row[$column] ?? '');
+                    if ($valid($leg)) $legs[$leg] = true;
+                }
+            }
+            $legIds = array_map('strval', array_keys($legs));
+            $fetch('transactions', $legIds);
+            $accountIds = [];
+            foreach ($legIds as $leg) {
+                if (isset($tables['transactions'][$leg])) $accountIds[] = (string)($tables['transactions'][$leg]['account_id'] ?? '');
+            }
+            $fetch('accounts', $accountIds);
+            $seen = [];
+            foreach ($page as $row) {
+                foreach ($columns as $column) {
+                    $leg = (string)($row[$column] ?? '');
+                    if (isset($legs[$leg])) $seen[$leg][(string)$row['id']] = true;
+                }
+            }
+            foreach ($columns as $column) {
+                foreach (array_chunk($legIds, DatabaseSchema::PAGE) as $part) {
+                    foreach ($lookup('transfers', $column, $part) as $other) {
+                        $id = (string)$other['id'];
+                        if (isset($rows[$id])) continue;
+                        $keep = false;
+                        foreach ($columns as $named) {
+                            $leg = (string)($other[$named] ?? '');
+                            if (isset($legs[$leg]) && count($seen[$leg] ?? []) < 2) {
+                                $seen[$leg][$id] = true;
+                                $keep = true;
+                            }
+                        }
+                        if ($keep) $rows[$id] = $other;
+                    }
+                }
+            }
+            $analysis = CashRelationshipExtractor::analyze(['transfers' => array_values($rows),
+                'transactions' => array_values($tables['transactions'] ?? []),
+                'accounts' => array_values($tables['accounts'] ?? [])]);
+            return ['transfers' => array_intersect_key($analysis['transfers'], $pageIds)];
+        }
+
+        // Reconciliations: fetch the claimed members (at most MAX_MEMBERS per row), then stream the same
+        // accounts' other reconciliations keeping only rows that hide membership or contest a wanted member.
+        $cap = CashRelationshipExtractor::MAX_MEMBERS;
+        $wanted = [];
+        $overLimit = [];
+        $seenClaim = [];
+        $hiddenSeen = [];
+        $hiddenReasons = ['membership_omitted', 'membership_depth_exceeded', 'membership_undecodable'];
+        foreach ($page as $row) {
+            [$members, $reasons] = CashRelationshipExtractor::claims($row['transactions'] ?? null);
+            if (count($members) > $cap) {
+                $overLimit[(string)$row['id']] = true;
+                $members = array_slice($members, 0, $cap);
+            }
+            foreach ($members as $member) $wanted[$member] = true;
+            if (($row['deleted_at'] ?? null) !== null) continue;
+            $account = (string)($row['account_id'] ?? '');
+            if (array_intersect($hiddenReasons, $reasons) !== []) {
+                $hiddenSeen[$account] = ($hiddenSeen[$account] ?? 0) + 1;
+            }
+            foreach ($members as $member) $seenClaim[$member][(string)$row['id']] = true;
+        }
+        $fetch('transactions', array_map('strval', array_keys($wanted)));
+        $accountIds = [];
+        foreach ($page as $row) {
+            $account = (string)($row['account_id'] ?? '');
+            if ($valid($account)) $accountIds[$account] = true;
+        }
+        foreach (array_chunk(array_map('strval', array_keys($accountIds)), DatabaseSchema::PAGE) as $part) {
+            foreach ($lookup('reconciliations', 'account_id', $part) as $other) {
+                $id = (string)$other['id'];
+                if (isset($rows[$id]) || ($other['deleted_at'] ?? null) !== null) continue;
+                [$members, $reasons] = CashRelationshipExtractor::claims($other['transactions'] ?? null);
+                $account = (string)($other['account_id'] ?? '');
+                $keep = false;
+                if (array_intersect($hiddenReasons, $reasons) !== [] && ($hiddenSeen[$account] ?? 0) < 2) {
+                    $hiddenSeen[$account] = ($hiddenSeen[$account] ?? 0) + 1;
+                    $keep = true;
+                }
+                foreach ($members as $member) {
+                    if (isset($wanted[$member]) && count($seenClaim[$member] ?? []) < 2) {
+                        $seenClaim[$member][$id] = true;
+                        $keep = true;
+                    }
+                }
+                if ($keep) $rows[$id] = $other;
+            }
+        }
+        $analysis = CashRelationshipExtractor::analyze(['reconciliations' => array_values($rows),
+            'transactions' => array_values($tables['transactions'] ?? []),
+            'accounts' => array_values($tables['accounts'] ?? [])]);
+        $result = array_intersect_key($analysis['reconciliations'], $pageIds);
+        foreach ($result as $id => &$item) {
+            if (isset($overLimit[(string)$id])) {
+                // Members beyond the fetch cap were not looked up: never report them as unresolved, never verify.
+                $item['reasons'] = array_values(array_unique(array_merge(
+                    array_diff($item['reasons'], ['member_unresolved']), ['member_proof_over_limit'])));
+                $item['status'] = 'unverified';
+            }
+        }
+        unset($item);
+        return ['reconciliations' => $result];
     }
 
     private function evidence(array $evidence): array {
@@ -498,7 +640,20 @@ final class AkauntingDatabaseBundleConverter {
         foreach ($tables['transactions'] ?? [] as $tx) {
             $accountTransactions[(string)($tx['account_id'] ?? '')][] = $tx;
         }
-        $context = ['accountTransactions' => $accountTransactions,
+        // Cash relationships (transfer pairs, reconciliation membership, payment shapes) are verified against the
+        // same company-scoped rows; nothing outside them can ever verify a relationship.
+        $cash = CashRelationshipExtractor::analyze($tables);
+        // Legs of verified AND of unverified transfer rows are never ordinary settlement money: the first are
+        // proven transfer movements, the second are incomplete or contradictory evidence kept as raw text only.
+        $cash['transferLegs'] = array_values(array_unique(array_merge($cash['transferLegs'], $cash['quarantinedLegs'])));
+        // Keyed once per company so every per-record check is an isset() lookup, not a list scan.
+        $cash['legSet'] = array_fill_keys($cash['transferLegs'], true);
+        $report['cashRelationships'][$label] = [
+            // Counted per emitted record in record(), after the converter's own downgrades.
+            'transfers' => [],
+            'reconciliations' => [],
+            'payments' => $cash['payments'], 'accounts' => $cash['accounts']];
+        $context = ['cash' => $cash, 'accountTransactions' => $accountTransactions,
             'transactionsComplete' => isset($tables['transactions']) && is_array($tables['transactions']),
             'ids' => $ids, 'docRes' => $docRes, 'docCurrency' => $docCurrency, 'lineRes' => $lineRes,
             'contactType' => $contactType, 'lineDoc' => $lineDoc, 'totals' => $totals,
@@ -550,7 +705,10 @@ final class AkauntingDatabaseBundleConverter {
             }
         }
         $money = [];
-        $shape = $this->unsupportedShape($table, $row);
+        $shape = $this->unsupportedShape($table, $row, $context['cash']['legSet'] ?? [],
+            ($context['cash']['annotated'] ?? false) === true);
+        // The internal annotation is never source evidence: it must not reach observed fields or the version hash.
+        unset($row[self::LEG_KEY]);
         foreach ($cfg['money'] as $column => $currencySource) {
             $text = $row[$column] ?? null;
             if ($text === null) {
@@ -603,6 +761,47 @@ final class AkauntingDatabaseBundleConverter {
             }
             $references[] = ['workspaceId' => $label, 'resource' => $targetResource, 'id' => $value,
                 'role' => $role, 'type' => $type];
+        }
+        $relationship = null;
+        if (in_array($table, ['transfers', 'reconciliations'], true)) {
+            $found = $context['cash'][$table][$id] ?? null;
+            $relationship = $found ?? ['status' => 'unverified', 'reasons' => ['relationship_not_analyzed']];
+            // A leg reference that did not resolve in this company must never read as a verified pair.
+            if ($table === 'transfers' && (($absent['expense_transaction_id'] ?? null) === 'unresolved_reference'
+                || ($absent['income_transaction_id'] ?? null) === 'unresolved_reference')) {
+                $relationship['status'] = 'unverified';
+            }
+            if ($table === 'reconciliations' && $relationship['status'] === 'verified') {
+                foreach ($relationship['members'] as $member) {
+                    if (!isset($context['ids']['settlements'][$member])) {
+                        $relationship['status'] = 'unverified';
+                        $relationship['reasons'][] = 'member_unresolved';
+                        break;
+                    }
+                }
+                if ($relationship['status'] === 'verified' && count($references) + count($relationship['members']) > 32) {
+                    // Never silently drop members: the core record carries at most 32 references.
+                    $relationship['status'] = 'unverified';
+                    $relationship['reasons'][] = 'membership_references_over_limit';
+                    // The neutral record carries at most 32 references; the count and digest above stay as evidence.
+                    $relationship['unresolved_dependency'] = 'neutral_reference_limit';
+                }
+                if ($relationship['status'] === 'verified') {
+                    foreach ($relationship['members'] as $member) {
+                        $references[] = ['workspaceId' => $label, 'resource' => 'settlements', 'id' => (string)$member,
+                            'role' => 'member', 'type' => 'reference'];
+                    }
+                }
+            }
+            if ($table === 'reconciliations' && $relationship['status'] !== 'verified') {
+                $relationship['members'] = [];
+            }
+            // The preview counts the FINAL status of the emitted record, after every downgrade above.
+            $report['cashRelationships'][$label][$table][$relationship['status']]
+                = ($report['cashRelationships'][$label][$table][$relationship['status']] ?? 0) + 1;
+            // Evidence only: no amount, posting, balance or settlement is derived from a relationship.
+            $relationship['authoritative'] = false;
+            $relationship['destination_reference'] = 'unresolved';
         }
         if ($table === 'document_item_taxes') {
             // A line-tax row is only canonical evidence for its line when it names that line's own document.
@@ -664,6 +863,9 @@ final class AkauntingDatabaseBundleConverter {
             'absent' => (object)$absent,
             'evidence' => (object)['table' => $table, 'protocol' => DatabaseSchema::PROTOCOL,
                 'numeric_storage' => (object)$storage]];
+        if ($relationship !== null) {
+            $fields['relationship'] = (object)$relationship;
+        }
         if ($canonical !== null) {
             if ($override !== null) {
                 $key = match ($resource) {
@@ -1039,7 +1241,8 @@ final class AkauntingDatabaseBundleConverter {
             if (($tx['deleted_at'] ?? null) !== null) {
                 continue;
             }
-            if ($this->unsupportedShape('transactions', $tx) !== null
+            if ($this->unsupportedShape('transactions', $tx, $context['cash']['legSet'] ?? [],
+                    ($context['cash']['annotated'] ?? false) === true) !== null
                 || ($tx['type'] ?? null) !== ($bill ? 'expense' : 'income')) {
                 $paymentReasons['paid_ambiguous'] = true;
                 continue;
@@ -1295,7 +1498,8 @@ final class AkauntingDatabaseBundleConverter {
             if (($tx['deleted_at'] ?? null) !== null) {
                 continue;
             }
-            if ($this->unsupportedShape('transactions', $tx) !== null
+            if ($this->unsupportedShape('transactions', $tx, $context['cash']['legSet'] ?? [],
+                    ($context['cash']['annotated'] ?? false) === true) !== null
                 || ($tx['company_id'] ?? null) !== ($row['company_id'] ?? null)
                 || ($tx['currency_code'] ?? null) !== $currency
                 || preg_match('/^1(?:\.0{1,8})?$/D', (string)($tx['currency_rate'] ?? '')) !== 1) {
@@ -1435,12 +1639,75 @@ final class AkauntingDatabaseBundleConverter {
     }
 
     /**
+     * Internal row annotation. It starts with NUL so it can never be a source column name, is stripped from every
+     * incoming row before being set, is honoured only on the convertPage() path and is removed in record().
+     */
+    private const LEG_KEY = "\0lfa-transfer-leg";
+
+    /**
+     * Stream the rows unchanged and in order, annotating each with whether any transfer of the same company
+     * (deleted, unverified, duplicate or otherwise) names it as expense or income leg. Membership is looked up
+     * per bounded batch of ids; only that batch is retained.
+     *
+     * @return \Generator<int,array>
+     */
+    private function annotateLegs(iterable $rows, callable $lookup): \Generator {
+        $batch = [];
+        foreach ($rows as $row) {
+            unset($row[self::LEG_KEY]);
+            $batch[] = $row;
+            if (count($batch) >= DatabaseSchema::PAGE) {
+                yield from $this->annotateBatch($batch, $lookup);
+                $batch = [];
+            }
+        }
+        if ($batch !== []) {
+            yield from $this->annotateBatch($batch, $lookup);
+        }
+    }
+
+    /** @return \Generator<int,array> */
+    private function annotateBatch(array $batch, callable $lookup): \Generator {
+        $want = [];
+        foreach ($batch as $row) {
+            $id = (string)($row['id'] ?? '');
+            if (preg_match('/^[1-9][0-9]{0,19}$/D', $id) === 1) {
+                $want[$id] = true;
+            }
+        }
+        $legs = [];
+        $ids = array_map('strval', array_keys($want));
+        $columns = ['expense_transaction_id', 'income_transaction_id'];
+        foreach ($columns as $column) {
+            foreach (array_chunk($ids, DatabaseSchema::PAGE) as $part) {
+                foreach ($lookup('transfers', $column, $part) as $transfer) {
+                    foreach ($columns as $leg) {
+                        $named = (string)($transfer[$leg] ?? '');
+                        if (isset($want[$named])) {
+                            $legs[$named] = true;
+                        }
+                    }
+                }
+            }
+        }
+        foreach ($batch as $row) {
+            $row[self::LEG_KEY] = isset($legs[(string)($row['id'] ?? '')]);
+            yield $row;
+        }
+    }
+
+    /**
      * Only plain `income`/`expense` transactions without parent or split are ordinary settlements.
      * Anything else (transfer legs, splits, children, unknown types) is unproven evidence.
      */
-    private function unsupportedShape(string $table, array $row): ?string {
+    private function unsupportedShape(string $table, array $row, array $provenLegs = [], bool $annotated = false): ?string {
         if ($table !== 'transactions') {
             return null;
+        }
+        // A plain income/expense row proven to be one leg of an explicit transfer is not an ordinary payment.
+        // The streaming annotation is honoured only where convertPage() itself produced it.
+        if (isset($provenLegs[(string)($row['id'] ?? '')]) || ($annotated && ($row[self::LEG_KEY] ?? null) === true)) {
+            return 'unsupported_transfer_leg';
         }
         $type = $row['type'] ?? null;
         if (in_array($type, ['income-transfer', 'expense-transfer'], true)) {

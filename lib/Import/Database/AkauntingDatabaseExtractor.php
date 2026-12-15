@@ -237,7 +237,11 @@ final class AkauntingDatabaseExtractor {
     private function related(int $company, string $table, string $column, array $ids, \stdClass $lease): iterable {
         $allowed = ['transactions' => ['account_id', 'document_id'],
             'document_items' => ['document_id'], 'document_totals' => ['document_id'],
-            'document_item_taxes' => ['document_id', 'document_item_id']];
+            'document_item_taxes' => ['document_id', 'document_item_id'],
+            // Literal, company-scoped transfer-leg membership lookup for bounded transaction ids.
+            'transfers' => ['expense_transaction_id', 'income_transaction_id'],
+            // Same-account reconciliations, streamed (never retained) to prove competing membership.
+            'reconciliations' => ['account_id']];
         if (!isset(DatabaseSchema::tables()[$table]) || ($column !== 'id' && !in_array($column, $allowed[$table] ?? [], true))
             || !array_is_list($ids) || count($ids) > DatabaseSchema::PAGE) {
             throw new DomainException('database_invalid_related_scope');

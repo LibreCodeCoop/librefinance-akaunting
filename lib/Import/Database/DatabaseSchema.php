@@ -20,6 +20,8 @@ namespace OCA\LibreFinanceAkaunting\Import\Database;
  * Settings (may hold secrets), company domains, attachment bytes and attachment
  * relationships are not extracted. Financial auxiliary rows and media metadata
  * are captured as source evidence, not inferred destination operations.
+ * `transfers` and `reconciliations` are additionally verified as source-only
+ * relationship evidence by CashRelationshipExtractor.
  */
 final class DatabaseSchema {
     public const PROTOCOL = 'akaunting-direct-mysql-schema-v1';
@@ -142,16 +144,22 @@ final class DatabaseSchema {
                 'columns' => ['id' => 'id', 'company_id' => 'id', 'item_id' => 'id', 'tax_id' => 'id'] + $stamps,
                 'money' => [], 'refs' => ['item_id' => ['items', 'item', 'reference'],
                     'tax_id' => ['taxes', 'tax', 'reference']]],
+            // Explicit transfer rows: the only evidence that two transactions are the legs of one transfer.
+            // Source-only: no posting, balance or destination journal is derived from them.
             'transfers' => ['resource' => 'transfers', 'kind' => 'source_only', 'scope' => 'company_id',
                 'columns' => ['id' => 'id', 'company_id' => 'id', 'expense_transaction_id' => 'id',
                     'income_transaction_id' => 'id'] + $stamps,
-                'money' => [], 'refs' => ['expense_transaction_id' => ['transactions', 'from_transaction', 'reference'],
-                    'income_transaction_id' => ['transactions', 'to_transaction', 'reference']]],
+                'money' => [],
+                'refs' => ['expense_transaction_id' => ['transactions', 'expense_leg', 'reference'],
+                    'income_transaction_id' => ['transactions', 'income_leg', 'reference']]],
+            // Historical reconciliation sessions. The `transactions` membership text is kept verbatim; only a
+            // format the analyzer positively recognizes is ever turned into member references.
             'reconciliations' => ['resource' => 'reconciliations', 'kind' => 'source_only', 'scope' => 'company_id',
                 'columns' => ['id' => 'id', 'company_id' => 'id', 'account_id' => 'id', 'started_at' => 'dt',
                     'ended_at' => 'dt', 'closing_balance' => 'm4', 'transactions' => 'text',
                     'reconciled' => 'bool'] + $stamps,
-                'money' => [], 'refs' => ['account_id' => ['accounts', 'account', 'reference']]],
+                'money' => [],
+                'refs' => ['account_id' => ['accounts', 'account', 'reference']]],
             'currencies' => ['resource' => 'currencies', 'kind' => 'source_only', 'scope' => 'company_id',
                 'columns' => ['id' => 'id', 'company_id' => 'id', 'name' => 'text', 'code' => 'text',
                     'rate' => 'm8', 'precision' => 'text', 'symbol' => 'text', 'symbol_first' => 'int',

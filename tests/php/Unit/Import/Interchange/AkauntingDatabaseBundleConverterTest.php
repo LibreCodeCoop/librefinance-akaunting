@@ -459,7 +459,7 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame('99', $transfer['fields']['observed']['income_transaction_id']);
         $this->assertSame('unresolved_reference', $transfer['fields']['absent']['income_transaction_id']);
         $this->assertSame([['workspaceId' => 'synthetic-alpha:1', 'resource' => 'settlements', 'id' => '1',
-            'role' => 'from_transaction', 'type' => 'reference']], $transfer['references']);
+            'role' => 'expense_leg', 'type' => 'reference']], $transfer['references']);
         $this->assertSame('12.3400', self::records($result, 'reconciliations')[0]['fields']['observed']['closing_balance']);
         $this->assertSame('[1]', self::records($result, 'reconciliations')[0]['fields']['observed']['transactions']);
         $this->assertSame('1.12345678', self::records($result, 'currencies')[0]['fields']['observed']['rate']);
@@ -562,6 +562,31 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame('21250', array_column($record['money'], 'minor', 'role')['current_balance']);
         $this->assertSame(11200, $record['fields']->evidence->account->transaction_count);
         $this->assertSame(hash_final($hash), $record['fields']->evidence->account->transaction_ids_sha256);
+    }
+
+    public function testPageLookupQuarantinesNamedTransferLegsWithoutLeakingTheAnnotation(): void {
+        $leg = self::row('transactions', ['id' => '5', 'type' => 'expense', 'amount' => '1.0000',
+            'currency_code' => 'USD', 'currency_rate' => '1', 'account_id' => '1', 'parent_id' => '0']);
+        // A forged source key must neither mark a plain row as a leg nor survive into the record.
+        $plain = self::row('transactions', ['id' => '6', 'type' => 'expense', 'amount' => '1.0000',
+            'currency_code' => 'USD', 'currency_rate' => '1', 'account_id' => '1', 'parent_id' => '0'])
+            + ["\0lfa-transfer-leg" => true];
+        $calls = [];
+        $lookup = static function (string $table, string $column, array $ids) use (&$calls): iterable {
+            $calls[] = [$table, $column, $ids];
+            if ($table === 'transfers' && $column === 'expense_transaction_id') {
+                yield ['id' => '9', 'company_id' => '1', 'expense_transaction_id' => '5', 'income_transaction_id' => '77'];
+            }
+        };
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => []];
+        $built = (new AkauntingDatabaseBundleConverter())->convertPage(1, 'transactions', [$leg, $plain], $lookup,
+            'synthetic-alpha:1', self::CUTOFF, $report)['settlements'];
+        $this->assertSame([], $built[0]['money']);
+        $this->assertSame('unsupported_transfer_leg', $built[0]['fields']->absent->amount);
+        $this->assertSame('10000', $built[1]['money'][0]['minor']);
+        $this->assertStringNotContainsString('lfa-transfer-leg', json_encode($built, JSON_THROW_ON_ERROR));
+        $this->assertContains(['transfers', 'expense_transaction_id', ['5', '6']], $calls);
+        $this->assertContains(['transfers', 'income_transaction_id', ['5', '6']], $calls);
     }
 
     public function testManyPaymentsKeepExactTotalAndBoundedEvidence(): void {
