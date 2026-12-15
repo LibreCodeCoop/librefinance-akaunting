@@ -96,7 +96,8 @@ panel: `company:COUNTRY:CURRENCY:precision[:REGION]`, e.g. `1:BR:BRL:2`. They ar
 defaulted. Without a line for a company its bills, invoices and lines stay withheld
 (`country_not_in_source`).
 
-With a line, a bill or invoice and its lines are offered under the pinned layouts only when **all** of these hold
+With declared evidence, the **untaxed baseline** for offering a bill or invoice and its lines under the
+pinned layouts requires all of the following
 (otherwise the whole document and its lines are withheld with named reasons in
 `fields.qualification.withheld` and the report's `withheldReasons`, and the raw columns stay in
 `fields.observed`):
@@ -116,9 +117,10 @@ With a line, a bill or invoice and its lines are offered under the pinned layout
   status is not proof: `paid` requires paid = total and `partial` requires 0 < paid < total; paid above total
   withholds.
 
-Facts the source cannot prove stay unproven: the destination's fiscal treatment of the declared country/region,
-tax rules for taxed documents, fractional quantities, discounted lines and foreign-currency documents are withheld, not
-guessed.
+The [signed-line and recorded withholding exceptions](#signed-lines-and-recorded-withholding) can also
+qualify. A proven negative adjustment reduces the subtotal, and proven withholding can make the net
+total lower than that subtotal. Unproven tax treatment, fractional quantities, discounted lines and
+foreign-currency documents remain withheld.
 
 ### Accounts and catalog prices
 
@@ -174,13 +176,13 @@ journal reference is produced (`authoritative: false`, `destination_reference: u
   Values over 4096 bytes are replaced by a length and SHA-256 marker and reported as omitted membership.
 - Transfer leg references use the roles `expense_leg` and `income_leg`; a leg that does not resolve inside the
   company is omitted and marked `unresolved_reference`.
-- The staged (OCC) capture applies the same rules per bounded source page with the same analyzer. Only rows named by
-  the page are fetched, always scoped to one company inside the same read-only snapshot: legs and accounts by id,
-  other `transfers` rows by leg column, and other reconciliations of the same account. At most two competing rows
-  are kept per leg or member (and per account for hidden membership), so memory stays bounded. A transaction named
-  by any `transfers` row, verified or not, is quarantined exactly as in the direct path. A reconciliation with more
-  than 32 members is never verified and reports `member_proof_over_limit` for members it did not look up. Whatever
-  the bounded evidence cannot establish stays `unverified`; staged capture never authorizes an apply.
+- The staged (OCC) capture applies the same analyzer within each company's read-only snapshot. Explicit
+  reconciliation claims can conflict across accounts; unreadable membership affects only the reconciliation's
+  own account. With PDO SQLite, staged capture indexes claims once per company in a temporary database.
+  Without that driver, it streams the same claims for each conversion page, retaining only evidence relevant to
+  that page. A transaction named by any `transfers` row is quarantined from ordinary payments exactly as in the
+  direct path. A reconciliation with more than 32 members is never verified and reports
+  `member_proof_over_limit` for members it did not look up. Staged capture never authorizes an apply.
 
 ## Schema qualification
 
@@ -246,9 +248,13 @@ With the core staged-migration contract v1 installed, the same saved direct
 database connection can be used without building or uploading an envelope.
 Run OCC as the Nextcloud server's operating-system user. Choose an enabled
 Nextcloud administrator who has the destination workspace's import capabilities.
-The reviewed connection revision and source company must match the saved
-configuration. The command never accepts a database password on its command
-line and reads the endpoint and credential from one stored revision.
+To review the configuration without running preview, sign in as a Nextcloud administrator and send
+`GET /index.php/apps/librefinance_akaunting/connection` (relative to the Nextcloud installation, using
+the authenticated session and its `requesttoken` header). Check the endpoint, instance ID and selected company
+in the returned `connection` object, then use its `connection.revision` value for `--revision`.
+This endpoint reads the saved settings without scanning the source or returning the password.
+The command reads the endpoint and credential from one stored revision and never accepts a password
+on the command line.
 
 Example (synthetic identifiers; replace them with the authorized values):
 
@@ -301,6 +307,8 @@ Historical movements, reconciliation, unsupported tax layouts, attachments
 and other uncovered source collections remain explicit gaps, not an
 attestation of financial equivalence. It does not activate bank/fiscal
 integrations or make payments.
+
+### Signed lines and recorded withholding
 
 A historical negative whole-quantity line is qualified only if its positive unit
 price, recorded signed total and explicit zero tax/discount agree exactly.

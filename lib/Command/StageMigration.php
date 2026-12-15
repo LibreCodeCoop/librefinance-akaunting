@@ -17,6 +17,7 @@ use OCP\IConfig;
 use OCP\IGroupManager;
 use OCP\IUserManager;
 use OCP\IUserSession;
+use OCP\Server;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputArgument;
 use Symfony\Component\Console\Input\InputInterface;
@@ -32,8 +33,6 @@ use Symfony\Component\Console\Output\OutputInterface;
 final class StageMigration extends Command {
     public function __construct(
         private ConnectionSettings $settings,
-        private AkauntingStagedCaptureService $producer,
-        private StagedMigrationApi $migration,
         private IConfig $config,
         private IUserManager $users,
         private IUserSession $session,
@@ -76,21 +75,23 @@ final class StageMigration extends Command {
             $after = self::integer($input->getOption('after'), 0);
             $mapping = (string)$input->getOption('mapping');
             $confirmed = (bool)$input->getOption('confirmed');
+            if (!class_exists(StagedMigrationApi::class)) throw new DomainException('staged_migration_unavailable');
+            $migration = Server::get(StagedMigrationApi::class);
             $result = match ($action) {
-                'capture' => $this->capture($input, $actorId, $space),
-                'status' => $this->migration->status($space, $id),
-                'verify' => $this->migration->verifyNext($space, $id),
-                'evidence' => $this->migration->bindingEvidence($space, $id),
+                'capture' => $this->capture($input, $actorId, $space, $migration),
+                'status' => $migration->status($space, $id),
+                'verify' => $migration->verifyNext($space, $id),
+                'evidence' => $migration->bindingEvidence($space, $id),
                 'bind' => $confirmed
-                    ? $this->migration->confirmBinding($space, $id, (string)$input->getOption('evidence'),
+                    ? $migration->confirmBinding($space, $id, (string)$input->getOption('evidence'),
                         self::integer($input->getOption('binding-revision'), 0))
                     : throw new DomainException('import_confirmation_required'),
-                'retain' => $this->migration->retain($space, $id, (string)$input->getOption('chain'), $confirmed),
-                'review' => $this->migration->review($space, $id, $resource, $after),
-                'plan' => $this->migration->plan($space, $id, $resource, $after, $mapping),
-                'apply' => $this->migration->apply($space, $id, $resource, $after, $mapping,
+                'retain' => $migration->retain($space, $id, (string)$input->getOption('chain'), $confirmed),
+                'review' => $migration->review($space, $id, $resource, $after),
+                'plan' => $migration->plan($space, $id, $resource, $after, $mapping),
+                'apply' => $migration->apply($space, $id, $resource, $after, $mapping,
                     (string)$input->getOption('plan'), $confirmed),
-                'discard' => $confirmed ? $this->migration->discardNext($space, $id)
+                'discard' => $confirmed ? $migration->discardNext($space, $id)
                     : throw new DomainException('import_confirmation_required'),
                 default => throw new DomainException('invalid_migration_action'),
             };
@@ -111,9 +112,9 @@ final class StageMigration extends Command {
         }
     }
 
-    private function capture(InputInterface $input, string $actorId, int $space): array {
+    private function capture(InputInterface $input, string $actorId, int $space, StagedMigrationApi $migration): array {
         if (!$this->groups->isAdmin($actorId)) throw new DomainException('permission_denied');
-        $this->migration->requireCaptureAccess($space);
+        $migration->requireCaptureAccess($space);
         $company = self::integer($input->getOption('company'), 1);
         $revision = (string)$input->getOption('revision');
         return $this->settings->withConnection(function (array $settings, string $password) use ($company, $space, $revision): array {
@@ -125,7 +126,7 @@ final class StageMigration extends Command {
             }
             $ca = $this->config->getSystemValueString('librefinance_akaunting_db_ca_file', '');
             $pdo = DatabaseConnection::open($settings, $password, $ca === '' ? null : $ca);
-            return $this->producer->capture(new AkauntingDatabaseExtractor($pdo, $settings['prefix']),
+            return Server::get(AkauntingStagedCaptureService::class)->capture(new AkauntingDatabaseExtractor($pdo, $settings['prefix']),
                 $settings['instanceId'], [$company => $space], $settings['evidence'] ?? []);
         });
     }

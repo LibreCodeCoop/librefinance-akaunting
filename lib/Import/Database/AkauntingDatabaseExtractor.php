@@ -134,6 +134,13 @@ final class AkauntingDatabaseExtractor {
         try {
             $qualified = $this->assertQualified();
             $cutoff = (string)$this->run("SELECT DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%dT%H:%i:%sZ') AS `c`", [])[0]['c'];
+            foreach ($companyIds as $company) {
+                $found = $this->run('SELECT CAST(`id` AS CHAR) AS `id` FROM ' . $this->table('companies')
+                    . ' WHERE `id` = ?', [$company]);
+                if ($found === []) {
+                    throw new DomainException('database_company_not_found');
+                }
+            }
             if ($onStart !== null) {
                 $onStart($cutoff, $qualified['storage'], DatabaseSchema::UNAVAILABLE);
             }
@@ -141,11 +148,6 @@ final class AkauntingDatabaseExtractor {
             $bytes = 0;
             $counts = [];
             foreach ($companyIds as $company) {
-                $found = $this->run('SELECT CAST(`id` AS CHAR) AS `id` FROM ' . $this->table('companies')
-                    . ' WHERE `id` = ?', [$company]);
-                if ($found === []) {
-                    throw new DomainException('database_company_not_found');
-                }
                 foreach (DatabaseSchema::order() as $table) {
                     $counts[$company][$table] = 0;
                     $select = $this->projection($table);
@@ -182,8 +184,8 @@ final class AkauntingDatabaseExtractor {
                             // Dependency reads use this very transaction and company. The
                             // capability expires even if the consumer throws or retains it.
                             $lease = (object)['active' => true];
-                            $lookup = fn(string $relatedTable, string $column, array $ids): iterable
-                                => $this->related($company, $relatedTable, $column, $ids, $lease);
+                            $lookup = fn(string $relatedTable, string $column, array $ids, ?int $liveLineLimit = null): iterable
+                                => $this->related($company, $relatedTable, $column, $ids, $lease, $liveLineLimit);
                             try {
                                 $consumePage($company, $table, $page, $pageBytes, $lookup);
                             } finally {
@@ -231,19 +233,25 @@ final class AkauntingDatabaseExtractor {
 
     /**
      * Related rows for a bounded set of positive IDs, ordered by foreign key
-     * and then primary key. No LIMIT on the complete relationship.
-     * The caller may consume the iterator only during its scan callback.
+     * and then primary key. A live-line probe may request just one bounded
+     * read; all other relationships are streamed completely. The iterator
+     * may only be consumed during its scan callback.
      */
-    private function related(int $company, string $table, string $column, array $ids, \stdClass $lease): iterable {
+    private function related(int $company, string $table, string $column, array $ids, \stdClass $lease,
+        ?int $liveLineLimit): iterable {
         $allowed = ['transactions' => ['account_id', 'document_id'],
             'document_items' => ['document_id'], 'document_totals' => ['document_id'],
             'document_item_taxes' => ['document_id', 'document_item_id'],
             // Literal, company-scoped transfer-leg membership lookup for bounded transaction ids.
             'transfers' => ['expense_transaction_id', 'income_transaction_id'],
-            // Same-account reconciliations, streamed (never retained) to prove competing membership.
-            'reconciliations' => ['account_id']];
+            // Read all explicit claims inside the same company snapshot.
+            'reconciliations' => ['account_id', 'company_id']];
         if (!isset(DatabaseSchema::tables()[$table]) || ($column !== 'id' && !in_array($column, $allowed[$table] ?? [], true))
             || !array_is_list($ids) || count($ids) > DatabaseSchema::PAGE) {
+            throw new DomainException('database_invalid_related_scope');
+        }
+        if ($liveLineLimit !== null && ($table !== 'document_items' || $column !== 'document_id'
+            || count($ids) !== 1 || $liveLineLimit < 1 || $liveLineLimit > DatabaseSchema::PAGE)) {
             throw new DomainException('database_invalid_related_scope');
         }
         if ($ids === []) return;
@@ -255,12 +263,14 @@ final class AkauntingDatabaseExtractor {
         $ids = array_values(array_unique($ids));
         $allowedIds = array_fill_keys($ids, true);
         $key = '`src`.`' . $column . '`';
+        $limit = $liveLineLimit ?? DatabaseSchema::PAGE;
+        $liveOnly = $liveLineLimit === null ? '' : ' AND `src`.`deleted_at` IS NULL';
         $sql = 'SELECT ' . $this->projection($table) . ' FROM ' . $this->table($table)
-            . ' AS `src` WHERE `src`.`company_id` = ? AND ' . $key . ' IN ('
+            . ' AS `src` WHERE `src`.`company_id` = ?' . $liveOnly . ' AND ' . $key . ' IN ('
             . implode(', ', array_fill(0, count($ids), 'CAST(? AS DECIMAL(20,0))')) . ') AND ('
             . $key . ' > CAST(? AS DECIMAL(20,0)) OR (' . $key
             . ' = CAST(? AS DECIMAL(20,0)) AND `src`.`id` > CAST(? AS DECIMAL(20,0)))) ORDER BY '
-            . $key . ' ASC, `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE;
+            . $key . ' ASC, `src`.`id` ASC LIMIT ' . $limit;
         $lastKey = '0';
         $lastId = '0';
         do {
@@ -280,7 +290,7 @@ final class AkauntingDatabaseExtractor {
                 $lastId = $id;
                 yield $row;
             }
-        } while (count($page) === DatabaseSchema::PAGE);
+        } while ($liveLineLimit === null && count($page) === $limit);
     }
 
     private static function compareId(string $a, string $b): int {

@@ -16,6 +16,8 @@ use OCA\LibreFinanceAkaunting\Import\Database\CashRelationshipExtractor;
 use OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema;
 use OCA\LibreFinanceAkaunting\Import\Database\AkauntingDatabaseExtractor;
 use OCA\LibreFinanceAkaunting\Import\Database\RelatedRowCursor;
+use OCA\LibreFinanceAkaunting\Import\Database\ReconciliationClaimIndex;
+use PDO;
 
 /**
  * Pure conversion of the rows read by AkauntingDatabaseExtractor into the existing neutral
@@ -173,12 +175,21 @@ final class AkauntingDatabaseBundleConverter {
         $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0,
             'records' => 0, 'companies' => [], 'unavailable' => [], 'numericStorage' => []];
         $cutoff = '';
+        $claimIndex = null;
+        $claimCompany = null;
         $receipt = $source->scan($companyIds,
             function (int $company, string $table, array $page, int $bytes, callable $lookup)
-                use ($instanceId, $declared, $consume, &$report, &$cutoff): void {
+                use ($instanceId, $declared, $consume, &$report, &$cutoff, &$claimIndex, &$claimCompany): void {
+                if ($company !== $claimCompany) {
+                    $claimIndex = null;
+                    $claimCompany = $company;
+                }
+                if ($table === 'reconciliations' && $claimIndex === null && in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+                    $claimIndex = new ReconciliationClaimIndex($lookup('reconciliations', 'company_id', [(string)$company]));
+                }
                 foreach (array_chunk($page, 10) as $part) {
                     $mapped = $this->convertPage($company, $table, $part, $lookup,
-                        $instanceId . ':' . $company, $cutoff, $report, $declared[$company] ?? null);
+                        $instanceId . ':' . $company, $cutoff, $report, $declared[$company] ?? null, $claimIndex);
                     foreach ($mapped as $resource => $records) {
                         $consume($company, $resource, $records);
                         $report['companies'][$company][$resource] += count($records);
@@ -209,27 +220,30 @@ final class AkauntingDatabaseBundleConverter {
 
     /**
      * Resolve exactly the dependencies of one small, company-scoped source
-     * page. Related reads are grouped by their keys and streamed; large
+     * page in ascending primary-key order. Related reads are grouped by their keys and streamed; large
      * accounts and documents do not require a whole transaction collection.
      * The lookup is supplied by the active read-only source snapshot.
      *
-     * @param callable(string,string,list<string>):iterable $lookup
+     * @param callable(string,string,list<string>,?int=):iterable $lookup Optional limit for one parent's live lines.
      * @return array<string,list<array>>
      */
     public function convertPage(int $company, string $table, array $page, callable $lookup,
-        string $label, string $cutoff, array &$report, ?array $evidence = null): array {
+        string $label, string $cutoff, array &$report, ?array $evidence = null,
+        ?ReconciliationClaimIndex $claimIndex = null): array {
         $schema = DatabaseSchema::tables();
         if (!isset($schema[$table]) || !array_is_list($page) || count($page) > 10) {
             $this->fail('database_invalid_page');
         }
         $tables = [];
+        $last = '0';
         foreach ($page as $row) {
             if (($row['company_id'] ?? null) !== (string)$company
                 || preg_match('/^[1-9][0-9]{0,19}$/D', (string)($row['id'] ?? '')) !== 1
-                || isset($tables[$table][$row['id']])) {
+                || self::compareId((string)$row['id'], $last) <= 0) {
                 $this->fail('database_scope_violation');
             }
-            $tables[$table][$row['id']] = $row;
+            $last = (string)$row['id'];
+            $tables[$table][$last] = $row;
         }
         $fetch = function (string $target, array $ids) use (&$tables, $lookup, $company): void {
             $ids = array_values(array_unique(array_filter(array_map('strval', $ids),
@@ -255,9 +269,9 @@ final class AkauntingDatabaseBundleConverter {
             foreach ($needed as $target => $ids) $fetch($target, $ids);
         };
         $fetchReferences($table, $page);
-        // Transfer/reconciliation relationships are proven from bounded, company-scoped evidence of this page only.
+        // Resolve the page relationships against company-scoped snapshot evidence.
         $cashProof = in_array($table, ['transfers', 'reconciliations'], true)
-            ? $this->streamCashProof($table, $page, $tables, $fetch, $lookup) : [];
+            ? $this->streamCashProof($company, $table, $page, $tables, $fetch, $lookup, $claimIndex) : [];
         // A line's neutral resource and currency are properties of its parent,
         // not of the row that happens to reference the line.
         $fetch('documents', array_column($tables['document_items'] ?? [], 'document_id'));
@@ -317,33 +331,35 @@ final class AkauntingDatabaseBundleConverter {
         // capacity, including one overflow row. Compressing nonzero taxes
         // by sign/cardinality would lose the independent withholding proof.
         if ($documents !== []) {
-            uksort($documents, static fn($a, $b): int => strlen((string)$a) <=> strlen((string)$b) ?: strcmp((string)$a, (string)$b));
+            uksort($documents, self::compareId(...));
             $docIds = array_map('strval', array_keys($documents));
             foreach ($lookup('document_totals', 'document_id', $docIds) as $row) {
+                if (($row['deleted_at'] ?? null) !== null) continue;
                 $id = (string)$row['document_id'];
                 if (count($context['totals'][$id] ?? []) > self::MAX_DOCUMENT_TOTAL_ROWS) continue;
                 $context['totals'][$id][] = self::totalEvidence($row);
             }
             if ($evidence !== null) {
                 $lineIds = [];
-                foreach ($lookup('document_items', 'document_id', $docIds) as $row) {
-                    if (($row['deleted_at'] ?? null) !== null) continue;
-                    $id = (string)$row['document_id'];
-                    // The native layout rejects any document above its own
-                    // line capacity. One extra live row proves that case.
-                    if (count($context['lines'][$id] ?? []) > NeutralRecordLayout::MAX_BILL_LINES) continue;
-                    $context['lines'][$id][] = $row;
-                    $lineIds[] = (string)$row['id'];
+                $eligibleDocs = [];
+                foreach ($docIds as $id) {
+                    $limit = NeutralRecordLayout::MAX_BILL_LINES + 1;
+                    foreach ($lookup('document_items', 'document_id', [$id], $limit) as $row) {
+                        if (($row['deleted_at'] ?? null) !== null) continue;
+                        $context['lines'][$id][] = $row;
+                        if (count($context['lines'][$id]) === $limit) break;
+                    }
+                    if (count($context['lines'][$id] ?? []) === $limit) continue;
+                    $eligibleDocs[] = $id;
+                    foreach ($context['lines'][$id] ?? [] as $row) $lineIds[] = (string)$row['id'];
                 }
-                foreach ($lookup('document_item_taxes', 'document_id', $docIds) as $row) {
+                $documentTaxes = $eligibleDocs === [] ? [] : $lookup('document_item_taxes', 'document_id', $eligibleDocs);
+                foreach ($documentTaxes as $row) {
                     if (($row['deleted_at'] ?? null) !== null) continue;
                     $id = (string)$row['document_id'];
                     if (count($context['taxDocs'][$id] ?? []) <= self::MAX_DOCUMENT_TAX_ROWS) {
                         $context['taxDocs'][$id][(string)$row['id']] = true;
                     }
-                }
-                if ($table === 'document_items') {
-                    array_push($lineIds, ...array_map('strval', array_column($page, 'id')));
                 }
                 $taxIds = [];
                 foreach (array_chunk(array_values(array_unique($lineIds)), DatabaseSchema::PAGE) as $part) {
@@ -357,9 +373,11 @@ final class AkauntingDatabaseBundleConverter {
                 }
                 $fetch('taxes', $taxIds);
                 $context['taxCatalog'] = $tables['taxes'] ?? [];
-                $payments = new RelatedRowCursor(
-                    $this->annotateLegs($lookup('transactions', 'document_id', $docIds), $lookup), 'document_id');
-                foreach ($docIds as $id) $context['payments'][$id] = $payments->forId($id);
+                if ($eligibleDocs !== []) {
+                    $payments = new RelatedRowCursor(
+                        $this->annotateLegs($lookup('transactions', 'document_id', $eligibleDocs), $lookup), 'document_id');
+                    foreach ($eligibleDocs as $id) $context['payments'][$id] = $payments->forId($id);
+                }
                 if ($table === 'document_items') {
                     // Parent qualification is reproduced from the same source
                     // snapshot. Its diagnostics belong to its own source page.
@@ -397,15 +415,14 @@ final class AkauntingDatabaseBundleConverter {
 
     /**
      * Bounded per-page proof of transfer / reconciliation relationships, using the same pure analyzer as the
-     * whole-company path. Only rows named by this page are fetched (company-scoped, by id); sharing and
-     * competing-claim evidence keeps at most two distinct rows per leg / member and per account for hidden
-     * membership, so memory stays bounded however many related rows stream past. Nothing is guessed: whatever the
-     * bounded evidence cannot establish stays unverified with the analyzer's reason codes.
+     * whole-company path. Legs, members and accounts are fetched by id. Transfer claimants are capped per leg;
+     * reconciliation claims come from the company snapshot, with hidden membership scoped to each account.
      *
      * @param array<string,array<string,array<string,?string>>> $tables
      * @return array<string,array<string,array<string,mixed>>>
      */
-    private function streamCashProof(string $table, array $page, array &$tables, callable $fetch, callable $lookup): array {
+    private function streamCashProof(int $company, string $table, array $page, array &$tables, callable $fetch,
+        callable $lookup, ?ReconciliationClaimIndex $claimIndex): array {
         $valid = static fn(string $id): bool => preg_match('/^[1-9][0-9]{0,19}$/D', $id) === 1;
         $pageIds = [];
         foreach ($page as $row) {
@@ -439,19 +456,19 @@ final class AkauntingDatabaseBundleConverter {
                 }
             }
             foreach ($columns as $column) {
-                foreach (array_chunk($legIds, DatabaseSchema::PAGE) as $part) {
-                    foreach ($lookup('transfers', $column, $part) as $other) {
+                foreach ($legIds as $requested) {
+                    if (count($seen[$requested] ?? []) >= 2) continue;
+                    foreach ($lookup('transfers', $column, [$requested]) as $other) {
                         $id = (string)$other['id'];
                         if (isset($rows[$id])) continue;
-                        $keep = false;
+                        $rows[$id] = $other;
                         foreach ($columns as $named) {
                             $leg = (string)($other[$named] ?? '');
                             if (isset($legs[$leg]) && count($seen[$leg] ?? []) < 2) {
                                 $seen[$leg][$id] = true;
-                                $keep = true;
                             }
                         }
-                        if ($keep) $rows[$id] = $other;
+                        if (count($seen[$requested] ?? []) >= 2) break;
                     }
                 }
             }
@@ -461,57 +478,28 @@ final class AkauntingDatabaseBundleConverter {
             return ['transfers' => array_intersect_key($analysis['transfers'], $pageIds)];
         }
 
-        // Reconciliations: fetch the claimed members (at most MAX_MEMBERS per row), then stream the same
-        // accounts' other reconciliations keeping only rows that hide membership or contest a wanted member.
-        $cap = CashRelationshipExtractor::MAX_MEMBERS;
+        // Explicit claims are company-wide; only hidden membership is scoped to the row's account.
         $wanted = [];
+        $claimMembers = [];
+        $accounts = [];
         $overLimit = [];
-        $seenClaim = [];
-        $hiddenSeen = [];
-        $hiddenReasons = ['membership_omitted', 'membership_depth_exceeded', 'membership_undecodable'];
         foreach ($page as $row) {
-            [$members, $reasons] = CashRelationshipExtractor::claims($row['transactions'] ?? null);
-            if (count($members) > $cap) {
+            [$members] = CashRelationshipExtractor::claims($row['transactions'] ?? null);
+            foreach ($members as $member) $claimMembers[$member] = true;
+            if (count($members) > CashRelationshipExtractor::MAX_MEMBERS) {
                 $overLimit[(string)$row['id']] = true;
-                $members = array_slice($members, 0, $cap);
+                $members = array_slice($members, 0, CashRelationshipExtractor::MAX_MEMBERS);
             }
             foreach ($members as $member) $wanted[$member] = true;
-            if (($row['deleted_at'] ?? null) !== null) continue;
-            $account = (string)($row['account_id'] ?? '');
-            if (array_intersect($hiddenReasons, $reasons) !== []) {
-                $hiddenSeen[$account] = ($hiddenSeen[$account] ?? 0) + 1;
-            }
-            foreach ($members as $member) $seenClaim[$member][(string)$row['id']] = true;
+            $accounts[(string)($row['account_id'] ?? '')] = true;
         }
         $fetch('transactions', array_map('strval', array_keys($wanted)));
-        $accountIds = [];
-        foreach ($page as $row) {
-            $account = (string)($row['account_id'] ?? '');
-            if ($valid($account)) $accountIds[$account] = true;
-        }
-        foreach (array_chunk(array_map('strval', array_keys($accountIds)), DatabaseSchema::PAGE) as $part) {
-            foreach ($lookup('reconciliations', 'account_id', $part) as $other) {
-                $id = (string)$other['id'];
-                if (isset($rows[$id]) || ($other['deleted_at'] ?? null) !== null) continue;
-                [$members, $reasons] = CashRelationshipExtractor::claims($other['transactions'] ?? null);
-                $account = (string)($other['account_id'] ?? '');
-                $keep = false;
-                if (array_intersect($hiddenReasons, $reasons) !== [] && ($hiddenSeen[$account] ?? 0) < 2) {
-                    $hiddenSeen[$account] = ($hiddenSeen[$account] ?? 0) + 1;
-                    $keep = true;
-                }
-                foreach ($members as $member) {
-                    if (isset($wanted[$member]) && count($seenClaim[$member] ?? []) < 2) {
-                        $seenClaim[$member][$id] = true;
-                        $keep = true;
-                    }
-                }
-                if ($keep) $rows[$id] = $other;
-            }
-        }
-        $analysis = CashRelationshipExtractor::analyze(['reconciliations' => array_values($rows),
+        $claims = $claimIndex !== null ? $claimIndex->evidence($claimMembers, $accounts)
+            : ReconciliationClaimIndex::forPage(
+                $lookup('reconciliations', 'company_id', [(string)$company]), $claimMembers, $accounts);
+        $analysis = CashRelationshipExtractor::analyze(['reconciliations' => $page,
             'transactions' => array_values($tables['transactions'] ?? []),
-            'accounts' => array_values($tables['accounts'] ?? [])]);
+            'accounts' => array_values($tables['accounts'] ?? [])], $claims);
         $result = array_intersect_key($analysis['reconciliations'], $pageIds);
         foreach ($result as $id => &$item) {
             if (isset($overLimit[(string)$id])) {
@@ -523,6 +511,10 @@ final class AkauntingDatabaseBundleConverter {
         }
         unset($item);
         return ['reconciliations' => $result];
+    }
+
+    private static function compareId(string $a, string $b): int {
+        return strlen($a) <=> strlen($b) ?: strcmp($a, $b);
     }
 
     private function evidence(array $evidence): array {
@@ -607,6 +599,7 @@ final class AkauntingDatabaseBundleConverter {
         }
         $totals = [];
         foreach ($tables['document_totals'] ?? [] as $t) {
+            if (($t['deleted_at'] ?? null) !== null) continue;
             // Only totals that belong to a document of this company and carry the same document type.
             $id = (string)($t['document_id'] ?? '');
             if (count($totals[$id] ?? []) <= self::MAX_DOCUMENT_TOTAL_ROWS) $totals[$id][] = self::totalEvidence($t);
@@ -1114,9 +1107,8 @@ final class AkauntingDatabaseBundleConverter {
                 $why[] = 'discount_not_zero';
             }
         }
-        $sourceTotals = $context['totals'][$id] ?? [];
-        if (count($sourceTotals) > self::MAX_DOCUMENT_TOTAL_ROWS) $why[] = 'too_many_total_rows';
-        $rows = array_values(array_filter($sourceTotals, static fn(array $t): bool => !$t['deleted']));
+        $rows = $context['totals'][$id] ?? [];
+        if (count($rows) > self::MAX_DOCUMENT_TOTAL_ROWS) $why[] = 'too_many_total_rows';
         $byCode = [];
         foreach ($rows as $t) {
             // A total row must carry the same document type as its document; otherwise it is another
@@ -1384,6 +1376,8 @@ final class AkauntingDatabaseBundleConverter {
             } elseif (!$zero) {
                 $why[] = 'discount_not_zero';
             }
+        } elseif ($quantity !== null && $quantity < 0) {
+            $why[] = 'discount_ambiguous';
         }
         $gross = null;
         if ($quantity !== null && $price !== null) {
@@ -1455,7 +1449,7 @@ final class AkauntingDatabaseBundleConverter {
 
     private static function totalEvidence(array $row): array {
         return ['code' => $row['code'] ?? null, 'amount' => $row['amount'] ?? null,
-            'type' => $row['type'] ?? null, 'deleted' => ($row['deleted_at'] ?? null) !== null];
+            'type' => $row['type'] ?? null];
     }
 
     /**

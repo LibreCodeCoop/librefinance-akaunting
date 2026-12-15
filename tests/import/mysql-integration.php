@@ -59,6 +59,7 @@ use OCA\LibreFinance\Import\Interchange\BundleValidator;
 use OCA\LibreFinanceAkaunting\Controller\ConnectionController;
 use OCA\LibreFinanceAkaunting\Import\Database\AkauntingDatabaseExtractor;
 use OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema;
+use OCA\LibreFinanceAkaunting\Import\Database\ReconciliationClaimIndex;
 use OCA\LibreFinanceAkaunting\Import\Interchange\AkauntingDatabaseBundleConverter;
 use OCA\LibreFinanceAkaunting\Service\ConnectionSettings;
 use OCA\LibreFinanceAkaunting\Service\DatabaseConnection;
@@ -113,6 +114,7 @@ $config = ['host' => FIXTURE_HOST, 'port' => FIXTURE_PORT, 'database' => FIXTURE
 $root = null;
 $settings = null;
 $nativeExecuted = false;
+$stagedExecuted = false;
 
 $records = static function (array $result, string $resource, string $workspace): array {
     $out = [];
@@ -298,6 +300,14 @@ try {
         && $records($other, 'accounts', 'akaunting-test:2')[0]['id'] === '5'
         && !str_contains(implode('', $other['chunks']), 'Synthetic Cash'));
     $check('unknown company is refused', $throws(fn() => $extract($reader, [999]), 'database_company_not_found'));
+    $scanEvents = [];
+    $scan = new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX);
+    $onStart = static function () use (&$scanEvents): void { $scanEvents[] = 'start'; };
+    $onPage = static function () use (&$scanEvents): void { $scanEvents[] = 'page'; };
+    $check('missing later company is refused before capture starts',
+        $throws(fn() => $scan->scan([1, 999], $onPage, $onStart), 'database_company_not_found') && $scanEvents === []);
+    $scan->scan([1, 2], $onPage, $onStart);
+    $check('valid company selection starts capture before its first page', array_slice($scanEvents, 0, 2) === ['start', 'page']);
     $check('source unchanged by extraction', $fingerprint() === $before);
 
     // ---- Cash relationships (#5): same connection, same consistent snapshot, synthetic rows only ---------------
@@ -432,18 +442,22 @@ try {
                 'income_transaction_id' => $in] + $cashStamp);
         }
         $cashInsert('reconciliations', $cashRecon('51', '[61]', '0'));
-        $cashInsert('reconciliations', $cashRecon('52', '[61]', '0'));
+        $cashInsert('reconciliations', ['account_id' => '33'] + $cashRecon('52', '[61]', '0'));
         $cashInsert('reconciliations', ['account_id' => '33'] + $cashRecon('54', '[62]', '0'));
         $cashInsert('reconciliations', $cashRecon('53', '[' . implode(',', range(101, 140)) . ']', '0'));
         $stageConverter = new AkauntingDatabaseBundleConverter();
         $stageReport = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => []];
         $staged = [];
+        $claimIndex = null;
         (new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX))->scan([1], static function (int $company, string $table,
-            array $page, int $bytes, callable $lookup) use (&$staged, &$stageReport, $stageConverter): void {
+            array $page, int $bytes, callable $lookup) use (&$staged, &$stageReport, $stageConverter, &$claimIndex): void {
             if (!in_array($table, ['transfers', 'reconciliations'], true)) return;
-            foreach (array_chunk($page, 10) as $part) {
+            if ($table === 'reconciliations' && $claimIndex === null && in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+                $claimIndex = new ReconciliationClaimIndex($lookup('reconciliations', 'company_id', [(string)$company]));
+            }
+            foreach (array_chunk($page, 1) as $part) {
                 foreach ($stageConverter->convertPage($company, $table, $part, $lookup, 'akaunting-test:1',
-                    '2026-12-02T23:23:01Z', $stageReport) as $list) {
+                    '2026-12-02T23:23:01Z', $stageReport, null, $claimIndex) as $list) {
                     foreach ($list as $r) $staged[$table][$r['id']] = json_decode(json_encode($r), true);
                 }
             }
@@ -475,11 +489,14 @@ try {
             && in_array('membership_too_large', $rel($staged['reconciliations']['53'])['reasons'], true)
             && ($rel($staged['reconciliations']['53'])['members_sha256'] ?? null) === ($rel($directRecons['53'])['members_sha256'] ?? 'x')
             && ($staged['reconciliations']['54']['money'] ?? null) === []);
+        $statusMap = static function (array $records) use ($rel): array {
+            $map = array_map(static fn(array $r): ?string => $rel($r)['status'] ?? null, $records);
+            ksort($map, SORT_STRING);
+            return $map;
+        };
         $check('staged status matches direct for every transfer and reconciliation of the company',
-            array_map(static fn(array $r): ?string => $rel($r)['status'] ?? null, $staged['transfers'])
-                === array_map(static fn(array $r): ?string => $rel($r)['status'] ?? null, array_intersect_key($directTransfers, $staged['transfers']))
-            && array_map(static fn(array $r): ?string => $rel($r)['status'] ?? null, $staged['reconciliations'])
-                === array_map(static fn(array $r): ?string => $rel($r)['status'] ?? null, array_intersect_key($directRecons, $staged['reconciliations'])));
+            $statusMap($staged['transfers']) === $statusMap($directTransfers)
+            && $statusMap($staged['reconciliations']) === $statusMap($directRecons));
     } finally {
         foreach (['reconciliations' => '51,52,53,54', 'transfers' => '51,52,53,54,55', 'transactions' => '61,62,63,64,65,66,67,68'] as $table => $ids) {
             $root->exec('DELETE FROM `' . FIXTURE_PREFIX . $table . '` WHERE `id` IN (' . $ids . ')');
@@ -1348,7 +1365,7 @@ try {
         }
         $cap = ['--capture' => $run['id']];
         $check('configured credential feeds the persistent store without a JSON envelope',
-            !$leaks($raw) && !isset($reply['manifest'], $reply['chunks'])
+            !$leaks($raw) && !array_key_exists('manifest', $reply) && !array_key_exists('chunks', $reply)
             && $run['counts']['bills'] === 5 && $run['counts']['contacts'] === 2
             && $reply['applyAuthorized'] === false);
         try {
@@ -1492,7 +1509,7 @@ try {
             [$code, $discard] = $invoke('discard', $cap + ['--confirmed' => true]);
             $check('configured migration cannot discard retained original evidence',
                 $code !== 0 && ($discard['error'] ?? null) === 'capture_retained');
-            echo "LF_AKAUNTING_STAGED_NATIVE_MAPPING_PASS\n";
+            $stagedExecuted = true;
         } finally {
             if (($run['state'] ?? null) !== 'retained') {
                 // Only unfinished synthetic captures may be removed.
@@ -1535,6 +1552,9 @@ try {
 if ($failed !== []) {
     fwrite(STDERR, 'FAILED: ' . implode('; ', $failed) . "\n");
     exit(1);
+}
+if ($stagedExecuted) {
+    echo "LF_AKAUNTING_STAGED_NATIVE_MAPPING_PASS\n";
 }
 if ($nativeExecuted) {
     // Printed only after the installed review, plan, apply and replay assertions above all passed.

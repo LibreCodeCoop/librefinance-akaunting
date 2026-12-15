@@ -31,11 +31,13 @@ final class CashRelationshipExtractor {
 
     /**
      * @param array<string,list<array<string,?string>>> $tables Rows of one company, keyed by table name.
+     * @param ?array{array<string,int>,array<string,array<string,bool>>} $claimEvidence
+     *     Snapshot-wide member claim counts and hidden claimant IDs keyed by account, when analyzing a page.
      * @return array{transfers:array<string,array<string,mixed>>,reconciliations:array<string,array<string,mixed>>,
      *     payments:array<string,mixed>,transferLegs:list<string>,quarantinedLegs:list<string>,
      *     accounts:array<string,array<string,mixed>>}
      */
-    public static function analyze(array $tables): array {
+    public static function analyze(array $tables, ?array $claimEvidence = null): array {
         $tx = [];
         foreach ($tables['transactions'] ?? [] as $row) {
             $tx[(string)$row['id']] = $row;
@@ -64,7 +66,7 @@ final class CashRelationshipExtractor {
                 $transferLegs[$transfers[$id]['income']] = true;
             }
         }
-        $reconciliations = self::reconciliations($tables['reconciliations'] ?? [], $tx, $accounts);
+        $reconciliations = self::reconciliations($tables['reconciliations'] ?? [], $tx, $accounts, $claimEvidence);
 
         // Every leg named by ANY transfers row that did not verify is incomplete or contradictory transfer
         // evidence: it is quarantined from ordinary payments and totals, never counted as a plain payment.
@@ -218,7 +220,7 @@ final class CashRelationshipExtractor {
      * @param array<string,array<string,?string>> $accounts
      * @return array<string,array<string,mixed>>
      */
-    private static function reconciliations(array $rows, array $tx, array $accounts): array {
+    private static function reconciliations(array $rows, array $tx, array $accounts, ?array $claimEvidence): array {
         $result = [];
         $claims = [];
         $hidden = [];
@@ -231,10 +233,7 @@ final class CashRelationshipExtractor {
             }
             $account = (string)($row['account_id'] ?? '');
             $accountOf[$id] = $account;
-            if (($row['deleted_at'] ?? null) === null
-                && (in_array('membership_omitted', $reasons, true)
-                    || in_array('membership_depth_exceeded', $reasons, true)
-                    || in_array('membership_undecodable', $reasons, true))) {
+            if ($claimEvidence === null && ($row['deleted_at'] ?? null) === null && self::hidesMembership($reasons)) {
                 // Hidden membership may select any transaction: it cannot be excluded from other claims.
                 $hidden[$account][$id] = true;
             }
@@ -284,8 +283,8 @@ final class CashRelationshipExtractor {
                 if (($row['reconciled'] ?? null) === '1' && ($leg['reconciled'] ?? null) !== '1') {
                     $reasons[] = 'member_not_marked_reconciled';
                 }
-                if (($row['deleted_at'] ?? null) === null) {
-                    $claims[$member][] = $id;
+                if ($claimEvidence === null && ($row['deleted_at'] ?? null) === null) {
+                    $claims[$member] = ($claims[$member] ?? 0) + 1;
                 }
             }
             $sorted = $members;
@@ -297,6 +296,7 @@ final class CashRelationshipExtractor {
                 'members_sha256' => hash('sha256', implode(',', $sorted))]
                 + ($overLimit ? ['unresolved_dependency' => 'neutral_reference_limit'] : []);
         }
+        if ($claimEvidence !== null) [$claims, $hidden] = $claimEvidence;
         foreach ($result as $id => &$item) {
             foreach ($hidden[$accountOf[$id] ?? ''] ?? [] as $other => $unused) {
                 // Open or closed, a live reconciliation with hidden membership may select the same transactions.
@@ -306,7 +306,7 @@ final class CashRelationshipExtractor {
                 }
             }
             foreach ($item['members'] as $member) {
-                if (count($claims[$member] ?? []) > 1) {
+                if (($claims[$member] ?? 0) > 1) {
                     $item['reasons'][] = 'member_in_multiple_reconciliations';
                     break;
                 }
@@ -316,6 +316,11 @@ final class CashRelationshipExtractor {
         }
         unset($item);
         return $result;
+    }
+
+    public static function hidesMembership(array $reasons): bool {
+        return array_intersect(['membership_omitted', 'membership_depth_exceeded', 'membership_undecodable'],
+            $reasons) !== [];
     }
 
     /**
