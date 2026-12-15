@@ -231,7 +231,10 @@ final class CashRelationshipExtractor {
             }
             $account = (string)($row['account_id'] ?? '');
             $accountOf[$id] = $account;
-            if (($row['deleted_at'] ?? null) === null && in_array('membership_omitted', $reasons, true)) {
+            if (($row['deleted_at'] ?? null) === null
+                && (in_array('membership_omitted', $reasons, true)
+                    || in_array('membership_depth_exceeded', $reasons, true)
+                    || in_array('membership_undecodable', $reasons, true))) {
                 // Hidden membership may select any transaction: it cannot be excluded from other claims.
                 $hidden[$account][$id] = true;
             }
@@ -385,6 +388,11 @@ final class CashRelationshipExtractor {
         // large number there is still ambiguous (float) and rejected.
         $flags = str_starts_with(ltrim($text), '[') ? JSON_BIGINT_AS_STRING : 0;
         $decoded = json_decode($text, false, 8, $flags);
+        if ($decoded === null && json_last_error() === JSON_ERROR_DEPTH) {
+            // Valid-looking JSON nested beyond the bounded depth: explicit selections elsewhere in the same text
+            // cannot be read, so they cannot be excluded from other claims. Treated like hidden membership.
+            return [[], ['membership_format_unrecognized', 'membership_depth_exceeded'], []];
+        }
         if (is_array($decoded)) {
             if ($decoded === []) {
                 return [[], ['membership_format_unrecognized'], []];
@@ -416,6 +424,11 @@ final class CashRelationshipExtractor {
                 $reasons[] = 'membership_too_large';
             }
             return [$ids, $reasons, []];
+        }
+        if ($decoded === null || is_scalar($decoded)) {
+            // Truncated/corrupt text (syntax error) or a bare scalar: the claims are unknown, so the text is
+            // treated like hidden membership and contests competing reconciliations of the same account.
+            return [[], ['membership_format_unrecognized', 'membership_undecodable'], []];
         }
         if (!$decoded instanceof \stdClass) {
             return [[], ['membership_format_unrecognized'], []];

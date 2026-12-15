@@ -529,6 +529,40 @@ final class CashRelationshipExtractorTest extends TestCase {
         $this->assertSame('unverified', $r['2']['status']);
     }
 
+    public function testDepthExceededMembershipHidesClaimsAndContestsCompetitors(): void {
+        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5'), self::tx('11', 'income', '1', 'USD', '5')],
+            'reconciliations' => [
+                self::reconRow('1', '{"income_10":"1","income_11":[[[[[[[[[1]]]]]]]]]}'),
+                self::reconRow('2', '[10]')]];
+        $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+        $this->assertSame('unverified', $r['1']['status']);
+        $this->assertContains('membership_format_unrecognized', $r['1']['reasons']);
+        $this->assertSame('unverified', $r['2']['status']);
+        $this->assertContains('competing_membership_unavailable', $r['2']['reasons']);
+    }
+
+    public function testTruncatedOrScalarMembershipHidesClaimsAndContestsCompetitors(): void {
+        foreach (['{"income_10":"1"', '5', '"x"', 'null'] as $text) {
+            $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5')],
+                'reconciliations' => [self::reconRow('1', $text), self::reconRow('2', '[10]')]];
+            $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+            $this->assertSame('unverified', $r['1']['status'], $text);
+            $this->assertContains('membership_undecodable', $r['1']['reasons'], $text);
+            $this->assertSame('unverified', $r['2']['status'], $text);
+            $this->assertContains('competing_membership_unavailable', $r['2']['reasons'], $text);
+        }
+    }
+
+    public function testValidDecodableCompetitorStaysVerifiedPositiveControl(): void {
+        $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5'),
+            self::tx('11', 'income', '1', 'USD', '5')],
+            'reconciliations' => [self::reconRow('1', '{"income_11":"1"}'), self::reconRow('2', '[10]')]];
+        $r = CashRelationshipExtractor::analyze(self::tables($t))['reconciliations'];
+        $this->assertSame('verified', $r['1']['status']);
+        $this->assertSame('verified', $r['2']['status']);
+        $this->assertNotContains('competing_membership_unavailable', $r['2']['reasons']);
+    }
+
     public function testNumericKeyObjectIsNotAnIdList(): void {
         $t = self::base() + ['transactions' => [self::tx('10', 'income', '1', 'USD', '5')], 'reconciliations' => [
             self::reconRow('1', '{"0":10}'), self::reconRow('2', '[10]')]];
