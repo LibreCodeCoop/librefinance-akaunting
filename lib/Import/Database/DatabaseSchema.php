@@ -17,9 +17,9 @@ namespace OCA\LibreFinanceAkaunting\Import\Database;
  * floating point, so decimal intent is never proven by the schema: the converter
  * keeps the raw textual rendering and reports values it cannot read exactly.
  *
- * Not read at all: `settings` (may hold secrets), `companies.domain`, taxes,
- * item_taxes, document_item_taxes, document_totals, transfers, reconciliations,
+ * Not read at all: `settings` (may hold secrets), `companies.domain`, item_taxes,
  * media and currencies. They are reported as unavailable, never as empty.
+ * `transfers` and `reconciliations` are read as source-only relationship evidence.
  */
 final class DatabaseSchema {
     public const PROTOCOL = 'akaunting-direct-mysql-schema-v1';
@@ -36,8 +36,7 @@ final class DatabaseSchema {
     public const LITERAL_MARKER = "\0lfa-literal:";
 
     /** Tables that exist in the observed layout but are deliberately not extracted. */
-    public const UNAVAILABLE = ['item_taxes',
-        'transfers', 'reconciliations', 'media', 'currencies', 'settings'];
+    public const UNAVAILABLE = ['item_taxes', 'media', 'currencies', 'settings'];
 
     private const TYPES = [
         'id' => '/^(?:int|bigint)(?:\(\d{1,2}\))?(?: unsigned)?$/D',
@@ -139,13 +138,29 @@ final class DatabaseSchema {
                     'category_id' => ['categories', 'category', 'reference'],
                     'contact_id' => ['contacts', 'contact', 'reference'],
                     'document_id' => ['documents', 'document', 'reference']]],
+            // Explicit transfer rows: the only evidence that two transactions are the legs of one transfer.
+            // Source-only: no posting, balance or destination journal is derived from them.
+            'transfers' => ['resource' => 'transfers', 'kind' => 'source_only', 'scope' => 'company_id',
+                'columns' => ['id' => 'id', 'company_id' => 'id', 'expense_transaction_id' => 'id',
+                    'income_transaction_id' => 'id'] + $stamps,
+                'money' => [],
+                'refs' => ['expense_transaction_id' => ['transactions', 'expense_leg', 'reference'],
+                    'income_transaction_id' => ['transactions', 'income_leg', 'reference']]],
+            // Historical reconciliation sessions. The `transactions` membership text is kept verbatim; only a
+            // format the analyzer positively recognizes is ever turned into member references.
+            'reconciliations' => ['resource' => 'reconciliations', 'kind' => 'source_only', 'scope' => 'company_id',
+                'columns' => ['id' => 'id', 'company_id' => 'id', 'account_id' => 'id', 'started_at' => 'dt',
+                    'ended_at' => 'dt', 'closing_balance' => 'm4', 'transactions' => 'text',
+                    'reconciled' => 'bool'] + $stamps,
+                'money' => [],
+                'refs' => ['account_id' => ['accounts', 'account', 'reference']]],
         ];
     }
 
     /** Extraction order: parents before children (documents before their lines before settlements). */
     public static function order(): array {
         return ['accounts', 'categories', 'items', 'contacts', 'documents', 'document_items',
-            'taxes', 'document_totals', 'document_item_taxes', 'transactions'];
+            'taxes', 'document_totals', 'document_item_taxes', 'transactions', 'transfers', 'reconciliations'];
     }
 
     /** @return list<string> Stable per-table select list (explicit columns only). */

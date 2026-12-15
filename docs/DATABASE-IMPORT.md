@@ -70,7 +70,9 @@ remove connection. All routes are administrator-only and require the CSRF reques
 
 Only explicit columns, always filtered by `company_id` (companies: by `id`), with keyset paging on the primary
 key (100 rows per page), of: `accounts`, `categories`, `items`, `contacts`, `documents`, `document_items`,
-`transactions`, `taxes`, `document_totals`, `document_item_taxes`. Every value is read as text (`CAST(col AS CHAR)`).
+`transactions`, `taxes`, `document_totals`, `document_item_taxes`, `transfers`, `reconciliations`. A reader
+with table-level grants must therefore hold SELECT on all of these tables and on `companies`; without any one of
+them qualification fails closed (`database_schema_mismatch`). Every value is read as text (`CAST(col AS CHAR)`).
 
 Mapping to neutral resources: `accounts`, `categories`, `items`, `contacts`, `bills`/`bill_lines` (documents of
 type `bill`), `invoices`/`invoice_lines` (type `invoice`), `other_documents`/`other_document_lines` (any other
@@ -136,7 +138,31 @@ The three auxiliary tax and document-total resources are carried as source-only 
 references, raw values and numeric storage evidence. They do not establish canonical tax, subtotal,
 discount or payment semantics and cannot be applied as financial records on their own.
 
-Not extracted, reported as unavailable (never as empty): `item_taxes`, `transfers`, `reconciliations`, `media` (attachments), `currencies`, `settings`.
+Not extracted, reported as unavailable (never as empty): `item_taxes`, `media` (attachments), `currencies`, `settings`.
+
+### Transfers, reconciliations and payments (issue #5)
+
+`transfers` and `reconciliations` are read through the same connection and consistent snapshot as every other
+table, as **source-only, non-authoritative evidence**: no money row, no posting, no balance and no destination
+journal reference is produced (`authoritative: false`, `destination_reference: unresolved`).
+
+- A transfer is `verified` only when an explicit `transfers` row names two distinct, live legs of the same company
+  (`expense`/`expense-transfer` out, `income`/`income-transfer` in), on two different existing accounts, with exact
+  amounts and a currency equal to each account's, no document, parent or split, and each leg used by exactly one
+  transfer row. With one currency the amounts must be equal; with two currencies no conversion is inferred.
+  Amount alone never pairs rows.
+- Verified legs are excluded from ordinary payment counts and account totals. Legs named by any transfer row that
+  does not verify (shared, deleted, unresolved, cross-company, contradictory) are quarantined: they are reported
+  as `quarantinedLegs`, never counted as ordinary payments, kept as raw text only, and make the account total
+  `complete: false`.
+- A reconciliation is `verified` only when its `transactions` text is a JSON list of positive ids (at most 32) or
+  the selection object `income_<id>` / `expense_<id>` (a non-empty value other than `false` means selected; the
+  value is never an identifier), and every member is a live transaction of the same account with a matching
+  direction, with an ordered period, a reconciled flag for closed records, and no member claimed by another live
+  reconciliation. Anything else is reported with a reason code and never guessed.
+- A selection with more than 32 members cannot be represented by the neutral record (32 references): it stays
+  `unverified` with `unresolved_dependency: neutral_reference_limit`, keeping only the member count and digest.
+  Values over 4096 bytes are replaced by a length and SHA-256 marker and reported as omitted membership.
 
 ## Schema qualification
 
@@ -188,5 +214,8 @@ authorizes an apply.
 
 - The LibreFinance settings section ID (`librefinance`) and the way core's import UI accepts a bundle file are
   not visible in the pinned public handoff and are unverified here.
-- Taxes, document totals, transfers, reconciliations and attachments are not extracted.
+- Attachments (`media`), `item_taxes`, `currencies` and `settings` are not extracted. Taxes, document totals,
+  transfers and reconciliations are extracted only as source-only evidence (see above), never as postings.
+- The `income_<id>` / `expense_<id>` reconciliation selection grammar and the plain-leg transfer shape come from
+  an independent read-only observation of Akaunting 3.3.3 and are otherwise unverified.
 - Only a MySQL 8 server with InnoDB is qualified.

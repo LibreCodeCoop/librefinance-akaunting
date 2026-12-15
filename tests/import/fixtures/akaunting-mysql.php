@@ -124,5 +124,5 @@ return [
     /** Expected record counts for company 1. */
     'expected1' => ['accounts' => 1, 'categories' => 2, 'items' => 1, 'contacts' => 1, 'bills' => 2, 'bill_lines' => 1,
         'invoices' => 1, 'invoice_lines' => 1, 'other_documents' => 1, 'other_document_lines' => 0, 'settlements' => 1,
-        'taxes' => 1, 'document_totals' => 1, 'document_item_taxes' => 1],
+        'taxes' => 1, 'document_totals' => 1, 'document_item_taxes' => 1, 'transfers' => 0, 'reconciliations' => 0],
 ];

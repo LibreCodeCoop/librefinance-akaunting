@@ -12,6 +12,7 @@ use DateTimeZone;
 use DomainException;
 use OCA\LibreFinance\Import\Interchange\BundleValidator;
 use OCA\LibreFinance\Import\Interchange\NeutralRecordLayout;
+use OCA\LibreFinanceAkaunting\Import\Database\CashRelationshipExtractor;
 use OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema;
 
 /**
@@ -41,7 +42,7 @@ final class AkauntingDatabaseBundleConverter {
     public const SOURCE_SYSTEM = 'akaunting';
     private const RESOURCES = ['accounts', 'categories', 'items', 'contacts', 'bills', 'bill_lines', 'invoices',
         'invoice_lines', 'other_documents', 'other_document_lines', 'settlements',
-        'taxes', 'document_totals', 'document_item_taxes'];
+        'taxes', 'document_totals', 'document_item_taxes', 'transfers', 'reconciliations'];
     private const FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS;
     private const CHUNK_BYTES = 1000000;
     /** Core rejects a bundleJson string over this many bytes (stated by the pinned handoff; not read from core). */
@@ -251,7 +252,20 @@ final class AkauntingDatabaseBundleConverter {
         foreach ($tables['transactions'] ?? [] as $tx) {
             $accountTransactions[(string)($tx['account_id'] ?? '')][] = $tx;
         }
-        $context = ['accountTransactions' => $accountTransactions,
+        // Cash relationships (transfer pairs, reconciliation membership, payment shapes) are verified against the
+        // same company-scoped rows; nothing outside them can ever verify a relationship.
+        $cash = CashRelationshipExtractor::analyze($tables);
+        // Legs of verified AND of unverified transfer rows are never ordinary settlement money: the first are
+        // proven transfer movements, the second are incomplete or contradictory evidence kept as raw text only.
+        $cash['transferLegs'] = array_values(array_unique(array_merge($cash['transferLegs'], $cash['quarantinedLegs'])));
+        // Keyed once per company so every per-record check is an isset() lookup, not a list scan.
+        $cash['legSet'] = array_fill_keys($cash['transferLegs'], true);
+        $report['cashRelationships'][$label] = [
+            // Counted per emitted record in record(), after the converter's own downgrades.
+            'transfers' => [],
+            'reconciliations' => [],
+            'payments' => $cash['payments'], 'accounts' => $cash['accounts']];
+        $context = ['cash' => $cash, 'accountTransactions' => $accountTransactions,
             'transactionsComplete' => isset($tables['transactions']) && is_array($tables['transactions']),
             'ids' => $ids, 'docRes' => $docRes, 'docCurrency' => $docCurrency, 'lineRes' => $lineRes,
             'contactType' => $contactType, 'lineDoc' => $lineDoc, 'totals' => $totals,
@@ -302,7 +316,7 @@ final class AkauntingDatabaseBundleConverter {
             }
         }
         $money = [];
-        $shape = $this->unsupportedShape($table, $row);
+        $shape = $this->unsupportedShape($table, $row, $context['cash']['legSet'] ?? []);
         foreach ($cfg['money'] as $column => $currencySource) {
             $text = $row[$column] ?? null;
             if ($text === null) {
@@ -345,6 +359,7 @@ final class AkauntingDatabaseBundleConverter {
             $targetResource = match ($target) {
                 'documents' => $context['docRes'][$value] ?? null,
                 'document_items' => $context['lineRes'][$value] ?? null,
+                'transactions' => 'settlements',
                 default => $target,
             };
             if ($targetResource === null || !isset($context['ids'][$targetResource][$value])) {
@@ -355,6 +370,47 @@ final class AkauntingDatabaseBundleConverter {
             }
             $references[] = ['workspaceId' => $label, 'resource' => $targetResource, 'id' => $value,
                 'role' => $role, 'type' => $type];
+        }
+        $relationship = null;
+        if (in_array($table, ['transfers', 'reconciliations'], true)) {
+            $found = $context['cash'][$table][$id] ?? null;
+            $relationship = $found ?? ['status' => 'unverified', 'reasons' => ['relationship_not_analyzed']];
+            // A leg reference that did not resolve in this company must never read as a verified pair.
+            if ($table === 'transfers' && (($absent['expense_transaction_id'] ?? null) === 'unresolved_reference'
+                || ($absent['income_transaction_id'] ?? null) === 'unresolved_reference')) {
+                $relationship['status'] = 'unverified';
+            }
+            if ($table === 'reconciliations' && $relationship['status'] === 'verified') {
+                foreach ($relationship['members'] as $member) {
+                    if (!isset($context['ids']['settlements'][$member])) {
+                        $relationship['status'] = 'unverified';
+                        $relationship['reasons'][] = 'member_unresolved';
+                        break;
+                    }
+                }
+                if ($relationship['status'] === 'verified' && count($references) + count($relationship['members']) > 32) {
+                    // Never silently drop members: the core record carries at most 32 references.
+                    $relationship['status'] = 'unverified';
+                    $relationship['reasons'][] = 'membership_references_over_limit';
+                    // The neutral record carries at most 32 references; the count and digest above stay as evidence.
+                    $relationship['unresolved_dependency'] = 'neutral_reference_limit';
+                }
+                if ($relationship['status'] === 'verified') {
+                    foreach ($relationship['members'] as $member) {
+                        $references[] = ['workspaceId' => $label, 'resource' => 'settlements', 'id' => (string)$member,
+                            'role' => 'member', 'type' => 'reference'];
+                    }
+                }
+            }
+            if ($table === 'reconciliations' && $relationship['status'] !== 'verified') {
+                $relationship['members'] = [];
+            }
+            // The preview counts the FINAL status of the emitted record, after every downgrade above.
+            $report['cashRelationships'][$label][$table][$relationship['status']]
+                = ($report['cashRelationships'][$label][$table][$relationship['status']] ?? 0) + 1;
+            // Evidence only: no amount, posting, balance or settlement is derived from a relationship.
+            $relationship['authoritative'] = false;
+            $relationship['destination_reference'] = 'unresolved';
         }
         if ($table === 'document_item_taxes') {
             // A line-tax row is only canonical evidence for its line when it names that line's own document.
@@ -416,6 +472,9 @@ final class AkauntingDatabaseBundleConverter {
             'absent' => (object)$absent,
             'evidence' => (object)['table' => $table, 'protocol' => DatabaseSchema::PROTOCOL,
                 'numeric_storage' => (object)$storage]];
+        if ($relationship !== null) {
+            $fields['relationship'] = (object)$relationship;
+        }
         if ($canonical !== null) {
             if ($override !== null) {
                 $key = match ($resource) {
@@ -741,7 +800,7 @@ final class AkauntingDatabaseBundleConverter {
             if (($tx['deleted_at'] ?? null) !== null) {
                 continue;
             }
-            if ($this->unsupportedShape('transactions', $tx) !== null
+            if ($this->unsupportedShape('transactions', $tx, $context['cash']['legSet'] ?? []) !== null
                 || ($tx['type'] ?? null) !== ($bill ? 'expense' : 'income')) {
                 $why[] = 'paid_ambiguous';
                 continue;
@@ -915,7 +974,7 @@ final class AkauntingDatabaseBundleConverter {
             if (($tx['deleted_at'] ?? null) !== null) {
                 continue;
             }
-            if ($this->unsupportedShape('transactions', $tx) !== null
+            if ($this->unsupportedShape('transactions', $tx, $context['cash']['legSet'] ?? []) !== null
                 || ($tx['company_id'] ?? null) !== ($row['company_id'] ?? null)
                 || ($tx['currency_code'] ?? null) !== $currency
                 || preg_match('/^1(?:\.0{1,8})?$/D', (string)($tx['currency_rate'] ?? '')) !== 1) {
@@ -1069,9 +1128,13 @@ final class AkauntingDatabaseBundleConverter {
      * Only plain `income`/`expense` transactions without parent or split are ordinary settlements.
      * Anything else (transfer legs, splits, children, unknown types) is unproven evidence.
      */
-    private function unsupportedShape(string $table, array $row): ?string {
+    private function unsupportedShape(string $table, array $row, array $provenLegs = []): ?string {
         if ($table !== 'transactions') {
             return null;
+        }
+        // A plain income/expense row proven to be one leg of an explicit transfer is not an ordinary payment.
+        if (isset($provenLegs[(string)($row['id'] ?? '')])) {
+            return 'unsupported_transfer_leg';
         }
         $type = $row['type'] ?? null;
         if (in_array($type, ['income-transfer', 'expense-transfer'], true)) {

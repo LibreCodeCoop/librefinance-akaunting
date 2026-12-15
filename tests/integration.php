@@ -341,6 +341,25 @@ try {
             $converted['inspection']['status'] === 'complete' && $converted['inspection']['applyAuthorized'] === false
             && $converted['inspection']['sourceAttested'] === false && $converted['inspection']['observedRecords'] === 1);
 
+        // Issue #5: explicit transfer and reconciliation evidence under the installed core validator.
+        $cash = $db;
+        $cash[1]['accounts'][] = $row('accounts', ['id' => '2', 'name' => 'Synthetic EUR', 'currency_code' => 'EUR', 'opening_balance' => '0']);
+        $cash[1]['transactions'][] = $row('transactions', ['id' => '10', 'type' => 'expense-transfer', 'account_id' => '1',
+            'currency_code' => 'USD', 'amount' => '10', 'parent_id' => '0', 'reconciled' => '0']);
+        $cash[1]['transactions'][] = $row('transactions', ['id' => '11', 'type' => 'income-transfer', 'account_id' => '2',
+            'currency_code' => 'EUR', 'amount' => '9', 'parent_id' => '0', 'reconciled' => '0']);
+        $cash[1]['transfers'][] = $row('transfers', ['id' => '1', 'expense_transaction_id' => '10', 'income_transaction_id' => '11']);
+        $cash[1]['transfers'][] = $row('transfers', ['id' => '2', 'expense_transaction_id' => '10', 'income_transaction_id' => '999']);
+        $cash[1]['reconciliations'][] = $row('reconciliations', ['id' => '1', 'account_id' => '1',
+            'started_at' => '2026-01-01 00:00:00', 'ended_at' => '2026-01-31 00:00:00', 'transactions' => '{"10":"on"}', 'reconciled' => '0']);
+        $cashBundle = (new \OCA\LibreFinanceAkaunting\Import\Interchange\AkauntingDatabaseBundleConverter())->convert(
+            ['cutoff' => '2026-06-01T00:00:00Z', 'companies' => $cash, 'storage' => [], 'unavailable' => ['taxes']], 'synthetic-alpha');
+        $check('transfer and reconciliation evidence is complete, non-attesting and never authoritative',
+            $cashBundle['inspection']['status'] === 'complete' && $cashBundle['inspection']['applyAuthorized'] === false
+            && $cashBundle['inspection']['sourceAttested'] === false
+            && $cashBundle['report']['cashRelationships']['synthetic-alpha:1']['transfers'] === ['unverified' => 2]
+            && $cashBundle['report']['cashRelationships']['synthetic-alpha:1']['reconciliations'] === ['unverified' => 1]);
+
         // Run the original vendor-specific discovery and interchange regressions
         // in the optional app, against the actual core's neutral contracts.
         foreach (['discovery-inventory', 'interchange-bundle', 'interchange-roundtrip'] as $suite) {
