@@ -119,10 +119,21 @@ return [
                 'paid_at' => '2026-03-10 00:00:00', 'amount' => '10.1', 'currency_code' => 'USD', 'currency_rate' => '1',
                 'account_id' => '1', 'document_id' => '1', 'category_id' => '1', 'payment_method' => 'offline-payments.cash.1',
                 'parent_id' => '0', 'reconciled' => '0'] + $stamp),
+            $insert('item_taxes', ['id' => '13', 'company_id' => '1', 'item_id' => '1', 'tax_id' => '20'] + $stamp),
+            $insert('transfers', ['id' => '14', 'company_id' => '1',
+                'expense_transaction_id' => '1', 'income_transaction_id' => '999'] + $stamp),
+            $insert('reconciliations', ['id' => '15', 'company_id' => '1', 'account_id' => '1',
+                'started_at' => '2026-03-01 00:00:00', 'ended_at' => '2026-03-31 00:00:00',
+                'closing_balance' => '90.4000', 'transactions' => '[1]', 'reconciled' => '1'] + $stamp),
+            $insert('currencies', ['id' => '16', 'company_id' => '1', 'code' => 'USD', 'name' => 'Synthetic USD',
+                'rate' => '1.12345678', 'precision' => '2', 'symbol_first' => '1', 'enabled' => '1'] + $stamp),
+            $insert('media', ['id' => '17', 'company_id' => '1', 'filename' => 'synthetic.pdf',
+                'extension' => 'pdf', 'size' => '123'] + $stamp),
         ];
     },
     /** Expected record counts for company 1. */
     'expected1' => ['accounts' => 1, 'categories' => 2, 'items' => 1, 'contacts' => 1, 'bills' => 2, 'bill_lines' => 1,
         'invoices' => 1, 'invoice_lines' => 1, 'other_documents' => 1, 'other_document_lines' => 0, 'settlements' => 1,
-        'taxes' => 1, 'document_totals' => 1, 'document_item_taxes' => 1, 'transfers' => 0, 'reconciliations' => 0],
+        'taxes' => 1, 'document_totals' => 1, 'document_item_taxes' => 1,
+        'item_taxes' => 1, 'transfers' => 1, 'reconciliations' => 1, 'currencies' => 1, 'media' => 1],
 ];

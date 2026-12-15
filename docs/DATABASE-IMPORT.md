@@ -70,9 +70,10 @@ remove connection. All routes are administrator-only and require the CSRF reques
 
 Only explicit columns, always filtered by `company_id` (companies: by `id`), with keyset paging on the primary
 key (100 rows per page), of: `accounts`, `categories`, `items`, `contacts`, `documents`, `document_items`,
-`transactions`, `taxes`, `document_totals`, `document_item_taxes`, `transfers`, `reconciliations`. A reader
-with table-level grants must therefore hold SELECT on all of these tables and on `companies`; without any one of
-them qualification fails closed (`database_schema_mismatch`). Every value is read as text (`CAST(col AS CHAR)`).
+`transactions`, `taxes`, `document_totals`, `document_item_taxes`, `item_taxes`, `transfers`,
+`reconciliations`, `currencies`, `media`. A reader with table-level grants must therefore hold SELECT on all of
+these tables and on `companies`; without any one of them qualification fails closed
+(`database_schema_mismatch`). Every value is read as text (`CAST(col AS CHAR)`).
 
 Mapping to neutral resources: `accounts`, `categories`, `items`, `contacts`, `bills`/`bill_lines` (documents of
 type `bill`), `invoices`/`invoice_lines` (type `invoice`), `other_documents`/`other_document_lines` (any other
@@ -95,27 +96,31 @@ panel: `company:COUNTRY:CURRENCY:precision[:REGION]`, e.g. `1:BR:BRL:2`. They ar
 defaulted. Without a line for a company its bills, invoices and lines stay withheld
 (`country_not_in_source`).
 
-With a line, a bill or invoice and its lines are offered under the pinned layouts only when **all** of these hold
+With declared evidence, the **untaxed baseline** for offering a bill or invoice and its lines under the
+pinned layouts requires all of the following
 (otherwise the whole document and its lines are withheld with named reasons in
 `fields.qualification.withheld` and the report's `withheldReasons`, and the raw columns stay in
 `fields.observed`):
 
-- active (not deleted), document currency equals the declared currency, canonical number and status (status
+- active (not deleted), document currency equals the declared currency, number canonicalizable by the native
+  ASCII uppercase and outer-space normalization (internal spaces retained, original kept verbatim,
+  collisions remain subject to core mapping/conflict checks), canonical status (status
   `cancelled` is not offered), valid issue and due dates, issue date not after the extraction cutoff;
 - exact total at the declared precision (no digit lost: `30.0050` at precision 2 is ambiguous), positive;
 - exactly one live `sub_total` row and one live `total` row that agree with the document amount and each other;
   tax and discount proven zero (zero or absent rows, zero rates, no line-tax rows); any other total code withholds;
-- 1–20 live lines of quantity `1` with exact positive price, zero tax and discount, line total equal to price, and
-  prices summing to the subtotal;
+- 1–20 live lines of positive whole quantity (up to 100,000), exact positive unit price, zero tax and discount,
+  line total equal to quantity × unit price within the native amount limit, and line totals summing to the subtotal;
 - a live, enabled counterparty of the matching type (vendor for bills, customer for invoices) that itself qualifies;
 - `paid` is the exact sum of live, plain (no transfer, split or child), same-currency payments of the matching flow
   (`expense` for bills, `income` for invoices) linked to the document and dated within the cutoff. The display
   status is not proof: `paid` requires paid = total and `partial` requires 0 < paid < total; paid above total
   withholds.
 
-Facts the source cannot prove stay unproven: the destination's fiscal treatment of the declared country/region,
-tax rules for taxed documents, multi-quantity or discounted lines and foreign-currency documents are withheld, not
-guessed.
+The [signed-line and recorded withholding exceptions](#signed-lines-and-recorded-withholding) can also
+qualify. A proven negative adjustment reduces the subtotal, and proven withholding can make the net
+total lower than that subtotal. Unproven tax treatment, fractional quantities, discounted lines and
+foreign-currency documents remain withheld.
 
 ### Accounts and catalog prices
 
@@ -138,7 +143,13 @@ The three auxiliary tax and document-total resources are carried as source-only 
 references, raw values and numeric storage evidence. They do not establish canonical tax, subtotal,
 discount or payment semantics and cannot be applied as financial records on their own.
 
-Not extracted, reported as unavailable (never as empty): `item_taxes`, `media` (attachments), `currencies`, `settings`.
+Item tax assignments, transfer legs, reconciliation rows, currency/rate definitions and media metadata
+are captured with native IDs and scoped references as source-only evidence. Reconciliation membership
+is kept as raw text and is only turned into member references when verified (see below); transfer legs are
+not reconstructed as destination transfers. Attachment paths
+are metadata, not authorization to access files. Neither attachment bytes nor attachment associations
+are verified by this extractor. These are explicitly unavailable (never empty), as are settings,
+which may contain secrets.
 
 ### Transfers, reconciliations and payments (issue #5)
 
@@ -163,6 +174,15 @@ journal reference is produced (`authoritative: false`, `destination_reference: u
 - A selection with more than 32 members cannot be represented by the neutral record (32 references): it stays
   `unverified` with `unresolved_dependency: neutral_reference_limit`, keeping only the member count and digest.
   Values over 4096 bytes are replaced by a length and SHA-256 marker and reported as omitted membership.
+- Transfer leg references use the roles `expense_leg` and `income_leg`; a leg that does not resolve inside the
+  company is omitted and marked `unresolved_reference`.
+- The staged (OCC) capture applies the same analyzer within each company's read-only snapshot. Explicit
+  reconciliation claims can conflict across accounts; unreadable membership affects only the reconciliation's
+  own account. With PDO SQLite, staged capture indexes claims once per company in a temporary database.
+  Without that driver, it streams the same claims for each conversion page, retaining only evidence relevant to
+  that page. A transaction named by any `transfers` row is quarantined from ordinary payments exactly as in the
+  direct path. A reconciliation with more than 32 members is never verified and reports
+  `member_proof_over_limit` for members it did not look up. Staged capture never authorizes an apply.
 
 ## Schema qualification
 
@@ -214,8 +234,91 @@ authorizes an apply.
 
 - The LibreFinance settings section ID (`librefinance`) and the way core's import UI accepts a bundle file are
   not visible in the pinned public handoff and are unverified here.
-- Attachments (`media`), `item_taxes`, `currencies` and `settings` are not extracted. Taxes, document totals,
-  transfers and reconciliations are extracted only as source-only evidence (see above), never as postings.
+- Native application of auxiliary tax assignments, transfers, reconciliation records and currency definitions is
+  not established by source capture. Attachment bytes and associations require a separate verified capture.
+  Taxes, document totals, transfers and reconciliations are extracted only as source-only evidence (see above),
+  never as postings.
 - The `income_<id>` / `expense_<id>` reconciliation selection grammar and the plain-leg transfer shape come from
   an independent read-only observation of Akaunting 3.3.3 and are otherwise unverified.
 - Only a MySQL 8 server with InnoDB is qualified.
+
+## Large database: staged OCC workflow
+
+With the core staged-migration contract v1 installed, the same saved direct
+database connection can be used without building or uploading an envelope.
+Run OCC as the Nextcloud server's operating-system user. Choose an enabled
+Nextcloud administrator who has the destination workspace's import capabilities.
+To review the configuration without running preview, sign in as a Nextcloud administrator and send
+`GET /index.php/apps/librefinance_akaunting/connection` (relative to the Nextcloud installation, using
+the authenticated session and its `requesttoken` header). Check the endpoint, instance ID and selected company
+in the returned `connection` object, then use its `connection.revision` value for `--revision`.
+This endpoint reads the saved settings without scanning the source or returning the password.
+The command reads the endpoint and credential from one stored revision and never accepts a password
+on the command line.
+
+Example (synthetic identifiers; replace them with the authorized values):
+
+    php occ librefinance:akaunting:stage capture admin 123 --company=1 --revision=REVIEWED_REVISION
+    php occ librefinance:akaunting:stage status admin 123 --capture=CAPTURE_ID
+    php occ librefinance:akaunting:stage verify admin 123 --capture=CAPTURE_ID
+
+Repeat verify while state is verifying. A source interruption requires a new
+capture; verification and subsequent application resume over the same sealed
+capture. Inspect the binding evidence, then deliberately confirm its exact
+digest:
+
+    php occ librefinance:akaunting:stage evidence admin 123 --capture=CAPTURE_ID
+    php occ librefinance:akaunting:stage bind admin 123 --capture=CAPTURE_ID --evidence=DIGEST --confirmed
+    php occ librefinance:akaunting:stage retain admin 123 --capture=CAPTURE_ID --chain=VERIFIED_CHAIN_SHA256 --confirmed
+
+Retention promotes the same verified capture in place. It is required before
+native application and includes every captured active, archived and deleted
+record, not just qualified mappings. Obtain the chain digest from status.
+No deleted record becomes an active payable, receivable or cash operation.
+
+Review resources in dependency order (accounts, contacts, categories, items,
+tax_rules when captured, bills, invoices). Each successful review yields
+mappingHash, mapped/withheld counts, diagnostics, and nextAfter. A mapped
+page must be planned and explicitly confirmed with its exact native plan
+hash. For example:
+
+    php occ librefinance:akaunting:stage review admin 123 --capture=CAPTURE_ID --resource=contacts --after=0
+    php occ librefinance:akaunting:stage plan admin 123 --capture=CAPTURE_ID --resource=contacts --after=0 --mapping=MAPPING_HASH
+    php occ librefinance:akaunting:stage apply admin 123 --capture=CAPTURE_ID --resource=contacts --after=0 --mapping=MAPPING_HASH --plan=PLAN_HASH --confirmed
+
+Follow nextAfter until null; do not apply pages with no mapping. The native
+origin evidence protects exact replay. If a plan is blocked, resolve the
+specific evidence conflict; do not silently skip it for a cutover claim.
+Use status to recover the capture receipt; keep private plan and review
+output on the authorized server. Only incomplete or unretained captures can
+be removed with discard --confirmed. Retained captures reject ordinary
+stage cleanup. The core audit command lists and reads retained evidence even
+after the source connector is disabled:
+
+    php occ librefinance:migration:history list auditor 123
+    php occ librefinance:migration:history read auditor 123 --capture=CAPTURE_ID --resource=bills
+
+Use the returned nextAfter for continuation. Workspace audit.read access is
+required; outputs contain private historical data and must stay in an
+authorized location.
+
+This workflow covers the qualified native catalog/commercial mappings.
+Historical movements, reconciliation, unsupported tax layouts, attachments
+and other uncovered source collections remain explicit gaps, not an
+attestation of financial equivalence. It does not activate bank/fiscal
+integrations or make payments.
+
+### Signed lines and recorded withholding
+
+A historical negative whole-quantity line is qualified only if its positive unit
+price, recorded signed total and explicit zero tax/discount agree exactly.
+The signed line participates in the complete document subtotal; it is never
+converted to a positive line, a payment or a new credit note.
+
+Historical withholding is qualified only when every live line component joins
+the same company and document, the source tax type and exact recorded amount
+are supported, the line summary matches its components, and the independent
+source subtotal minus retention equals the document's exact net total. Source
+rates are retained as evidence; the current catalog rate is never substituted.
+Other tax combinations, ambiguous tax/discount amounts and incomplete
+component identities remain explicitly withheld.

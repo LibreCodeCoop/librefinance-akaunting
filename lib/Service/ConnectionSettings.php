@@ -80,6 +80,19 @@ class ConnectionSettings {
         $this->config->deleteKey(Application::APP_ID, self::PASSWORD);
     }
 
+    /**
+     * Open a source operation with a single validated credential/parameter
+     * revision. Never read the endpoint and password in separate calls.
+     * The callback must not return or log the secret.
+     */
+    public function withConnection(callable $operation): mixed {
+        $record = $this->record();
+        if ($record === null || $record['password'] === '') {
+            throw new \DomainException('not_configured');
+        }
+        return $operation($record['params'] + ['revision' => $record['revision']], $record['password']);
+    }
+
     /** For opening the source connection only. */
     public function password(): string {
         $record = $this->record();

@@ -17,9 +17,11 @@ namespace OCA\LibreFinanceAkaunting\Import\Database;
  * floating point, so decimal intent is never proven by the schema: the converter
  * keeps the raw textual rendering and reports values it cannot read exactly.
  *
- * Not read at all: `settings` (may hold secrets), `companies.domain`, item_taxes,
- * media and currencies. They are reported as unavailable, never as empty.
- * `transfers` and `reconciliations` are read as source-only relationship evidence.
+ * Settings (may hold secrets), company domains, attachment bytes and attachment
+ * relationships are not extracted. Financial auxiliary rows and media metadata
+ * are captured as source evidence, not inferred destination operations.
+ * `transfers` and `reconciliations` are additionally verified as source-only
+ * relationship evidence by CashRelationshipExtractor.
  */
 final class DatabaseSchema {
     public const PROTOCOL = 'akaunting-direct-mysql-schema-v1';
@@ -35,8 +37,8 @@ final class DatabaseSchema {
     /** Prefix the server adds to a genuine value that itself starts with NUL, so it can never look like a marker. */
     public const LITERAL_MARKER = "\0lfa-literal:";
 
-    /** Tables that exist in the observed layout but are deliberately not extracted. */
-    public const UNAVAILABLE = ['item_taxes', 'media', 'currencies', 'settings'];
+    /** Data deliberately outside this extractor's verified coverage. */
+    public const UNAVAILABLE = ['media_content', 'media_relationships', 'settings'];
 
     private const TYPES = [
         'id' => '/^(?:int|bigint)(?:\(\d{1,2}\))?(?: unsigned)?$/D',
@@ -138,6 +140,10 @@ final class DatabaseSchema {
                     'category_id' => ['categories', 'category', 'reference'],
                     'contact_id' => ['contacts', 'contact', 'reference'],
                     'document_id' => ['documents', 'document', 'reference']]],
+            'item_taxes' => ['resource' => 'item_taxes', 'kind' => 'source_only', 'scope' => 'company_id',
+                'columns' => ['id' => 'id', 'company_id' => 'id', 'item_id' => 'id', 'tax_id' => 'id'] + $stamps,
+                'money' => [], 'refs' => ['item_id' => ['items', 'item', 'reference'],
+                    'tax_id' => ['taxes', 'tax', 'reference']]],
             // Explicit transfer rows: the only evidence that two transactions are the legs of one transfer.
             // Source-only: no posting, balance or destination journal is derived from them.
             'transfers' => ['resource' => 'transfers', 'kind' => 'source_only', 'scope' => 'company_id',
@@ -154,13 +160,24 @@ final class DatabaseSchema {
                     'reconciled' => 'bool'] + $stamps,
                 'money' => [],
                 'refs' => ['account_id' => ['accounts', 'account', 'reference']]],
+            'currencies' => ['resource' => 'currencies', 'kind' => 'source_only', 'scope' => 'company_id',
+                'columns' => ['id' => 'id', 'company_id' => 'id', 'name' => 'text', 'code' => 'text',
+                    'rate' => 'm8', 'precision' => 'text', 'symbol' => 'text', 'symbol_first' => 'int',
+                    'decimal_mark' => 'text', 'thousands_separator' => 'text', 'enabled' => 'bool'] + $stamps,
+                'money' => [], 'refs' => []],
+            'media' => ['resource' => 'media', 'kind' => 'source_only', 'scope' => 'company_id',
+                'columns' => ['id' => 'id', 'company_id' => 'id', 'disk' => 'text', 'directory' => 'text',
+                    'filename' => 'text', 'extension' => 'text', 'mime_type' => 'text', 'aggregate_type' => 'text',
+                    'size' => 'int', 'variant_name' => 'text', 'original_media_id' => 'id'] + $stamps,
+                'money' => [], 'refs' => ['original_media_id' => ['media', 'original_media', 'reference']]],
         ];
     }
 
     /** Extraction order: parents before children (documents before their lines before settlements). */
     public static function order(): array {
         return ['accounts', 'categories', 'items', 'contacts', 'documents', 'document_items',
-            'taxes', 'document_totals', 'document_item_taxes', 'transactions', 'transfers', 'reconciliations'];
+            'taxes', 'document_totals', 'document_item_taxes', 'transactions',
+            'item_taxes', 'transfers', 'reconciliations', 'currencies', 'media'];
     }
 
     /** @return list<string> Stable per-table select list (explicit columns only). */

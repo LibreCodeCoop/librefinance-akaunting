@@ -59,6 +59,7 @@ use OCA\LibreFinance\Import\Interchange\BundleValidator;
 use OCA\LibreFinanceAkaunting\Controller\ConnectionController;
 use OCA\LibreFinanceAkaunting\Import\Database\AkauntingDatabaseExtractor;
 use OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema;
+use OCA\LibreFinanceAkaunting\Import\Database\ReconciliationClaimIndex;
 use OCA\LibreFinanceAkaunting\Import\Interchange\AkauntingDatabaseBundleConverter;
 use OCA\LibreFinanceAkaunting\Service\ConnectionSettings;
 use OCA\LibreFinanceAkaunting\Service\DatabaseConnection;
@@ -113,6 +114,7 @@ $config = ['host' => FIXTURE_HOST, 'port' => FIXTURE_PORT, 'database' => FIXTURE
 $root = null;
 $settings = null;
 $nativeExecuted = false;
+$stagedExecuted = false;
 
 $records = static function (array $result, string $resource, string $workspace): array {
     $out = [];
@@ -245,8 +247,28 @@ try {
         && $result['report']['ambiguityCount'] >= 2);
     $check('archived and deleted states preserved', array_column($records($result, 'categories', $workspace), 'state', 'id')
         === [1 => 'active', 2 => 'archived'] && ($records($result, 'contacts', $workspace)[0]['state'] ?? null) === 'deleted');
-    $check('unsupported tables are reported unavailable, never empty', in_array('item_taxes', $result['report']['unavailable'], true)
-        && !str_contains($result['manifest'], '"resource":"item_taxes"'));
+    $check('settings and attachment contents and relationships are explicitly unavailable',
+        $result['report']['unavailable'] === ['media_content', 'media_relationships', 'settings']
+        && !str_contains($result['manifest'], '"resource":"settings"'));
+    $transfer = $records($result, 'transfers', $workspace)[0] ?? [];
+    $reconciliation = $records($result, 'reconciliations', $workspace)[0] ?? [];
+    $currency = $records($result, 'currencies', $workspace)[0] ?? [];
+    $media = $records($result, 'media', $workspace)[0] ?? [];
+    $itemTax = $records($result, 'item_taxes', $workspace)[0] ?? [];
+    $check('new auxiliary tables preserve exact raw evidence without applying financial operations',
+        count(array_filter([$transfer, $reconciliation, $currency, $media, $itemTax], static fn(array $r): bool =>
+            ($r['kind'] ?? null) === 'source_only' && ($r['money'] ?? null) === []
+            && !isset($r['fields']['layout']))) === 5
+        && ($reconciliation['fields']['observed']['closing_balance'] ?? null) === '90.4000'
+        && ($reconciliation['fields']['observed']['transactions'] ?? null) === '[1]'
+        && ($currency['fields']['observed']['rate'] ?? null) === '1.12345678'
+        && ($media['fields']['observed']['filename'] ?? null) === 'synthetic.pdf');
+    $check('transfer and item-tax relationships are scoped and do not invent missing targets',
+        ($transfer['references'] ?? []) === [['workspaceId' => $workspace, 'resource' => 'settlements', 'id' => '1',
+            'role' => 'expense_leg', 'type' => 'reference']]
+        && ($transfer['fields']['absent']['income_transaction_id'] ?? null) === 'unresolved_reference'
+        && ($itemTax['fields']['absent']['tax_id'] ?? null) === 'unresolved_reference'
+        && count($itemTax['references'] ?? []) === 1);
     $aux = $records($result, 'document_item_taxes', $workspace)[0] ?? [];
     $tax = $records($result, 'taxes', $workspace)[0] ?? [];
     $total = $records($result, 'document_totals', $workspace)[0] ?? [];
@@ -278,7 +300,37 @@ try {
         && $records($other, 'accounts', 'akaunting-test:2')[0]['id'] === '5'
         && !str_contains(implode('', $other['chunks']), 'Synthetic Cash'));
     $check('unknown company is refused', $throws(fn() => $extract($reader, [999]), 'database_company_not_found'));
+    $scanEvents = [];
+    $scan = new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX);
+    $onStart = static function () use (&$scanEvents): void { $scanEvents[] = 'start'; };
+    $onPage = static function () use (&$scanEvents): void { $scanEvents[] = 'page'; };
+    $check('missing later company is refused before capture starts',
+        $throws(fn() => $scan->scan([1, 999], $onPage, $onStart), 'database_company_not_found') && $scanEvents === []);
+    $scan->scan([1, 2], $onPage, $onStart);
+    $check('valid company selection starts capture before its first page', array_slice($scanEvents, 0, 2) === ['start', 'page']);
     $check('source unchanged by extraction', $fingerprint() === $before);
+
+    // Real MyS`L collation: an empty text is not a leading NUL marker.
+    $projectionBefore = $fingerprint();
+    try {
+        $insertProjection = $root->prepare('INSERT INTO `' . FIXTURE_PREFIX . 'categories` (`id`,`company_id`,`code`,`name`,`type`,`enabled`) VALUES (?,1,?,?,?,1)');
+        foreach (['70' => null, '71' => '', '72' => "\0source-code"] as $projectionId => $projectionCode) {
+            $insertProjection->execute([$projectionId, $projectionCode, 'Synthetic projection', 'income']);
+        }
+        $projectionRows = array_column($extract($reader, [1])['companies'][1]['categories'], null, 'id');
+        $check('projection distinguishes SQL NULL, empty text and leading NUL',
+            array_key_exists('code', $projectionRows['70']) && $projectionRows['70']['code'] === null
+            && $projectionRows['71']['code'] === ''
+            && $projectionRows['72']['code'] === DatabaseSchema::LITERAL_MARKER . "\0source-code");
+        $projectionBundle = array_column($records($convert($extract($reader, [1])), 'categories', $workspace), null, 'id');
+        $check('literal NUL and empty code remain distinct observed source values',
+            ($projectionBundle['71']['fields']['observed']['code'] ?? null) === ''
+            && ($projectionBundle['72']['fields']['observed']['code'] ?? null) === "\0source-code");
+    } finally {
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'categories` WHERE `id` IN (70,71,72)');
+    }
+    $check('source restored after projection fixture', $fingerprint() === $projectionBefore);
+
 
     // ---- Cash relationships (#5): same connection, same consistent snapshot, synthetic rows only ---------------
     $cashInsert = static function (string $table, array $row) use ($root): void {
@@ -318,8 +370,8 @@ try {
         $reconRecords = $byId($records($cashResult, 'reconciliations', $workspace));
         $cashBundle = $cashResult['manifest'] . implode('', $cashResult['chunks']);
         $check('transfers and reconciliations are read in company scope through the same connection',
-            array_column($cashExtraction['companies'][1]['transfers'], 'id') === ['31', '32']
-            && array_column($cashExtraction['companies'][1]['reconciliations'], 'id') === ['31', '32', '33']
+            array_column($cashExtraction['companies'][1]['transfers'], 'id') === ['14', '31', '32']
+            && array_column($cashExtraction['companies'][1]['reconciliations'], 'id') === ['15', '31', '32', '33']
             && $cashResult['inspection']['status'] === 'complete' && $cashResult['inspection']['applyAuthorized'] === false);
         $check('paired transfer with distinct currencies is verified and links both legs without any money',
             ($transferRecords['31']['fields']['relationship']['status'] ?? null) === 'verified'
@@ -396,6 +448,85 @@ try {
     }
     $check('source unchanged after the legacy relationship fixture cleanup', $fingerprint() === $before);
 
+    // ---- Staged (per-page, bounded) relationship proof versus the direct whole-company proof ---------------------
+    try {
+        $cashInsert('accounts', ['id' => '33', 'company_id' => '1', 'type' => 'bank', 'name' => 'Synthetic Staged EUR',
+            'number' => 'A-33', 'currency_code' => 'EUR', 'opening_balance' => '0', 'enabled' => '1'] + $cashStamp);
+        foreach ([['61', '1', 'expense-transfer', '1', 'USD', '10'], ['62', '1', 'income-transfer', '33', 'EUR', '9'],
+            ['63', '1', 'expense-transfer', '1', 'USD', '5'], ['64', '1', 'income-transfer', '33', 'EUR', '5'],
+            ['65', '1', 'income-transfer', '33', 'EUR', '5'], ['66', '1', 'income-transfer', '33', 'EUR', '5'],
+            ['67', '2', 'income-transfer', '5', 'EUR', '5'], ['68', '1', 'expense-transfer', '1', 'USD', '5']] as $t) {
+            $cashInsert('transactions', $cashTx(...$t));
+        }
+        // 51 verified; 52/53/54 share leg 63 (three rows exceed the two-row retention cap); 55 has a foreign leg.
+        foreach ([['51', '61', '62'], ['52', '63', '64'], ['53', '63', '65'], ['54', '63', '66'], ['55', '68', '67']] as [$tid, $out, $in]) {
+            $cashInsert('transfers', ['id' => $tid, 'company_id' => '1', 'expense_transaction_id' => $out,
+                'income_transaction_id' => $in] + $cashStamp);
+        }
+        $cashInsert('reconciliations', $cashRecon('51', '[61]', '0'));
+        $cashInsert('reconciliations', ['account_id' => '33'] + $cashRecon('52', '[61]', '0'));
+        $cashInsert('reconciliations', ['account_id' => '33'] + $cashRecon('54', '[62]', '0'));
+        $cashInsert('reconciliations', $cashRecon('53', '[' . implode(',', range(101, 140)) . ']', '0'));
+        $stageConverter = new AkauntingDatabaseBundleConverter();
+        $stageReport = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => []];
+        $staged = [];
+        $claimIndex = null;
+        (new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX))->scan([1], static function (int $company, string $table,
+            array $page, int $bytes, callable $lookup) use (&$staged, &$stageReport, $stageConverter, &$claimIndex): void {
+            if (!in_array($table, ['transfers', 'reconciliations'], true)) return;
+            if ($table === 'reconciliations' && $claimIndex === null && in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+                $claimIndex = new ReconciliationClaimIndex($lookup('reconciliations', 'company_id', [(string)$company]));
+            }
+            foreach (array_chunk($page, 1) as $part) {
+                foreach ($stageConverter->convertPage($company, $table, $part, $lookup, 'akaunting-test:1',
+                    '2026-12-02T23:23:01Z', $stageReport, null, $claimIndex) as $list) {
+                    foreach ($list as $r) $staged[$table][$r['id']] = json_decode(json_encode($r), true);
+                }
+            }
+        });
+        $directBundle = $convert($extract($reader, [1]));
+        $directTransfers = $byId($records($directBundle, 'transfers', $workspace));
+        $directRecons = $byId($records($directBundle, 'reconciliations', $workspace));
+        $rel = static fn(array $r): array => $r['fields']['relationship'] ?? [];
+        $check('staged transfer is verified with the exact direct relationship evidence',
+            ($rel($staged['transfers']['51'] ?? [])['status'] ?? null) === 'verified'
+            && $rel($staged['transfers']['51']) === $rel($directTransfers['51']));
+        $check('staged shared (beyond retention cap), foreign and unresolved legs never verify and match direct',
+            array_map(static fn(string $id): ?string => $rel($staged['transfers'][$id] ?? [])['status'] ?? null,
+                ['52', '53', '54', '55']) === ['unverified', 'unverified', 'unverified', 'unverified']
+            && in_array('leg_shared', $rel($staged['transfers']['54'])['reasons'], true)
+            && in_array('income_leg_unresolved', $rel($staged['transfers']['55'])['reasons'], true)
+            && array_filter($staged['transfers']['55']['references'], static fn(array $r): bool => $r['id'] === '67') === []
+            && $rel($staged['transfers']['52']) === $rel($directTransfers['52'])
+            && $rel($staged['transfers']['54']) === $rel($directTransfers['54'])
+            && $rel($staged['transfers']['55']) === $rel($directTransfers['55']));
+        $check('staged reconciliations: same-account verified, competing claim and over-limit membership unverified',
+            ($rel($staged['reconciliations']['54'] ?? [])['status'] ?? null) === 'verified'
+            && $rel($staged['reconciliations']['54']) === $rel($directRecons['54'])
+            && ($rel($staged['reconciliations']['51'] ?? [])['status'] ?? null) === 'unverified'
+            && in_array('member_in_multiple_reconciliations', $rel($staged['reconciliations']['51'])['reasons'], true)
+            && $rel($staged['reconciliations']['51']) === $rel($directRecons['51'])
+            && $rel($staged['reconciliations']['52']) === $rel($directRecons['52'])
+            && ($rel($staged['reconciliations']['53'] ?? [])['status'] ?? null) === 'unverified'
+            && in_array('membership_too_large', $rel($staged['reconciliations']['53'])['reasons'], true)
+            && ($rel($staged['reconciliations']['53'])['members_sha256'] ?? null) === ($rel($directRecons['53'])['members_sha256'] ?? 'x')
+            && ($staged['reconciliations']['54']['money'] ?? null) === []);
+        $statusMap = static function (array $records) use ($rel): array {
+            $map = array_map(static fn(array $r): ?string => $rel($r)['status'] ?? null, $records);
+            ksort($map, SORT_STRING);
+            return $map;
+        };
+        $check('staged status matches direct for every transfer and reconciliation of the company',
+            $statusMap($staged['transfers']) === $statusMap($directTransfers)
+            && $statusMap($staged['reconciliations']) === $statusMap($directRecons));
+    } finally {
+        foreach (['reconciliations' => '51,52,53,54', 'transfers' => '51,52,53,54,55', 'transactions' => '61,62,63,64,65,66,67,68'] as $table => $ids) {
+            $root->exec('DELETE FROM `' . FIXTURE_PREFIX . $table . '` WHERE `id` IN (' . $ids . ')');
+        }
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'accounts` WHERE `id`=33');
+    }
+    $check('source unchanged after the staged relationship fixture cleanup', $fingerprint() === $before);
+
     // ---- Core layout qualification of the generated bundle (public BundleValidator records option) ----------
     // An explicit upper-case code and type expense must qualify next to the raw evidence; ambiguous or
     // incomplete evidence (accounts, items, bills, lines, deleted contact) must stay unqualified.
@@ -421,6 +552,57 @@ try {
         && !isset(($records($withExp, 'bills', $workspace)[0] ?? [])['fields']['layout']));
     $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'categories` WHERE `id`=10');
     $check('source unchanged after the layout probe', $fingerprint() === $before);
+
+    // ---- Exact identity boundaries for both whole and staged source conversion --------------------------------
+    // The actual source may use BIGINT UNSIGNED even though the default fixture uses INT.
+    $categoryTable = '`' . FIXTURE_PREFIX . 'categories`';
+    $root->exec("ALTER TABLE $categoryTable MODIFY `id` bigint unsigned NOT NULL");
+    $root->exec("ALTER TABLE $categoryTable MODIFY `parent_id` bigint unsigned NULL");
+    try {
+        $insertLarge = $root->prepare("INSERT INTO $categoryTable (`id`,`company_id`,`name`,`type`,`parent_id`,`enabled`) VALUES (?,1,'Synthetic large identity','expense',?,1)");
+        $largeIds = [];
+        for ($i = 0; $i < 101; ++$i) {
+            $id = '10000000000000000' . str_pad((string)$i, 3, '0', STR_PAD_LEFT);
+            $largeIds[] = $id;
+            $insertLarge->execute([$id, $i === 0 ? null : $largeIds[0]]);
+        }
+        $extractor = new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX);
+        $largeWhole = $convert($extract($reader, [1]));
+        $actualIds = array_column($records($largeWhole, 'categories', $workspace), 'id');
+        $check('whole conversion preserves all unsigned 20-digit identities across pages',
+            array_values(array_filter($actualIds, static fn(string $id): bool => strlen($id) === 20)) === $largeIds);
+        $seenLarge = [];
+        $relatedExact = false;
+        $largeReport = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => []];
+        $largeConverter = new AkauntingDatabaseBundleConverter();
+        $extractor->scan([1], static function (int $company, string $table, array $page, int $bytes, callable $lookup)
+            use (&$seenLarge, &$relatedExact, &$largeReport, $largeConverter, $largeIds): void {
+            if ($table !== 'categories') return;
+            // A single requested ID must never resolve a neighboring integer via float comparison.
+            $relatedExact = array_column(iterator_to_array($lookup('categories', 'id', [$largeIds[1]]), false), 'id') === [$largeIds[1]];
+            foreach (array_chunk($page, 10) as $part) {
+                $mapped = $largeConverter->convertPage($company, $table, $part, $lookup, 'akaunting-test:1',
+                    '2026-12-02T23:23:01Z', $largeReport);
+                foreach ($mapped['categories'] ?? [] as $row) {
+                    if (strlen($row['id']) === 20) $seenLarge[$row['id']] = $row;
+                }
+            }
+        });
+        $check('indexed source lookup and staged page conversion preserve adjacent 20-digit IDs',
+            $relatedExact && array_keys($seenLarge) === $largeIds
+            && ($seenLarge[$largeIds[1]]['references'][0]['id'] ?? null) === $largeIds[0]);
+        $root->exec("INSERT INTO $categoryTable (`id`,`company_id`,`name`,`type`,`enabled`) VALUES (0,1,'Invalid zero ID','expense',1)");
+        $check('whole extraction refuses zero identity instead of reporting complete',
+            $throws(static fn() => $extract($reader, [1]), 'database_invalid_identity'));
+        $check('staged scanner refuses zero identity instead of silently skipping it',
+            $throws(static fn() => $extractor->scan([1], static function (): void {}), 'database_invalid_identity'));
+    } finally {
+        $root->exec("DELETE FROM $categoryTable WHERE `company_id`=1 AND (`id`=0 OR `id`>=10000000000000000000)");
+        $root->exec("ALTER TABLE $categoryTable MODIFY `parent_id` int unsigned NULL");
+        $root->exec("ALTER TABLE $categoryTable MODIFY `id` int unsigned NOT NULL");
+    }
+    $check('source restored after exact identity boundary fixture', $fingerprint() === $before);
+    // ---- End exact identity boundaries -------------------------------------------------------------------
 
     // ---- Keyset paging and the core bundle limit -----------------------------------------------------------
     $root->exec('SET SESSION cte_max_recursion_depth = 20000');
@@ -466,11 +648,134 @@ try {
         $throws(fn() => $scanner->scan([2], static function (): void {
             throw new DomainException('synthetic_consumer_interrupted');
         }), 'synthetic_consumer_interrupted'));
+    $streamCount = 0;
+    $streamHash = hash_init('sha256');
+    $streamScope = true;
+    $streamBegan = false;
+    $streamResult = (new AkauntingDatabaseBundleConverter())->stream($scanner, [2], 'akaunting-test', [],
+        static function (string $cutoff, array $storage, array $unavailable) use (&$streamBegan): void {
+            $streamBegan = $cutoff !== '' && $storage !== [];
+        },
+        static function (int $company, string $resource, array $page) use (&$streamCount, $streamHash, &$streamScope): void {
+            $streamScope = $streamScope && $company === 2 && count($page) <= 10;
+            if ($resource !== 'contacts') return;
+            foreach ($page as $record) {
+                ++$streamCount;
+                hash_update($streamHash, $record['id'] . "\n");
+            }
+        });
+    $expectedStreamHash = hash_init('sha256');
+    foreach ([['6'], range(1000, 2199), range(3000, 13000)] as $group) {
+        foreach ($group as $id) hash_update($expectedStreamHash, (string)$id . "\n");
+    }
+    $check('actual PDO streaming conversion crosses both old limits without accumulating a bundle',
+        $streamBegan && $streamScope && $streamCount === 11202
+        && $streamResult['report']['records'] === $streamResult['source']['records']
+        && hash_final($streamHash) === hash_final($expectedStreamHash));
+    $expiredLookup = null;
+    $relatedScope = true;
+    $scanner->scan([2], static function (int $company, string $table, array $page, int $bytes, callable $lookup)
+        use (&$expiredLookup, &$relatedScope): void {
+        if ($expiredLookup !== null) return;
+        $expiredLookup = $lookup;
+        $related = iterator_to_array($lookup('contacts', 'id', ['6', '1000']), false);
+        $relatedScope = $company === 2 && array_column($related, 'id') === ['6', '1000']
+            && array_column($related, 'company_id') === ['2', '2'];
+    });
+    $check('actual PDO related lookup stays in company and expires after snapshot callback',
+        $relatedScope && $expiredLookup !== null
+        && $throws(fn() => iterator_to_array($expiredLookup('contacts', 'id', ['6'])), 'database_related_snapshot_closed'));
     $largeInventory = $scanner->inventory([2]);
     $check('inventory completes beyond both limits after interrupted scan and includes only metadata',
         $largeInventory['counts'] === $scan['counts'] && $largeInventory['valueBytes'] === $scan['valueBytes']
         && $largeInventory['singleBundle'] === 'exceeds_input_limits' && !isset($largeInventory['companies'])
         && $largeInventory['sourceAttested'] === false && $largeInventory['applyAuthorized'] === false);
+    // Actual producer-to-core capture on the installed, disposable Nextcloud.
+    // Test users/workspaces are synthetic. The capture must not create
+    // contacts or financial postings and must preserve the source checksum.
+    require_once dirname(__DIR__, 3) . '/librefinance/tests/integration/TestHarness.php';
+    $harness = new \LibreFinance\Tests\Integration\TestHarness();
+    $createdSpace = $harness->request('lfmaintestA', 'POST', '/spaces',
+        ['name' => 'Synthetic direct large capture', 'kind' => 'organization', 'currency' => 'BRL']);
+    if ($createdSpace['code'] !== 201 || !isset($createdSpace['body']['id'])) {
+        $failed[] = 'synthetic capture workspace setup HTTP ' . $createdSpace['code'];
+        throw new RuntimeException('synthetic_capture_workspace_failed');
+    }
+    $captureSpace = (int)$createdSpace['body']['id'];
+    $session = Server::get(\OCP\IUserSession::class);
+    $users = Server::get(\OCP\IUserManager::class);
+    $previousUser = $session->getUser();
+    $captureBefore = $fingerprint();
+    $session->setUser($users->get('lfmaintestA'));
+    try {
+        $stage = Server::get(\OCA\LibreFinance\Service\StagedSnapshotService::class);
+        $producer = Server::get(\OCA\LibreFinanceAkaunting\Service\AkauntingStagedCaptureService::class);
+        $captured = $producer->capture($scanner, 'akaunting-test', [2 => $captureSpace], []);
+        $run = $captured['captures'][2];
+        $captureId = $run['id'];
+        $check('direct producer persists the entire large source before allowing verification',
+            $run['state'] === 'verifying' && $run['rowCount'] === $scan['records']
+            && $run['counts']['contacts'] === 11202 && $run['source']['workspaceId'] === 'akaunting-test:2'
+            && $run['unavailable'] !== [] && $run['applyAuthorized'] === false);
+        $check('unsealed source cannot be read from staging',
+            $throws(fn() => $stage->read($captureSpace, $captureId, 'contacts'), 'capture_state_conflict'));
+        $verifySteps = 0;
+        while ($run['state'] === 'verifying') {
+            $previousCursor = $run['verifiedThrough'];
+            $run = $stage->verifyNext($captureSpace, $captureId);
+            if (++$verifySteps > $scan['records'] + 1 || $run['verifiedThrough'] <= $previousCursor
+                || $run['verifiedThrough'] - $previousCursor > 100) {
+                throw new RuntimeException('synthetic_capture_cursor_failed');
+            }
+        }
+        $check('cross-app capture seals only after complete durable verification',
+            $run['state'] === 'sealed' && $run['verifiedThrough'] === $scan['records']
+            && $run['sourceAttested'] === false && $run['applyAuthorized'] === false);
+        $seen = 0;
+        $hash = hash_init('sha256');
+        $after = 0;
+        do {
+            $page = $stage->read($captureSpace, $captureId, 'contacts', $after);
+            foreach ($page['records'] as $record) {
+                ++$seen;
+                hash_update($hash, $record['record']->id . "\n");
+            }
+            if ($page['nextAfter'] !== null && $page['nextAfter'] <= $after) {
+                throw new RuntimeException('synthetic_capture_read_cursor_failed');
+            }
+            $after = $page['nextAfter'];
+        } while ($after !== null);
+        $expected = hash_init('sha256');
+        foreach ([['6'], range(1000, 2199), range(3000, 13000)] as $group) {
+            foreach ($group as $id) hash_update($expected, (string)$id . "\n");
+        }
+        $check('sealed capture has every direct source contact exactly once in source keyset order',
+            $seen === 11202 && hash_final($hash) === hash_final($expected));
+        $session->setUser($users->get('lfmaintestB'));
+        $denied = false;
+        try {
+            $stage->status($captureSpace, $captureId);
+        } catch (Throwable) {
+            $denied = true;
+        }
+        $check('another actor cannot read a direct source capture', $denied);
+        $session->setUser($users->get('lfmaintestA'));
+        $dest = $harness->request('lfmaintestA', 'GET', '/spaces/' . $captureSpace . '/contacts');
+        $journal = $harness->request('lfmaintestA', 'GET', '/spaces/' . $captureSpace . '/journals');
+        $check('capture creates no destination contacts or posted journals',
+            $dest['code'] === 200 && $dest['body']['contacts'] === []
+            && $journal['code'] === 200 && ($journal['body']['journals'] ?? null) === []);
+        $check('direct capture leaves the MySQL source unchanged', $fingerprint() === $captureBefore);
+        $discarded = $stage->discardNext($captureSpace, $captureId);
+        for ($i = 0; $discarded['state'] === 'discarding' && $i <= $scan['records']; ++$i) {
+            $discarded = $stage->discardNext($captureSpace, $captureId);
+        }
+        $check('discard removes only the synthetic captured rows and pages',
+            $discarded['state'] === 'discarded'
+            && $throws(fn() => $stage->status($captureSpace, $captureId), 'capture_not_found'));
+    } finally {
+        $session->setUser($previousUser);
+    }
     $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'contacts` WHERE `id` >= 1000');
 
     // ---- Consistent snapshot ---------------------------------------------------------------------------------
@@ -668,7 +973,7 @@ try {
         // Independently seeded positive contact; the original deleted and foreign contacts remain negative controls.
         $root->exec('INSERT INTO `' . FIXTURE_PREFIX . "contacts` (`id`,`company_id`,`type`,`name`,`email`,`tax_number`,`currency_code`,`enabled`,`created_at`,`updated_at`) VALUES (10,1,'vendor','Active Synthetic Vendor','active@example.invalid','12.345/0001-00','BRL',1,'2026-01-01 00:00:00','2026-01-02 00:00:00')");
         // Independently seeded commercial rows (synthetic): a simple partly paid bill that every row-level proof
-        // supports (NB-30) and a bill whose tax row is non-zero (NB-31) that must stay withheld.
+        // supports (NB 30) and a bill whose tax row is non-zero (NB-31) that must stay withheld.
         $seed = static function (string $table, array $row) use ($root): void {
             $root->prepare('INSERT INTO `' . FIXTURE_PREFIX . $table . '` (`' . implode('`,`', array_keys($row)) . '`) VALUES ('
                 . implode(',', array_fill(0, count($row), '?')) . ')')->execute(array_values($row));
@@ -677,17 +982,38 @@ try {
         $document = ['company_id' => '1', 'type' => 'bill', 'status' => 'partial', 'issued_at' => '2026-03-01 00:00:00',
             'due_at' => '2026-03-31 00:00:00', 'currency_code' => 'BRL', 'currency_rate' => '1', 'contact_id' => '10',
             'category_id' => '10', 'parent_id' => '0'] + $stamp;
-        $seed('documents', ['id' => '30', 'document_number' => 'NB-30', 'amount' => '30.0000'] + $document);
+        $seed('documents', ['id' => '30', 'document_number' => ' Nb 30 ', 'amount' => '23.5000'] + $document);
         $seed('documents', ['id' => '31', 'document_number' => 'NB-31', 'amount' => '5.0000', 'status' => 'received'] + $document);
+        $seed('documents', ['id' => '34', 'document_number' => ' Nb 30 ', 'amount' => '7.0000',
+            'status' => 'received', 'deleted_at' => '2026-04-01 08:30:00'] + $document);
         $line = ['company_id' => '1', 'type' => 'bill', 'quantity' => '1', 'tax' => '0', 'discount_type' => 'normal',
             'discount_rate' => '0'] + $stamp;
-        $seed('document_items', ['id' => '30', 'document_id' => '30', 'name' => 'Native line 1', 'price' => '10.0000', 'total' => '10.0000'] + $line);
+        $seed('document_items', ['id' => '30', 'document_id' => '30', 'name' => 'Native line 1', 'quantity' => '2.0000', 'price' => '5.0000', 'total' => '10.0000', 'tax' => '1.5000'] + $line);
         $seed('document_items', ['id' => '31', 'document_id' => '30', 'name' => 'Native line 2', 'price' => '20.0000', 'total' => '20.0000'] + $line);
         $seed('document_items', ['id' => '32', 'document_id' => '31', 'name' => 'Native line 3', 'price' => '5.0000', 'total' => '5.0000'] + $line);
-        foreach ([['30', '30', 'sub_total', '30.0000'], ['31', '30', 'tax', '0.0000'], ['32', '30', 'total', '30.0000'],
+        $seed('document_items', ['id' => '33', 'document_id' => '30', 'name' => 'Native historical adjustment',
+            'quantity' => '-1', 'price' => '5.0000', 'total' => '-5.0000'] + $line);
+        $seed('document_items', ['id' => '34', 'document_id' => '34', 'name' => 'Deleted synthetic line',
+            'price' => '7.0000', 'total' => '7.0000', 'deleted_at' => '2026-04-01 08:30:00'] + $line);
+        foreach ([['30', '30', 'sub_total', '25.0000'], ['31', '30', 'tax', '1.5000'], ['32', '30', 'total', '23.5000'],
             ['33', '31', 'sub_total', '5.0000'], ['34', '31', 'tax', '1.0000'], ['35', '31', 'total', '5.0000']] as [$tid, $doc, $code, $amount]) {
             $seed('document_totals', ['id' => $tid, 'company_id' => '1', 'type' => 'bill', 'document_id' => $doc, 'code' => $code,
                 'name' => 'Synthetic ' . $code, 'amount' => $amount, 'sort_order' => '1'] + $stamp);
+        }
+        foreach ([['36', 'sub_total'], ['37', 'total']] as [$tid, $code]) {
+            $seed('document_totals', ['id' => $tid, 'company_id' => '1', 'type' => 'bill', 'document_id' => '34',
+                'code' => $code, 'name' => 'Deleted synthetic total', 'amount' => '7.0000', 'sort_order' => '1',
+                'deleted_at' => '2026-04-01 08:30:00'] + $stamp);
+        }
+        foreach ([['30', 'Synthetic retention A', '20'], ['31', 'Synthetic retention B', '5']] as [$tid, $label, $rate]) {
+            $seed('taxes', ['id' => $tid, 'company_id' => '1', 'name' => $label, 'rate' => $rate,
+                'type' => 'withholding', 'enabled' => '1'] + $stamp);
+        }
+        foreach ([['30', '30', 'Recorded A', '10.0000', '0.9900'], ['31', '31', 'Recorded B', '5.0000', '0.5100']]
+            as [$tid, $taxId, $label, $rate, $amount]) {
+            $seed('document_item_taxes', ['id' => $tid, 'company_id' => '1', 'type' => 'bill',
+                'document_id' => '30', 'document_item_id' => '30', 'tax_id' => $taxId,
+                'name' => $label, 'rate' => $rate, 'amount' => $amount] + $stamp);
         }
         $seed('transactions', ['id' => '30', 'company_id' => '1', 'type' => 'expense', 'number' => 'T-30',
             'paid_at' => '2026-03-05 00:00:00', 'amount' => '12.5', 'currency_code' => 'BRL', 'currency_rate' => '1',
@@ -709,8 +1035,85 @@ try {
                 'currency_code' => 'BRL', 'currency_rate' => '1', 'account_id' => '30',
                 'parent_id' => '0', 'reconciled' => '0'] + $stamp);
         }
+        $seed('transactions', ['id' => '33', 'company_id' => '1', 'type' => 'expense', 'number' => 'T-33',
+            'paid_at' => '2026-03-05 00:00:00', 'amount' => '7', 'currency_code' => 'BRL', 'currency_rate' => '1',
+            'account_id' => '30', 'document_id' => '34', 'category_id' => '10', 'parent_id' => '0', 'reconciled' => '0',
+            'deleted_at' => '2026-04-01 08:30:00'] + $stamp);
         $evidence = [['company' => 1, 'country' => 'BR', 'region' => '', 'currency' => 'BRL', 'precision' => 2,
             'catalogCurrency' => 'BRL', 'catalogPrecision' => 2]];
+        // ---- Plain income/expense legs named by ANY same-company transfer are never ordinary money -------------
+        // Streaming (page and related-row) conversion on the real MySQL snapshot. All rows are removed again.
+        $legStream = static function () use ($reader, $evidence): array {
+            $out = [];
+            (new AkauntingDatabaseBundleConverter())->stream(new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX),
+                [1], 'akaunting-test', $evidence, static function (): void {},
+                static function (int $company, string $resource, array $recs) use (&$out): void {
+                    foreach ($recs as $rec) {
+                        $out[$resource][$rec['id']] = json_decode(json_encode($rec, JSON_THROW_ON_ERROR), true);
+                    }
+                });
+            return $out;
+        };
+        $legTx = static fn(string $id, string $type, ?string $doc): array => ['id' => $id, 'company_id' => '1',
+            'type' => $type, 'number' => 'LEG-' . $id, 'paid_at' => '2026-03-05 00:00:00', 'amount' => '1',
+            'currency_code' => 'BRL', 'currency_rate' => '1', 'account_id' => '30', 'document_id' => $doc,
+            'category_id' => '10', 'parent_id' => '0', 'reconciled' => '0'] + $stamp;
+        $legTransfer = static fn(string $id, string $company, ?string $deleted = null): array => ['id' => $id,
+            'company_id' => $company, 'expense_transaction_id' => '73', 'income_transaction_id' => '74',
+            'deleted_at' => $deleted] + $stamp;
+        $legMoney = static fn(array $out, string $resource, string $id): array => array_column(
+            $out[$resource][$id]['money'] ?? [], 'minor', 'role');
+        $legQuarantined = static fn(array $out): bool =>
+            ($out['settlements']['73']['money'] ?? null) === [] && ($out['settlements']['74']['money'] ?? null) === []
+            && ($out['settlements']['73']['fields']['absent']['amount'] ?? null) === 'unsupported_transfer_leg'
+            && ($out['settlements']['74']['fields']['absent']['amount'] ?? null) === 'unsupported_transfer_leg'
+            && !isset($out['bills']['30']['fields']['layout'])
+            && in_array('paid_ambiguous', $out['bills']['30']['fields']['qualification']['withheld'] ?? [], true)
+            && !isset($out['accounts']['30']['fields']['layout'])
+            && !str_contains(json_encode($out, JSON_THROW_ON_ERROR), 'lfa-transfer-leg');
+        try {
+            $seed('transactions', $legTx('73', 'expense', '30'));
+            $seed('transactions', $legTx('74', 'income', null));
+            // Control: a transfer of ANOTHER company naming these ids does not quarantine this company's rows.
+            $seed('transfers', $legTransfer('70', '2'));
+            $legFingerprint = $fingerprint();
+            $control = $legStream();
+            $check('different-company transfer names do not quarantine same-company plain transactions',
+                ($control['settlements']['73']['money'][0]['minor'] ?? null) === '10000'
+                && ($control['settlements']['74']['money'][0]['minor'] ?? null) === '10000'
+                && ($control['bills']['30']['fields']['layout'] ?? null) === 'librefinance.neutral.bill.v1'
+                && ($legMoney($control, 'bills', '30')['paid'] ?? null) === '1350'
+                && ($legMoney($control, 'accounts', '30')['current_balance'] ?? null) === '11725'
+                && $fingerprint() === $legFingerprint);
+            $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'transfers` WHERE `id`=70');
+
+            $seed('transfers', $legTransfer('71', '1'));
+            $legFingerprint = $fingerprint();
+            $same = $legStream();
+            $check('same-company transfer legs are excluded from settlement money, document paid and account balance',
+                $legQuarantined($same) && $fingerprint() === $legFingerprint);
+            $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'transfers` WHERE `id`=71');
+
+            $seed('transfers', $legTransfer('72', '1', '2026-04-01 08:30:00'));
+            $legFingerprint = $fingerprint();
+            $deletedTransfer = $legStream();
+            $check('a deleted transfer still quarantines both named legs',
+                $legQuarantined($deletedTransfer) && $fingerprint() === $legFingerprint);
+            $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'transfers` WHERE `id`=72');
+
+            // Large related history: many duplicate transfers name the same legs; membership stays bounded.
+            for ($i = 100; $i < 400; ++$i) {
+                $seed('transfers', $legTransfer((string)$i, '1'));
+            }
+            $legFingerprint = $fingerprint();
+            $many = $legStream();
+            $check('many duplicate transfers naming the same legs still quarantine them exactly once',
+                $legQuarantined($many) && $fingerprint() === $legFingerprint
+                && array_keys($many['settlements'] ?? []) === array_keys($same['settlements'] ?? []));
+        } finally {
+            $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'transfers` WHERE `id` IN (70,71,72) OR `id` BETWEEN 100 AND 399');
+            $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'transactions` WHERE `id` IN (73,74)');
+        }
         [$status, $body] = $http('POST', '/connection', $form, $admin);
         $check('administrator saves the native fixture connection without declared evidence', $status === 200 && !$leaks($body));
         [$status, $body] = $http('POST', '/connection/preview', [], $admin);
@@ -757,8 +1160,26 @@ try {
         $check('adapter exports the supported bill as the pinned bill layout with exact money at the declared precision',
             ($nbBill['fields']['layout'] ?? null) === 'librefinance.neutral.bill.v1'
             && ($nbBill['fields']['country'] ?? null) === 'BR'
-            && array_column($nbBill['money'] ?? [], 'minor', 'role') === ['total' => '3000', 'subtotal' => '3000', 'tax' => '0', 'paid' => '1250']
-            && ($nbBill['fields']['observed']['amount'] ?? null) === '30.0000');
+            && ($nbBill['fields']['number'] ?? null) === 'NB 30'
+            && ($nbBill['fields']['observed']['document_number'] ?? null) === ' Nb 30 '
+            && array_column($nbBill['money'] ?? [], 'minor', 'role') === ['total' => '2350', 'subtotal' => '2500', 'tax' => '0', 'paid' => '1250', 'withheld' => '150']
+            && ($nbBill['fields']['observed']['amount'] ?? null) === '23.5000');
+        $nbLine = array_values(array_filter($records($nativeResult, 'bill_lines', 'akaunting-test:1'),
+            static fn(array $r): bool => $r['id'] === '30'))[0] ?? [];
+        $check('export preserves the exact whole quantity and unit price of the supported bill line',
+            ($nbLine['fields']['layout'] ?? null) === 'librefinance.neutral.bill_line.v1'
+            && ($nbLine['fields']['quantity'] ?? null) === '2'
+            && array_column($nbLine['money'] ?? [], 'minor', 'role') === ['unit_price' => '500', 'discount' => '0']
+            && ($nbLine['fields']['observed']['total'] ?? null) === '10.0000'
+            && ($nbLine['fields']['tax_evidence'] ?? null) === 'recorded_withholding'
+            && array_column($nbLine['fields']['recorded_withholdings'] ?? [], 'amount_minor') === [99, 51]);
+        $adjustment = array_values(array_filter($records($nativeResult, 'bill_lines', 'akaunting-test:1'),
+            static fn(array $r): bool => $r['id'] === '33'))[0] ?? [];
+        $check('export preserves the signed quantity and exact original negative total',
+            ($adjustment['fields']['layout'] ?? null) === 'librefinance.neutral.bill_line.v1'
+            && ($adjustment['fields']['quantity'] ?? null) === '-1'
+            && ($adjustment['fields']['observed']['total'] ?? null) === '-5.0000'
+            && array_column($adjustment['money'] ?? [], 'minor', 'role') === ['unit_price' => '500', 'discount' => '0']);
         $nbTax = array_values(array_filter($records($nativeResult, 'bills', 'akaunting-test:1'),
             static fn(array $r): bool => $r['id'] === '31'))[0] ?? [];
         $check('adapter withholds the bill with a non-zero tax row and keeps its raw fields',
@@ -825,9 +1246,9 @@ try {
             && $itemRow['mapped'] + $itemRow['withheld'] === 3);
         $billRow = $recordsReview['bills'] ?? [];
         $lineRow = $recordsReview['bill_lines'] ?? [];
-        $check('native review maps exactly the one proven bill and its two lines; the USD, foreign-contact and taxed bills stay withheld',
-            ($billRow['verified'] ?? null) === 4 && ($billRow['mapped'] ?? null) === 1 && ($billRow['withheld'] ?? null) === 3
-            && ($lineRow['verified'] ?? null) === 4 && ($lineRow['mapped'] ?? null) === 2 && ($lineRow['withheld'] ?? null) === 2);
+        $check('native review maps exactly the one proven bill and its three lines; the USD, foreign-contact and taxed bills stay withheld',
+            ($billRow['verified'] ?? null) === 5 && ($billRow['mapped'] ?? null) === 1 && ($billRow['withheld'] ?? null) === 4
+            && ($lineRow['verified'] ?? null) === 6 && ($lineRow['mapped'] ?? null) === 3 && ($lineRow['withheld'] ?? null) === 3);
         $mappingHash = (string)($review['mappingHash'] ?? '');
         $batchCount = count($review['batches'] ?? []);
         $check('review offers deterministic batches and a mapping hash', $mappingHash !== '' && $batchCount >= 1);
@@ -920,9 +1341,212 @@ try {
         $check('after apply every batch, including the proven bill, plans as already mapped (zero duplicates)', $allMapped);
         [, , $journalsAfter] = $core('GET', $base . '/journals', null, $admin);
         $check('the native import posted no journal entries', $journalsBefore !== '' && $journalsAfter === $journalsBefore);
+        // Use the actual configured-source OCC path, not the small-envelope
+        // transport. Keep the source data and destination expectations identical.
+        [$status, $stagedSpace] = $core('POST', '/spaces', ['name' => 'Synthetic configured staged import',
+            'kind' => 'organization', 'currency' => 'BRL'], $admin);
+        if ($status !== 201 || !isset($stagedSpace['id'])) throw new RuntimeException('synthetic_stage_destination_failed');
+        $stageSpaceId = (int)$stagedSpace['id'];
+        $stageBase = '/spaces/' . $stageSpaceId;
+        // A fresh OCC process sees the configuration committed by HTTP and does
+        // not reuse AppConfig or access caches from this long-lived fixture.
+        $invoke = static function (string $action, array $options = [], ?string $actor = null)
+            use ($adminUser, $stageSpaceId): array {
+            $args = [PHP_BINARY, dirname(__DIR__, 4) . '/occ', 'librefinance:akaunting:stage',
+                $action, $actor ?? $adminUser, (string)$stageSpaceId, '--no-interaction', '--no-ansi'];
+            foreach ($options as $key => $value) {
+                $args[] = $value === true ? $key : $key . '=' . $value;
+            }
+            $process = new \Symfony\Component\Process\Process($args, null, [
+                'LF_AKAUNTING_SOURCE_ROOT_PASSWORD' => false,
+                'LF_AKAUNTING_SOURCE_READER_PASSWORD' => false,
+                'LF_TEST_ADMIN_PASSWORD' => false,
+                'LF_TEST_USER_PASS' => false,
+            ]);
+            $process->setTimeout(90);
+            $code = $process->run();
+            $body = $process->getOutput();
+            return [$code, json_decode($body, true, 32, JSON_THROW_ON_ERROR), $body];
+        };
+        $opts = ['--company' => '1', '--revision' => $nativeRevision];
+        [$code, $reply, $raw] = $invoke('capture', ['--revision' => str_repeat('0', 16)] + $opts);
+        $check('staged command rejects stale connection revision before reading', $code !== 0
+            && ($reply['error'] ?? null) === 'revision_mismatch' && !$leaks($raw));
+        [$code, $reply] = $invoke('capture', ['--company' => '2'] + $opts);
+        $check('staged command rejects unauthorized source company', $code !== 0
+            && ($reply['error'] ?? null) === 'database_company_scope_invalid');
+        [$code, $reply] = $invoke('capture', $opts, $plainUser);
+        $check('ordinary actor cannot use administrator configured source credential', $code !== 0
+            && ($reply['error'] ?? null) === 'permission_denied');
+        $sourceBeforeStage = $fingerprint();
+        [$code, $reply, $raw] = $invoke('capture', $opts);
+        $run = $reply['captures'][1] ?? [];
+        if ($code !== 0 || ($run['state'] ?? null) !== 'verifying' || !isset($run['id'])) {
+            $failed[] = 'configured stage capture failed: ' . ($reply['error'] ?? 'invalid_state');
+            throw new RuntimeException('configured_stage_capture_failed');
+        }
+        $cap = ['--capture' => $run['id']];
+        $check('configured credential feeds the persistent store without a JSON envelope',
+            !$leaks($raw) && !array_key_exists('manifest', $reply) && !array_key_exists('chunks', $reply)
+            && $run['counts']['bills'] === 5 && $run['counts']['contacts'] === 2
+            && $reply['applyAuthorized'] === false);
+        try {
+            [$code, $reply] = $invoke('review', $cap + ['--resource' => 'contacts']);
+            $check('configured capture cannot be mapped before sealing', $code !== 0
+                && ($reply['error'] ?? null) === 'capture_state_conflict');
+            for ($step = 0; $run['state'] === 'verifying'; ++$step) {
+                [$code, $next] = $invoke('verify', $cap);
+                if ($code !== 0 || $step > $run['rowCount']
+                    || ($next['verifiedThrough'] ?? -1) <= $run['verifiedThrough']) {
+                    throw new RuntimeException('configured_stage_verification_failed');
+                }
+                $run = $next;
+            }
+            [$code, $ev] = $invoke('evidence', $cap);
+            $check('configured capture seals and yields immutable binding evidence',
+                $run['state'] === 'sealed' && $code === 0 && $ev['applyAuthorized'] === false);
+            [$code, $reply] = $invoke('bind', $cap + ['--evidence' => $ev['evidenceDigest']]);
+            $check('configured stage binding requires explicit confirmation',
+                $code !== 0 && ($reply['error'] ?? null) === 'import_confirmation_required');
+            [$code, $reply] = $invoke('bind', $cap + ['--evidence' => $ev['evidenceDigest'], '--confirmed' => true]);
+            if ($code !== 0) throw new RuntimeException('configured_stage_binding_failed');
+            [$code, $retained] = $invoke('retain', $cap + ['--chain' => $run['chainSha256'], '--confirmed' => true]);
+            if ($code !== 0 || ($retained['state'] ?? null) !== 'retained') {
+                throw new RuntimeException('configured_stage_retention_failed');
+            }
+            $run = $retained;
+            $stagedCreated = 0;
+            $reviewed = [];
+            $replayOk = true;
+            $confirmedOnce = false;
+            foreach (['accounts', 'contacts', 'categories', 'items', 'bills', 'invoices'] as $resource) {
+                $after = 0;
+                $reviewed[$resource] = ['verified' => 0, 'mapped' => 0, 'withheld' => 0];
+                do {
+                    $pageOptions = $cap + ['--resource' => $resource, '--after' => (string)$after];
+                    [$code, $page] = $invoke('review', $pageOptions);
+                    if ($code !== 0) {
+                        $failed[] = 'configured staged review ' . $resource . ': ' . ($page['error'] ?? 'unknown');
+                        throw new RuntimeException('configured_stage_review_failed');
+                    }
+                    foreach (array_keys($reviewed[$resource]) as $key) $reviewed[$resource][$key] += $page[$key];
+                    if ($page['mapped'] > 0) {
+                        $mapOptions = $pageOptions + ['--mapping' => $page['mappingHash']];
+                        [$code, $plan] = $invoke('plan', $mapOptions);
+                        if ($code !== 0 || ($plan['plan']['ready'] ?? false) !== true) {
+                            $failed[] = 'configured staged plan blocked for ' . $resource;
+                            throw new RuntimeException('configured_stage_plan_failed');
+                        }
+                        $applyOptions = $mapOptions + ['--plan' => $plan['plan']['planHash']];
+                        if (!$confirmedOnce) {
+                            [$code, $reply] = $invoke('apply', $applyOptions);
+                            $check('configured stage apply requires confirmation of native plan',
+                                $code !== 0 && ($reply['error'] ?? null) === 'import_confirmation_required');
+                            $confirmedOnce = true;
+                        }
+                        [$code, $result] = $invoke('apply', $applyOptions + ['--confirmed' => true]);
+                        if ($code !== 0 || ($result['complete'] ?? false) !== true) {
+                            $failed[] = 'configured staged apply ' . $resource . ': ' . ($result['error'] ?? 'incomplete');
+                            throw new RuntimeException('configured_stage_apply_failed');
+                        }
+                        $stagedCreated += $result['created'];
+                        [$code, $repeat] = $invoke('apply', $applyOptions + ['--confirmed' => true]);
+                        $replayOk = $replayOk && $code === 0 && $repeat['created'] === 0 && $repeat['complete'] === true;
+                    }
+                    if ($page['nextAfter'] !== null && $page['nextAfter'] <= $after) {
+                        throw new RuntimeException('configured_stage_cursor_failed');
+                    }
+                    $after = $page['nextAfter'];
+                } while ($after !== null);
+            }
+            $check('configured source reaches native pages and every plan can be replayed without duplicate writes',
+                $stagedCreated === $created && $stagedCreated >= 5 && $replayOk
+                && $reviewed['contacts'] === ['verified' => 2, 'mapped' => 1, 'withheld' => 1]
+                && $reviewed['bills'] === ['verified' => 5, 'mapped' => 1, 'withheld' => 4]);
+            [$status, $docs] = $core('GET', $stageBase . '/invoices?kind=bill', null, $admin);
+            $bills = $docs['invoices'] ?? [];
+            $bill = $bills[0] ?? [];
+            [$detailCode, $detail] = $core('GET', $stageBase . '/invoices/' . (int)($bill['id'] ?? 0), null, $admin);
+            $check('actual MySQL staged bill preserves independently expected total, historical paid and remaining amount',
+                $status === 200 && count($bills) === 1 && ($bill['number'] ?? null) === 'NB 30'
+                && $detailCode === 200 && (int)($detail['invoice']['total_minor'] ?? -1) === 2350
+                && (int)($detail['invoice']['subtotal_minor'] ?? -1) === 2500
+                && (int)($detail['invoice']['withheld_minor'] ?? -1) === 150
+                && (int)($detail['invoice']['historical_paid_minor'] ?? -1) === 1250
+                && (int)($detail['invoice']['remaining_minor'] ?? -1) === 1100);
+            $recordedLine = array_values(array_filter($detail['lines'] ?? [],
+                static fn(array $row): bool => ($row['description'] ?? null) === 'Native line 1'))[0] ?? [];
+            $check('staged MySQL import stores historical withholding values without applying the current rates',
+                (int)($recordedLine['withheld_minor'] ?? -1) === 150
+                && (int)($recordedLine['total_minor'] ?? -1) === 850
+                && array_column($recordedLine['tax_snapshot']['recordedWithholdings'] ?? [], 'amount_minor') === [99, 51]);
+            $storedAdjustment = array_values(array_filter($detail['lines'] ?? [],
+                static fn(array $row): bool => ($row['description'] ?? null) === 'Native historical adjustment'))[0] ?? [];
+            $check('native staged application stores the signed historical line and its separate reconciliation marker',
+                ($storedAdjustment['quantity'] ?? null) === -1
+                && (int)($storedAdjustment['unit_price_minor'] ?? -1) === 500
+                && (int)($storedAdjustment['base_minor'] ?? 0) === -500
+                && (int)($storedAdjustment['total_minor'] ?? 0) === -500
+                && ($storedAdjustment['tax_snapshot']['contractVersion'] ?? null) === 'librefinance.historical-adjustment.v1');
+            [$status, $snap] = $core('GET', $stageBase . '/source-accounts?sourceCompanyId=' . rawurlencode($sourceWs)
+                . '&sourceSystem=akaunting', null, $admin);
+            $check('actual MySQL staged account snapshot preserves exact balance without posting it',
+                $status === 200 && count($snap['accounts'] ?? []) === 1
+                && ($snap['accounts'][0]['openingBalanceMinor'] ?? null) === 10050
+                && ($snap['accounts'][0]['sourceCurrentBalanceMinor'] ?? null) === 11725
+                && ($snap['accounts'][0]['ledgerBalanceMinor'] ?? null) === 0);
+            [$status, $journal] = $core('GET', $stageBase . '/journals', null, $admin);
+            $check('configured staged commercial import creates no journals and does not alter source data',
+                $status === 200 && ($journal['journals'] ?? null) === [] && $fingerprint() === $sourceBeforeStage);
+            // A fresh core-owned audit command reads the original soft-deleted
+            // documents, lines and movements. It requires no source credential.
+            $history = static function (string $resource) use ($adminUser, $stageSpaceId, $run): array {
+                $args = [PHP_BINARY, dirname(__DIR__, 4) . '/occ', 'librefinance:migration:history', 'read',
+                    $adminUser, (string)$stageSpaceId, '--capture=' . $run['id'], '--resource=' . $resource,
+                    '--limit=100', '--no-interaction', '--no-ansi'];
+                $process = new \Symfony\Component\Process\Process($args, null, [
+                    'LF_AKAUNTING_SOURCE_ROOT_PASSWORD' => false, 'LF_AKAUNTING_SOURCE_READER_PASSWORD' => false,
+                    'LF_TEST_ADMIN_PASSWORD' => false, 'LF_TEST_USER_PASS' => false]);
+                $process->setTimeout(90);
+                if ($process->run() !== 0) throw new RuntimeException('core_history_read_failed');
+                $page = json_decode($process->getOutput(), true, 32, JSON_THROW_ON_ERROR);
+                if ($page['nextAfter'] !== null || $page['applyAuthorized'] !== false) {
+                    throw new RuntimeException('invalid_core_history_page');
+                }
+                return array_column($page['records'], 'record');
+            };
+            $deletedDoc = array_column($history('bills'), null, 'id')['34'] ?? [];
+            $deletedLine = array_column($history('bill_lines'), null, 'id')['34'] ?? [];
+            $deletedMovement = array_column($history('settlements'), null, 'id')['33'] ?? [];
+            $check('retained MySQL history preserves the deleted bill, line and movement without reactivation',
+                ($deletedDoc['state'] ?? null) === 'deleted'
+                && ($deletedDoc['fields']['observed']['amount'] ?? null) === '7.0000'
+                && ($deletedDoc['fields']['observed']['deleted_at'] ?? null) === '2026-04-01 08:30:00'
+                && ($deletedLine['state'] ?? null) === 'deleted'
+                && ($deletedLine['fields']['observed']['document_id'] ?? null) === '34'
+                && ($deletedMovement['state'] ?? null) === 'deleted'
+                && ($deletedMovement['fields']['observed']['document_id'] ?? null) === '34'
+                && ($deletedMovement['fields']['observed']['amount'] ?? null) === '7.0000'
+                && count($bills) === 1 && ($journal['journals'] ?? null) === []);
+            [$code, $discard] = $invoke('discard', $cap + ['--confirmed' => true]);
+            $check('configured migration cannot discard retained original evidence',
+                $code !== 0 && ($discard['error'] ?? null) === 'capture_retained');
+            $stagedExecuted = true;
+        } finally {
+            if (($run['state'] ?? null) !== 'retained') {
+                // Only unfinished synthetic captures may be removed.
+                for ($step = 0; $step <= $run['rowCount'] + 10; ++$step) {
+                    [$code, $discard] = $invoke('discard', $cap + ['--confirmed' => true]);
+                    if ($code !== 0) throw new RuntimeException('configured_stage_cleanup_failed');
+                    if (($discard['state'] ?? null) === 'discarded') break;
+                }
+            }
+            // The disposable destination database owns retained test history.
+        }
     } finally {
-        foreach (['transactions' => '30,31,32', 'accounts' => '30', 'items' => '30,31', 'document_totals' => '30,31,32,33,34,35', 'document_items' => '30,31,32',
-            'documents' => '30,31'] as $table => $ids) {
+        foreach (['document_item_taxes' => '30,31', 'taxes' => '30,31',
+            'transactions' => '30,31,32,33', 'accounts' => '30', 'items' => '30,31', 'document_totals' => '30,31,32,33,34,35,36,37', 'document_items' => '30,31,32,33,34',
+            'documents' => '30,31,34'] as $table => $ids) {
             $root->exec('DELETE FROM `' . FIXTURE_PREFIX . $table . '` WHERE `id` IN (' . $ids . ') AND `company_id`=1');
         }
         $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'contacts` WHERE `id`=10 AND `company_id`=1');
@@ -950,6 +1574,9 @@ try {
 if ($failed !== []) {
     fwrite(STDERR, 'FAILED: ' . implode('; ', $failed) . "\n");
     exit(1);
+}
+if ($stagedExecuted) {
+    echo "LF_AKAUNTING_STAGED_NATIVE_MAPPING_PASS\n";
 }
 if ($nativeExecuted) {
     // Printed only after the installed review, plan, apply and replay assertions above all passed.
