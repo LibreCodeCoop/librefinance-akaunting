@@ -1947,6 +1947,29 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         }
     }
 
+    public function testLiveCategoryUnderADeletedParentStaysWithheldAndLiveDocumentsAreUnchanged(): void {
+        $x = self::positive();
+        $x['companies'][1]['categories'][] = self::row('categories',
+            ['id' => '8', 'name' => 'Old group', 'type' => 'expense', 'code' => 'OLDG', 'deleted_at' => '2026-01-04 00:00:00']);
+        $x['companies'][1]['categories'][] = self::row('categories',
+            ['id' => '7', 'name' => 'Still used', 'type' => 'expense', 'code' => 'USED', 'parent_id' => '8']);
+        $x['companies'][1]['documents'][0]['category_id'] = '7';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $categories = array_column(self::records($result, 'categories'), null, 'id');
+        $this->assertSame('archived', $categories['8']['state']);
+        $this->assertArrayHasKey('layout', $categories['8']['fields']);
+        $this->assertSame('active', $categories['7']['state']);
+        $this->assertArrayNotHasKey('layout', $categories['7']['fields']);
+        $this->assertContains('parent_category_deleted', $categories['7']['fields']['qualification']['withheld']);
+        // The live bill still qualifies; its (withheld) category stays unresolved in the core, as before.
+        $bill = self::records($result, 'bills')[0];
+        $this->assertSame('librefinance.neutral.bill.v1', $bill['fields']['layout']);
+        $pages = self::streamed($x);
+        foreach (['categories', 'bills'] as $name) {
+            $this->assertSame(array_column(self::records($result, $name), null, 'id'), $pages[$name] ?? [], $name);
+        }
+    }
+
     public function testLiveLineUnderADeletedDocumentNeverJoinsItsArchivedHistory(): void {
         $x = self::deletedBill();
         $x['companies'][1]['document_items'][] = self::row('document_items', ['id' => '4', 'name' => 'Stray line',

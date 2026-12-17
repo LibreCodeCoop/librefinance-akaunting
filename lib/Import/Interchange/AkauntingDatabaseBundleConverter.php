@@ -1595,6 +1595,7 @@ final class AkauntingDatabaseBundleConverter {
         if (!is_string($documentDeleted) || !is_string($childDeleted)) {
             return false;
         }
+        // Akaunting stores whole seconds; any other rendering fails closed (the child is not joined).
         $utc = new DateTimeZone('UTC');
         $d = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $documentDeleted, $utc);
         $c = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $childDeleted, $utc);
@@ -1714,6 +1715,12 @@ final class AkauntingDatabaseBundleConverter {
             }
             if ($wantsParent && count($references) !== 1) {
                 return [null, ['unresolved_reference']];
+            }
+            // A category that still exists at the source never hangs under a parent deleted there: it stays
+            // withheld, as before deleted categories were imported as archived history, so live output is unchanged.
+            if ($wantsParent && ($row['deleted_at'] ?? null) === null
+                && isset($context['deletedCategories'][(string)$parent])) {
+                return [null, ['parent_category_deleted']];
             }
             return [['layout' => $layout['id'], 'code' => $code, 'name' => $name, 'category_kind' => $type], []];
         }
