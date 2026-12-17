@@ -467,6 +467,33 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         }
     }
 
+    public function testOneUnitTotalResidueIsCarriedAsAnExplicitAdjustmentLine(): void {
+        // Approved 17/12: the source rounded its total apart from its lines by one cent.
+        $converter = new AkauntingDatabaseBundleConverter();
+        foreach (['28.5100' => 1, '28.4900' => -1] as $amount => $adjust) {
+            $x = self::withheldInvoice();
+            $x['companies'][1]['documents'][0]['amount'] = $amount;
+            $x['companies'][1]['document_totals'][2]['amount'] = $amount;
+            $result = $converter->convert($x, 'synthetic-alpha', self::evidence());
+            $doc = self::records($result, 'invoices')[0];
+            self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null, $amount);
+            self::assertSame($adjust, $doc['fields']['rounding_adjustment_minor']);
+            self::assertSame('Ajuste de arredondamento (Akaunting)', $doc['fields']['rounding_adjustment_description']);
+            self::assertSame(['total' => (string)(2850 + $adjust), 'subtotal' => (string)(3000 + $adjust), 'tax' => '0',
+                'paid' => '1250', 'withheld' => '150'], array_column($doc['money'], 'minor', 'role'));
+            self::assertSame('3000', $doc['fields']['evidence']['document']['source_subtotal_minor']);
+            self::assertSame($adjust, $doc['fields']['evidence']['document']['rounding_adjustment_minor']);
+            $pages = self::streamed($x);
+            self::assertSame(array_column(self::records($result, 'invoices'), null, 'id'), $pages['invoices'] ?? []);
+        }
+        // Two units is not a rounding residue: withheld as before.
+        $x = self::withheldInvoice();
+        $x['companies'][1]['documents'][0]['amount'] = '28.5200';
+        $x['companies'][1]['document_totals'][2]['amount'] = '28.5200';
+        $doc = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), 'invoices')[0];
+        self::assertContains('subtotal_total_mismatch', $doc['fields']['qualification']['withheld']);
+    }
+
     public function testCachedLineTaxRoundedByOneUnitKeepsTheRecordedRows(): void {
         $converter = new AkauntingDatabaseBundleConverter();
         foreach (['1.4900', '-1.4900', '1.5100'] as $cached) {
