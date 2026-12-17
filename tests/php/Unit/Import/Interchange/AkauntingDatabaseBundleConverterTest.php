@@ -545,6 +545,18 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $taxed['companies'][1]['document_item_taxes'][] = self::row('document_item_taxes', [
             'id' => '1', 'document_id' => '2', 'document_item_id' => '1', 'amount' => '0.0000',
         ]);
+        $roundedTax = self::withheldInvoice();
+        $roundedTax['companies'][1]['document_items'][0]['tax'] = '-1.4900';
+        $roundedTax['companies'][1]['document_items'][0]['total'] = '8.5100';
+        $staleTax = self::withheldInvoice();
+        $staleTax['companies'][1]['document_items'][] = self::row('document_items', ['id' => '3', 'type' => 'invoice',
+            'document_id' => '1', 'name' => 'Removed', 'quantity' => '1', 'price' => '9.0000', 'tax' => '9.0000',
+            'total' => '9.0000', 'deleted_at' => '2026-03-01 00:00:00']);
+        foreach (['77', '3'] as $item) {
+            $staleTax['companies'][1]['document_item_taxes'][] = self::row('document_item_taxes', ['id' => '3' . $item,
+                'type' => 'invoice', 'document_id' => '1', 'document_item_id' => $item, 'tax_id' => '11',
+                'name' => 'Stale', 'rate' => '10.0000', 'amount' => '9.0000']);
+        }
         foreach ([
             [self::sample(), []],
             [self::coverageFixture(), []],
@@ -556,6 +568,8 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             [$normalizedNumber, self::evidence()],
             [$taxed, self::evidence()],
             [self::withheldInvoice(), self::evidence()],
+            [$roundedTax, self::evidence()],
+            [$staleTax, self::evidence()],
         ] as $case => [$extraction, $ev]) {
             $converter = new AkauntingDatabaseBundleConverter();
             $whole = $converter->convert($extraction, 'synthetic-alpha', $ev);
