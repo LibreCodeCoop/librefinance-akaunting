@@ -60,6 +60,8 @@ final class AkauntingDatabaseBundleConverter {
     private const MAX_AMBIGUITY_LIST = 100;
     private const MAX_TAX_COMPONENTS = 10;
     private const MAX_DOCUMENT_TOTAL_ROWS = 256;
+    /** Largest source discount (minor units) accepted as a rounding residue the document total ignores. */
+    private const MAX_CENT_DISCOUNT = 2;
     private const MAX_DOCUMENT_TAX_ROWS = NeutralRecordLayout::MAX_BILL_LINES * self::MAX_TAX_COMPONENTS;
 
     public function __construct(private readonly BundleValidator $validator = new BundleValidator()) {
@@ -1715,12 +1717,15 @@ final class AkauntingDatabaseBundleConverter {
                 $taxRowSum += (int)$value;
             }
         }
+        // A rounding discount of at most MAX_CENT_DISCOUNT minor units is accepted only as proven below: the
+        // line totals fall short of their gross by exactly that amount and the document total ignores it.
+        $centDiscount = $this->centDiscount($rows, $p);
         foreach (['discount' => 'discount', 'item_discount' => 'discount'] as $code => $name) {
             foreach ($byCode[$code] ?? [] as $amount) {
                 $zero = is_string($amount) ? $this->zero($amount) : null;
                 if ($zero === null) {
                     $why[] = $name . '_ambiguous';
-                } elseif (!$zero) {
+                } elseif (!$zero && $centDiscount === null) {
                     $why[] = $name . '_not_zero';
                 }
             }
@@ -1745,6 +1750,7 @@ final class AkauntingDatabaseBundleConverter {
             static fn(array $l): bool => ($l['deleted_at'] ?? null) === null));
         $lineIds = [];
         $withheld = 0;
+        $shortfall = 0;
         $matchedTaxes = [];
         if ($lines === []) {
             $why[] = 'lines_not_in_source';
@@ -1763,6 +1769,7 @@ final class AkauntingDatabaseBundleConverter {
                 } else {
                     $sum += (int)$e['gross'];
                     $withheld += $e['withheld'];
+                    $shortfall += $e['shortfall'];
                     foreach ($e['components'] as $component) {
                         if (isset($matchedTaxes[$component['source_id']])) $why[] = 'duplicate_tax_evidence';
                         $matchedTaxes[$component['source_id']] = true;
@@ -1772,6 +1779,9 @@ final class AkauntingDatabaseBundleConverter {
             }
             if ($lineOk && $subtotal !== null && (string)$sum !== $subtotal) {
                 $why[] = 'lines_subtotal_mismatch';
+            }
+            if ($lineOk && $shortfall !== ($centDiscount ?? 0)) {
+                $why[] = 'discount_not_zero';
             }
         }
         // Exact independently recorded line-tax identities and document totals
@@ -1867,12 +1877,17 @@ final class AkauntingDatabaseBundleConverter {
         foreach ($amounts as $role => $minor) {
             $money[] = ['role' => $role, 'minor' => $minor, 'currency' => $ev['currency'], 'scale' => $p];
         }
+        $evidence = ['jurisdiction' => 'administrator_declared', 'currency' => $ev['currency'],
+            'precision' => $p, 'lines' => $lineIds, 'payment_count' => $paymentCount,
+            'payment_ids_sha256' => $paymentDigest];
+        if (($centDiscount ?? 0) > 0) {
+            // Recorded by the source but absent from its document total, which is what was billed and paid.
+            $evidence['source_discount_outside_total_minor'] = $centDiscount;
+        }
         return [$canonical, [], ['money' => $money,
             'references' => [['workspaceId' => $counterparty['workspaceId'], 'resource' => 'contacts',
                 'id' => $counterparty['id'], 'role' => $bill ? 'supplier' : 'customer', 'type' => 'reference']],
-            'evidence' => ['jurisdiction' => 'administrator_declared', 'currency' => $ev['currency'],
-                'precision' => $p, 'lines' => $lineIds, 'payment_count' => $paymentCount,
-                'payment_ids_sha256' => $paymentDigest]]];
+            'evidence' => $evidence]];
     }
 
     /**
@@ -1919,7 +1934,7 @@ final class AkauntingDatabaseBundleConverter {
                     'payment_ids_sha256' => hash('sha256', '[]')]]];
     }
 
-    /** @return array{reasons:list<string>,price:?string,quantity:?string,gross:?string,components:array,withheld:int} */
+    /** @return array{reasons:list<string>,price:?string,quantity:?string,gross:?string,components:array,withheld:int,shortfall:int} */
     private function lineEvidence(array $line, int $p, array $context): array {
         $why = [];
         $name = $line['name'] ?? null;
@@ -2021,14 +2036,51 @@ final class AkauntingDatabaseBundleConverter {
         $total = $this->scaled($line['total'] ?? null, $p, $quantity !== null && $quantity < 0);
         // The original line total can be recorded before or after retention.
         // The document proof independently verifies gross minus retention.
-        if ($total === null || ($gross !== null && $total !== $gross
-            && ($components === [] || ((int)$total !== (int)$gross - $withheld
-                && ($lineTax === null || (int)$total !== (int)$gross - $lineTax))))) {
+        // It may also fall short by part of the document's proven rounding discount (at most a few minor
+        // units); the document then requires the shortfalls of all its lines to add up to that discount.
+        // Only for a positive quantity: on a negative line a shortfall would move the total the other way.
+        $allowance = $quantity !== null && $quantity > 0
+            ? ($this->centDiscount($context['totals'][(string)($line['document_id'] ?? '')] ?? [], $p) ?? 0) : 0;
+        $shortfall = $gross === null ? 0 : null;
+        if ($total !== null && $gross !== null) {
+            for ($s = 0; $s <= $allowance; ++$s) {
+                $t = (int)$total + $s;
+                if ($t === (int)$gross || ($components !== [] && ($t === (int)$gross - $withheld
+                    || ($lineTax !== null && $t === (int)$gross - $lineTax)))) {
+                    $shortfall = $s;
+                    break;
+                }
+            }
+        }
+        if ($total === null || $shortfall === null) {
             $why[] = 'total_mismatch';
         }
         return ['reasons' => $why, 'price' => $why === [] ? $price : null,
             'quantity' => $why === [] ? (string)$quantity : null, 'gross' => $why === [] ? $gross : null,
-            'components' => $why === [] ? $components : [], 'withheld' => $why === [] ? $withheld : 0];
+            'components' => $why === [] ? $components : [], 'withheld' => $why === [] ? $withheld : 0,
+            'shortfall' => $why === [] ? $shortfall : 0];
+    }
+
+    /**
+     * Sum of a document's discount total rows when it is a proven-size rounding residue: every row a
+     * non-negative exact amount and the sum at most MAX_CENT_DISCOUNT minor units. Null otherwise.
+     */
+    private function centDiscount(array $rows, int $p): ?int {
+        $sum = 0;
+        foreach ($rows as $t) {
+            if (!in_array($t['code'] ?? null, ['discount', 'item_discount'], true)) {
+                continue;
+            }
+            $value = is_string($t['amount'] ?? null) ? $this->scaled($t['amount'], $p) : null;
+            if ($value === null || (int)$value < 0) {
+                return null;
+            }
+            $sum += (int)$value;
+            if ($sum > self::MAX_CENT_DISCOUNT) {
+                return null;
+            }
+        }
+        return $sum;
     }
 
     private static function totalEvidence(array $row): array {
