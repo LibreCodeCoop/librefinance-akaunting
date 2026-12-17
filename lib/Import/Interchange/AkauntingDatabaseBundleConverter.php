@@ -192,6 +192,8 @@ final class AkauntingDatabaseBundleConverter {
         $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0,
             'records' => 0, 'companies' => [], 'unavailable' => [], 'numericStorage' => [],
             'derived' => [], 'derivedRecords' => 0];
+        // Contact roles are read once per scan from its own snapshot, never reused from an earlier scan.
+        $this->contactRoleCache = [];
         $cutoff = '';
         $claimIndex = null;
         $claimCompany = null;
