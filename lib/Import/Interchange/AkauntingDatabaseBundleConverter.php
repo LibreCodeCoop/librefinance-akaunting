@@ -718,7 +718,8 @@ final class AkauntingDatabaseBundleConverter {
         if ($minor === null || $minor === '0') {
             return $reason('amount_unqualified');
         }
-        $description = $this->canonicalText($row['description'] ?? null, 255);
+        [$description, $descriptionSource] = $this->bankDescription($row['description'] ?? null,
+            'Akaunting transaction AKA-TX-' . $id, 'derived_from_transaction_id');
         if ($description === null) {
             return $reason('description_unqualified');
         }
@@ -741,7 +742,8 @@ final class AkauntingDatabaseBundleConverter {
             'fields' => (object)($canonical + [
                 'evidence' => (object)['table' => 'transactions', 'protocol' => DatabaseSchema::PROTOCOL,
                     'method' => 'ordinary_income_expense_row', 'source_attested' => false,
-                    'settlement_id' => $id, 'precision' => $ev['precision']]])];
+                    'settlement_id' => $id, 'description_source' => $descriptionSource,
+                    'precision' => $ev['precision']]])];
     }
 
     /**
@@ -827,23 +829,15 @@ final class AkauntingDatabaseBundleConverter {
         // The counterpart is emitted only if its own description qualifies too (the same rule applied
         // below to this leg). Otherwise this leg would reference a reciprocal that is never emitted and
         // the capture could not seal (interchange_missing_reference).
-        $peerDescription = $peer['description'] ?? null;
-        if ($peerDescription !== null && $peerDescription !== ''
-            && $this->canonicalText($peerDescription, 255) === null) {
+        $transferId = (string)($pair['transfer'] ?? '');
+        $derived = 'Transfer AKA-TR-' . $transferId;
+        if ($this->bankDescription($peer['description'] ?? null, $derived, 'derived_from_transfer_id')[0] === null) {
             return $reason('counterpart_description_unqualified');
         }
-        $transferId = (string)($pair['transfer'] ?? '');
-        $sourceDescription = $row['description'] ?? null;
-        if ($sourceDescription === null || $sourceDescription === '') {
-            // Deterministic and derived only from the transfer id; the (absent) observed value stays in the raw row.
-            $description = 'Transfer AKA-TR-' . $transferId;
-            $descriptionSource = 'derived_from_transfer_id';
-        } else {
-            $description = $this->canonicalText($sourceDescription, 255);
-            $descriptionSource = 'source';
-            if ($description === null) {
-                return $reason('description_unqualified');
-            }
+        [$description, $descriptionSource] = $this->bankDescription($row['description'] ?? null, $derived,
+            'derived_from_transfer_id');
+        if ($description === null) {
+            return $reason('description_unqualified');
         }
         $createdAt = $this->instant($row['created_at'] ?? null, $cutoff);
         $updatedAt = $this->instant($row['updated_at'] ?? null, $cutoff);
@@ -2388,6 +2382,37 @@ final class AkauntingDatabaseBundleConverter {
             return null;
         }
         return $value;
+    }
+
+    /**
+     * Description of a bank evidence line (movement or transfer leg), bounded to the core's 255 characters.
+     * Canonical source text is copied as-is. An absent value gets the deterministic derived text. Other text
+     * that is valid UTF-8 is normalized deterministically: control characters and runs of whitespace become
+     * one space, the ends are trimmed and anything past 255 characters is cut to 254 plus an ellipsis. The
+     * source says which rule applied; the full observed value always stays in the retained raw row. Invalid
+     * UTF-8, non-strings and text left empty after normalization are withheld (null description).
+     *
+     * @return array{0:?string,1:?string} [description, description_source]
+     */
+    private function bankDescription(mixed $value, string $derived, string $derivedSource): array {
+        if ($value === null || $value === '') {
+            return [$derived, $derivedSource];
+        }
+        $canonical = $this->canonicalText($value, 255);
+        if ($canonical !== null) {
+            return [$canonical, 'source'];
+        }
+        if (!is_string($value) || preg_match('//u', $value) !== 1) {
+            return [null, null];
+        }
+        $text = trim((string)preg_replace('/[\p{Cc}\s\p{Z}]+/u', ' ', $value), ' ');
+        if ($text === '') {
+            return [null, null];
+        }
+        if (mb_strlen($text, 'UTF-8') <= 255) {
+            return [$text, 'normalized_from_source'];
+        }
+        return [rtrim(mb_substr($text, 0, 254, 'UTF-8'), ' ') . '…', 'truncated_from_source'];
     }
 
     private function day(mixed $value): ?string {
