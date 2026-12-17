@@ -246,7 +246,9 @@ final class AkauntingDatabaseExtractor {
             // Literal, company-scoped transfer-leg membership lookup for bounded transaction ids.
             'transfers' => ['expense_transaction_id', 'income_transaction_id'],
             // Read all explicit claims inside the same company snapshot.
-            'reconciliations' => ['account_id', 'company_id']];
+            'reconciliations' => ['account_id', 'company_id'],
+            // Contact roles (cooperative members): every contact of the company, documents of given contacts.
+            'contacts' => ['company_id'], 'documents' => ['contact_id']];
         if (($table === 'categories' && $column === 'code') || ($table === 'items' && $column === 'sku')) {
             if ($liveLineLimit !== null) {
                 throw new DomainException('database_invalid_related_scope');
