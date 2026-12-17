@@ -671,7 +671,7 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             $tx('1'),
             $tx('2', ['type' => 'expense', 'amount' => '3.25']),
             $tx('3', ['document_id' => '9']),
-            $tx('4', ['description' => null]),
+            $tx('4', ['description' => "\u{2003} "]),
             $tx('5', ['currency_code' => 'EUR']),
             $tx('6', ['deleted_at' => '2026-01-06 00:00:00']),
             $tx('7', ['amount' => '0.0050']),
@@ -700,6 +700,39 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertCount(9, $built['settlements']);
         $this->assertSame(['1', '2'], array_column($built['movements'], 'id'));
         [$in, $out] = $built['movements'];
+        $this->assertSame(['Synthetic note', 'source'],
+            [$in['fields']->description, $in['fields']->evidence->description_source]);
+        $texts = [$tx('10', ['description' => null]), $tx('11', ['description' => str_repeat('é', 300)]),
+            $tx('12', ['description' => " Line one\r\n\tline\u{00A0}two  "]),
+            $tx('14', ['description' => '']), $tx('15', ['description' => str_repeat('é', 255)]),
+            $tx('16', ['description' => str_repeat('é', 256)])];
+        $textReport = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => []];
+        $textPage = $converter->convertPage(1, 'transactions', $texts, $lookup, 'synthetic-alpha:1',
+            self::CUTOFF, $textReport, $ev, null, true);
+        $this->assertSame(['10', '11', '12', '14', '15', '16'], array_column($textPage['movements'], 'id'));
+        [, , , $empty, $exact, $over] = $textPage['movements'];
+        $this->assertSame(['Akaunting transaction AKA-TX-14', 'derived_from_transaction_id'],
+            [$empty['fields']->description, $empty['fields']->evidence->description_source]);
+        // 255 characters (510 bytes) are copied unchanged; 256 are cut.
+        $this->assertSame([str_repeat('é', 255), 'source'],
+            [$exact['fields']->description, $exact['fields']->evidence->description_source]);
+        $this->assertSame([str_repeat('é', 254) . '…', 'truncated_from_source'],
+            [$over['fields']->description, $over['fields']->evidence->description_source]);
+        $this->assertArrayNotHasKey('movements', $textReport['derivedWithheld'] ?? []);
+        [$absent, $long, $control] = $textPage['movements'];
+        // Absent text: deterministic, derived only from the transaction id.
+        $this->assertSame(['Akaunting transaction AKA-TX-10', 'derived_from_transaction_id'],
+            [$absent['fields']->description, $absent['fields']->evidence->description_source]);
+        // Over 255 characters: cut on a character boundary to 254 plus an ellipsis (255 characters).
+        $this->assertSame([str_repeat('é', 254) . '…', 'truncated_from_source'],
+            [$long['fields']->description, $long['fields']->evidence->description_source]);
+        $this->assertSame(255, mb_strlen($long['fields']->description, 'UTF-8'));
+        // Control characters and whitespace runs become one space; the ends are trimmed.
+        $this->assertSame(['Line one line two', 'normalized_from_source'],
+            [$control['fields']->description, $control['fields']->evidence->description_source]);
+        // The observed value stays whole in the raw settlement row.
+        $raw = array_column($textPage['settlements'], null, 'id');
+        $this->assertStringContainsString(str_repeat('é', 300), json_encode($raw['11'], JSON_UNESCAPED_UNICODE));
         $this->assertSame('bank_evidence', $in['kind']);
         $this->assertSame('librefinance.neutral.movement.v1', $in['fields']->layout);
         $this->assertSame($in['id'], $in['fields']->origin_id);
@@ -724,7 +757,7 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
 
     /** @return array{0:array<string,list<array<string,mixed>>>,1:array<string,mixed>} derived page of all transactions */
     private function deriveTransactions(array $x): array {
-        // Ordinary movements need a source description (never defaulted); give the plain rows one, leave legs alone.
+        // Give the plain rows a source description so they keep source text; leave legs alone.
         foreach ($x['companies'][1]['transactions'] as &$tx) {
             if (in_array($tx['type'], ['income', 'expense'], true) && ($tx['description'] ?? null) === null) {
                 $tx['description'] = 'Synthetic note ' . $tx['id'];
@@ -875,6 +908,27 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame(json_encode($built, JSON_THROW_ON_ERROR), json_encode($again, JSON_THROW_ON_ERROR));
     }
 
+    public function testTransferLegDescriptionsAreNormalizedForBothLegsOrWithheldForBoth(): void {
+        $x = self::transferData();
+        $x['companies'][1]['transactions'][2]['description'] = str_repeat('word ', 60);
+        $x['companies'][1]['transactions'][3]['description'] = "Synthetic\ntransfer in";
+        [$built, $report] = $this->deriveTransactions($x);
+        $this->assertSame(['3', '4'], array_column($built['transfer_legs'], 'id'));
+        [$out, $in] = $built['transfer_legs'];
+        $this->assertSame([rtrim(substr(str_repeat('word ', 60), 0, 254)) . '…', 'truncated_from_source'],
+            [$out['fields']->description, $out['fields']->evidence->description_source]);
+        $this->assertSame(['Synthetic transfer in', 'normalized_from_source'],
+            [$in['fields']->description, $in['fields']->evidence->description_source]);
+        $this->assertArrayNotHasKey('transfer_legs', $report['derivedWithheld'] ?? []);
+        // Text left empty by normalization withholds BOTH legs, never only one.
+        $x['companies'][1]['transactions'][3]['description'] = "\u{3000}\t";
+        [$built, $report] = $this->deriveTransactions($x);
+        $this->assertArrayNotHasKey('transfer_legs', $built);
+        $withheld = $report['derivedWithheld']['transfer_legs'];
+        ksort($withheld);
+        $this->assertSame(['counterpart_description_unqualified' => 1, 'description_unqualified' => 1], $withheld);
+    }
+
     public function testPartialOrAmbiguousTransferWithholdsBothLegs(): void {
         $cases = [
             'amount mismatch' => static function (array &$r): void { $r['transactions'][3]['amount'] = '10.01'; },
@@ -917,10 +971,10 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             },
             // Each leg's own description rule must withhold the pair as a whole, never one side.
             'income description unqualified' => static function (array &$r): void {
-                $r['transactions'][3]['description'] = ' padded';
+                $r['transactions'][3]['description'] = "\u{3000} ";
             },
             'expense description unqualified' => static function (array &$r): void {
-                $r['transactions'][2]['description'] = "line\tbreak";
+                $r['transactions'][2]['description'] = "\t\r\n";
             },
         ];
         foreach ($cases as $name => $mutate) {
