@@ -1755,8 +1755,11 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         yield 'archived vendor purchase' => ['bill', ['enabled' => '0'], '', 'vendor', 'archived'];
         yield 'archived payee purchase' => ['bill', ['type' => 'employee', 'enabled' => '0'], '', 'payee', 'archived'];
         yield 'active vendor purchase unchanged' => ['bill', [], '', 'vendor', 'active'];
-        yield 'payee on a sale' => ['invoice', ['type' => 'employee'], 'customer_unproven', 'payee', 'active'];
-        yield 'archived customer on a sale' => ['invoice', ['enabled' => '0'], 'customer_unproven', 'customer', 'archived'];
+        // A cooperative member (Akaunting "employee") with an invoice also sells: both roles.
+        yield 'member on a sale' => ['invoice', ['type' => 'employee'], '', 'both', 'active'];
+        yield 'archived member on a sale' => ['invoice', ['type' => 'employee', 'enabled' => '0'], '', 'both', 'archived'];
+        yield 'archived customer on a sale' => ['invoice', ['enabled' => '0'], '', 'customer', 'archived'];
+        yield 'vendor on a sale' => ['invoice', ['type' => 'vendor'], 'customer_unproven', 'vendor', 'active'];
         yield 'deleted vendor' => ['bill', ['deleted_at' => '2026-02-01 00:00:00'], 'supplier_unproven', 'vendor', 'deleted'];
         yield 'deleted payee' => ['bill', ['type' => 'employee', 'deleted_at' => '2026-02-01 00:00:00'], 'supplier_unproven', 'payee', 'deleted'];
         yield 'unknown role' => ['bill', ['type' => 'supplier'], 'supplier_unproven', null, 'active'];
@@ -1786,9 +1789,9 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         }
         if ($reason === '') {
             $this->assertSame($contactKind, $row['fields']['contact_kind']);
-            $this->assertSame('librefinance.neutral.bill.v1', $doc['fields']['layout']);
+            $this->assertSame('librefinance.neutral.' . $kind . '.v1', $doc['fields']['layout']);
             $this->assertContains(['workspaceId' => 'synthetic-alpha:1', 'resource' => 'contacts', 'id' => '1',
-                'role' => 'supplier', 'type' => 'reference'], $doc['references']);
+                'role' => $kind === 'bill' ? 'supplier' : 'customer', 'type' => 'reference'], $doc['references']);
             // Amount and tax rules are untouched by the counterparty change.
             $this->assertSame(['total' => '3000', 'subtotal' => '3000', 'tax' => '0', 'paid' => '1250'],
                 array_column($doc['money'], 'minor', 'role'));
@@ -1800,6 +1803,41 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         foreach (['contacts', 'bills', 'invoices', 'bill_lines', 'invoice_lines'] as $name) {
             $this->assertSame(array_column(self::records($result, $name), null, 'id'), $pages[$name] ?? [], $name);
         }
+    }
+
+    public function testMemberIsMergedIntoTheOnlySameNameContactAndDirectAndStreamingAgree(): void {
+        // Contact 1 is a vendor "Acme"; contact 2 is the same person registered as an employee (cooperative member)
+        // with different case and inner spacing. The member's invoice names the vendor, which takes both roles.
+        $x = self::positive('invoice');
+        $x['companies'][1]['contacts'] = [
+            self::row('contacts', ['id' => '1', 'name' => 'Acme  Coop', 'type' => 'vendor']),
+            self::row('contacts', ['id' => '2', 'name' => 'ACME coop', 'type' => 'employee']),
+            // A deleted same-name contact is never a merge candidate.
+            self::row('contacts', ['id' => '3', 'name' => 'ACME COOP', 'type' => 'customer', 'deleted_at' => '2026-01-01 00:00:00']),
+        ];
+        $x['companies'][1]['documents'][0]['contact_id'] = '2';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $contacts = array_column(self::records($result, 'contacts'), null, 'id');
+        $this->assertSame('both', $contacts['1']['fields']['contact_kind']);
+        $this->assertArrayNotHasKey('layout', $contacts['2']['fields']);
+        $this->assertSame(['merged_into_same_name_contact'], $contacts['2']['fields']['qualification']['withheld']);
+        $doc = self::records($result, 'invoices')[0];
+        $this->assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout']);
+        $this->assertContains(['workspaceId' => 'synthetic-alpha:1', 'resource' => 'contacts', 'id' => '1',
+            'role' => 'customer', 'type' => 'reference'], $doc['references']);
+        $this->assertSame('2', $doc['fields']['evidence']['document']['source_contact_id']);
+        $pages = self::streamed($x);
+        foreach (['contacts', 'invoices', 'invoice_lines'] as $name) {
+            $this->assertSame(array_column(self::records($result, $name), null, 'id'), $pages[$name] ?? [], $name);
+        }
+        // Two live same-name candidates are ambiguous: no merge; the member with an invoice sells itself.
+        $x['companies'][1]['contacts'][2]['deleted_at'] = null;
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $contacts = array_column(self::records($result, 'contacts'), null, 'id');
+        $this->assertSame('vendor', $contacts['1']['fields']['contact_kind']);
+        $this->assertSame('both', $contacts['2']['fields']['contact_kind']);
+        $this->assertContains(['workspaceId' => 'synthetic-alpha:1', 'resource' => 'contacts', 'id' => '2',
+            'role' => 'customer', 'type' => 'reference'], self::records($result, 'invoices')[0]['references']);
     }
 
     public function testPayeeRecordPassesTheCoreLayoutValidatorOnlyWithTheCombinedCoreCandidate(): void {

@@ -60,6 +60,8 @@ final class AkauntingDatabaseBundleConverter {
     private const MAX_AMBIGUITY_LIST = 100;
     private const MAX_TAX_COMPONENTS = 10;
     private const MAX_DOCUMENT_TOTAL_ROWS = 256;
+    /** @var array<string,array{alias:array<string,string>,kind:array<string,string>}> per company label and cutoff */
+    private array $contactRoleCache = [];
     /** Largest source discount (minor units) accepted as a rounding residue the document total ignores. */
     private const MAX_CENT_DISCOUNT = 2;
     private const MAX_DOCUMENT_TAX_ROWS = NeutralRecordLayout::MAX_BILL_LINES * self::MAX_TAX_COMPONENTS;
@@ -332,6 +334,19 @@ final class AkauntingDatabaseBundleConverter {
                 $ids[$resource][$id] = true;
             }
         }
+        $contactRoles = ['alias' => [], 'kind' => []];
+        if (in_array($table, ['contacts', 'documents', 'document_items'], true)) {
+            $contactRoles = $this->pageContactRoles($company, $label . '|' . $cutoff, $lookup);
+            // A document of a merged contact names the contact it was merged into: load it with the same evidence.
+            $merged = [];
+            foreach ($tables['contacts'] ?? [] as $id => $row) {
+                if (isset($contactRoles['alias'][(string)$id])) $merged[] = $contactRoles['alias'][(string)$id];
+            }
+            $fetch('contacts', $merged);
+            foreach ($merged as $target) {
+                if (isset($tables['contacts'][$target])) $ids['contacts'][$target] = true;
+            }
+        }
         $contactType = [];
         $contactLifecycle = [];
         $contactQualified = [];
@@ -339,7 +354,9 @@ final class AkauntingDatabaseBundleConverter {
             $contactType[$id] = $row['type'] ?? null;
             $state = self::contactLifecycle($row);
             $contactLifecycle[$id] = $state;
-            if ($this->qualify('contacts', $row, [], $state)[0] !== null) $contactQualified[$id] = true;
+            if ($this->qualify('contacts', $row, [], $state, ['contactRoles' => $contactRoles])[0] !== null) {
+                $contactQualified[$id] = true;
+            }
         }
         $owners = [];
         // Per-row transfer-leg membership is looked up in bounded batches and carried on the row annotation.
@@ -349,6 +366,7 @@ final class AkauntingDatabaseBundleConverter {
             'contactType' => $contactType, 'lineDoc' => $lineDoc, 'totals' => [], 'evidence' => $evidence,
             'cutoff' => $cutoff, 'contactLifecycle' => $contactLifecycle, 'lines' => [], 'taxDocs' => [],
             'taxLines' => [], 'taxCatalog' => [], 'payments' => [], 'contactQualified' => $contactQualified, 'docQualified' => [],
+            'contactRoles' => $contactRoles,
             // Exact, company-scoped, bounded source lookup of a derived code/SKU: any other row carrying exactly
             // that value (live, archived or deleted) is a collision. A failing lookup fails the page closed.
             // The lookup is batched once per page and resource (at most 10 derived values, the page limit), not
@@ -1065,6 +1083,13 @@ final class AkauntingDatabaseBundleConverter {
         foreach ($tables['contacts'] ?? [] as $c) {
             $contactLifecycle[(string)$c['id']] = self::contactLifecycle($c);
         }
+        $invoiceParties = [];
+        foreach ($tables['documents'] ?? [] as $d) {
+            if (($d['type'] ?? null) === 'invoice' && ($d['deleted_at'] ?? null) === null) {
+                $invoiceParties[(string)($d['contact_id'] ?? '')] = true;
+            }
+        }
+        $contactRoles = $this->contactRoles($tables['contacts'] ?? [], $invoiceParties);
         $lines = [];
         foreach ($tables['document_items'] ?? [] as $l) {
             $lines[(string)($l['document_id'] ?? '')][] = $l;
@@ -1151,7 +1176,7 @@ final class AkauntingDatabaseBundleConverter {
             'contactType' => $contactType, 'lineDoc' => $lineDoc, 'totals' => $totals,
             'evidence' => $evidence, 'cutoff' => $cutoff, 'contactLifecycle' => $contactLifecycle, 'lines' => $lines,
             'taxDocs' => $taxDocs, 'taxLines' => $taxLines, 'taxCatalog' => array_column($tables['taxes'] ?? [], null, 'id'),
-            'payments' => $payments,
+            'payments' => $payments, 'contactRoles' => $contactRoles,
             'contactQualified' => [], 'docQualified' => [],
             'collide' => static fn(string $resource, string $value, string $id): bool
                 => isset($known[$resource][$value]) || ($resource === 'documents' && isset($known['documents']["\0omitted"]))];
@@ -1429,6 +1454,79 @@ final class AkauntingDatabaseBundleConverter {
         'invoice_lines' => ['discount_amount_not_in_source', 'tax_evidence_not_extracted', 'invoice_role_unmapped'],
     ];
 
+    /**
+     * Contact roles proven by rows of the same company. Akaunting "employee" contacts are cooperative members
+     * (decided 17/12): an employee whose normalized name equals exactly one other live, qualified customer or
+     * vendor contact is that same person, so it is merged into it (kept as withheld evidence, its documents name
+     * that contact, which takes both roles); otherwise an employee that is the counterparty of a live invoice
+     * also sells and takes both roles. Nothing is inferred beyond the exact name and the source documents.
+     *
+     * @param iterable<array<string,mixed>> $contacts every contact row of the company
+     * @param array<string,true> $invoiceParties contact ids that are the counterparty of a live invoice
+     * @return array{alias:array<string,string>,kind:array<string,string>}
+     */
+    private function contactRoles(iterable $contacts, array $invoiceParties): array {
+        $rows = [];
+        $byName = [];
+        foreach ($contacts as $c) {
+            if (($c['deleted_at'] ?? null) !== null || !is_string($c['name'] ?? null)) continue;
+            $id = (string)($c['id'] ?? '');
+            $rows[$id] = $c;
+            $byName[self::personName($c['name'])][] = $id;
+        }
+        $alias = [];
+        $kind = [];
+        foreach ($rows as $id => $c) {
+            if (($c['type'] ?? null) !== 'employee') continue;
+            $id = (string)$id;
+            $same = array_values(array_filter($byName[self::personName($c['name'])] ?? [],
+                fn(string $other): bool => $other !== $id
+                    && in_array($rows[$other]['type'] ?? null, ['customer', 'vendor'], true)
+                    && $this->qualify('contacts', $rows[$other], [], self::contactLifecycle($rows[$other]))[0] !== null));
+            if (count($same) === 1) {
+                $alias[$id] = (string)$same[0];
+                $kind[(string)$same[0]] = 'both';
+            } elseif (isset($invoiceParties[$id])) {
+                $kind[$id] = 'both';
+            }
+        }
+        return ['alias' => $alias, 'kind' => $kind];
+    }
+
+    /**
+     * The company's contact roles for paged conversion, read once per snapshot (company label and cutoff) from
+     * the same read-only source: every contact of the company and the documents of its employee contacts.
+     *
+     * @return array{alias:array<string,string>,kind:array<string,string>}
+     */
+    private function pageContactRoles(int $company, string $key, callable $lookup): array {
+        if (isset($this->contactRoleCache[$key])) return $this->contactRoleCache[$key];
+        $contacts = [];
+        $employees = [];
+        foreach ($lookup('contacts', 'company_id', [(string)$company]) as $row) {
+            if (($row['company_id'] ?? null) !== (string)$company) $this->fail('database_scope_violation');
+            $contacts[] = $row;
+            if (($row['type'] ?? null) === 'employee' && ($row['deleted_at'] ?? null) === null) {
+                $employees[] = (string)$row['id'];
+            }
+        }
+        $parties = [];
+        foreach (array_chunk($employees, DatabaseSchema::PAGE) as $part) {
+            foreach ($lookup('documents', 'contact_id', $part) as $row) {
+                if (($row['company_id'] ?? null) !== (string)$company) $this->fail('database_scope_violation');
+                if (($row['type'] ?? null) === 'invoice' && ($row['deleted_at'] ?? null) === null) {
+                    $parties[(string)$row['contact_id']] = true;
+                }
+            }
+        }
+        return $this->contactRoleCache[$key] = $this->contactRoles($contacts, $parties);
+    }
+
+    /** Exact person-name comparison: case and repeated or surrounding whitespace only. */
+    private static function personName(string $name): string {
+        return mb_strtolower(trim(preg_replace('/\s+/u', ' ', $name) ?? $name));
+    }
+
     /** Explicit source lifecycle proof of a contact: deleted, active, archived or unknown (never inferred). */
     private static function contactLifecycle(array $row): string {
         if (($row['deleted_at'] ?? null) !== null) {
@@ -1521,6 +1619,12 @@ final class AkauntingDatabaseBundleConverter {
         if ($kind === null) {
             return [null, ['contact_kind_unsupported']];
         }
+        $contactId = (string)($row['id'] ?? '');
+        if (isset($context['contactRoles']['alias'][$contactId])) {
+            // The same person as another contact: its documents name that contact (see contactRoles()).
+            return [null, ['merged_into_same_name_contact']];
+        }
+        $kind = $context['contactRoles']['kind'][$contactId] ?? $kind;
         foreach ($references as $ref) {
             // A resolved category link is ordinary evidence (kept in fields.observed.category_id); only an
             // unexpected role keeps the contact withheld.
@@ -1736,12 +1840,20 @@ final class AkauntingDatabaseBundleConverter {
                 $counterparty = $ref;
             }
         }
-        // Purchases: vendor or employee-as-payee, active or archived (historical bill; no new live authorization).
-        // Sales stay customer-only and active-only. Deleted or unknown lifecycle is never proof.
+        // A merged employee's document names the same-name contact it was merged into (see contactRoles()).
+        $sourceContact = null;
+        if ($counterparty !== null && isset($context['contactRoles']['alias'][$counterparty['id']])) {
+            $sourceContact = $counterparty['id'];
+            $counterparty['id'] = $context['contactRoles']['alias'][$counterparty['id']];
+        }
+        // Purchases: vendor or employee-as-payee; sales: customer; either one for a contact with both proven
+        // roles. Active or archived (historical document; no new live authorization). Deleted or unknown
+        // lifecycle is never proof.
         $expected = $bill ? ['vendor', 'employee'] : ['customer'];
-        $allowedState = $bill ? ['active', 'archived'] : ['active'];
+        $allowedState = ['active', 'archived'];
         if ($counterparty === null
-            || !in_array($context['contactType'][$counterparty['id']] ?? null, $expected, true)
+            || (!in_array($context['contactType'][$counterparty['id']] ?? null, $expected, true)
+                && ($context['contactRoles']['kind'][$counterparty['id']] ?? null) !== 'both')
             || !in_array($context['contactLifecycle'][$counterparty['id']] ?? 'unknown', $allowedState, true)
             || !isset($context['contactQualified'][$counterparty['id']])) {
             $why[] = ($bill ? 'supplier' : 'customer') . '_unproven';
@@ -1880,6 +1992,9 @@ final class AkauntingDatabaseBundleConverter {
         $evidence = ['jurisdiction' => 'administrator_declared', 'currency' => $ev['currency'],
             'precision' => $p, 'lines' => $lineIds, 'payment_count' => $paymentCount,
             'payment_ids_sha256' => $paymentDigest];
+        if ($sourceContact !== null) {
+            $evidence['source_contact_id'] = $sourceContact;
+        }
         if (($centDiscount ?? 0) > 0) {
             // Recorded by the source but absent from its document total, which is what was billed and paid.
             $evidence['source_discount_outside_total_minor'] = $centDiscount;
