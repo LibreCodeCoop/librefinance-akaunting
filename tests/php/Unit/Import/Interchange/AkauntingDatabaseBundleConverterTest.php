@@ -463,6 +463,7 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             $y['companies'][1]['document_totals'][2]['amount'] = $amount;
             $doc = self::records($converter->convert($y, 'synthetic-alpha', self::evidence()), 'invoices')[0];
             self::assertArrayNotHasKey('layout', $doc['fields'], $amount);
+            self::assertContains('subtotal_total_mismatch', $doc['fields']['qualification']['withheld'], $amount);
         }
     }
 
