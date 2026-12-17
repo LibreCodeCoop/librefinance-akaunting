@@ -1102,7 +1102,10 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             ['role' => 'tax', 'minor' => '0', 'currency' => 'USD', 'scale' => 2],
             ['role' => 'paid', 'minor' => '1250', 'currency' => 'USD', 'scale' => 2]], $bill['money']);
         $this->assertSame([['workspaceId' => 'synthetic-alpha:1', 'resource' => 'contacts', 'id' => '1',
-            'role' => 'supplier', 'type' => 'reference']], $bill['references']);
+            'role' => 'supplier', 'type' => 'reference'],
+            // The resolved source category classifies the document (the core decides whether it is carried).
+            ['workspaceId' => 'synthetic-alpha:1', 'resource' => 'categories', 'id' => '1',
+            'role' => 'category', 'type' => 'reference']], $bill['references']);
         $this->assertSame('30.0000', $bill['fields']['observed']['amount']);
         $this->assertSame('administrator_declared', $bill['fields']['evidence']['document']['jurisdiction']);
         $this->assertSame(1, $bill['fields']['evidence']['document']['payment_count']);

@@ -1884,9 +1884,14 @@ final class AkauntingDatabaseBundleConverter {
             // Recorded by the source but absent from its document total, which is what was billed and paid.
             $evidence['source_discount_outside_total_minor'] = $centDiscount;
         }
+        // The source category (resolved in this company, parent or leaf) only classifies the document; the core
+        // decides whether it can be carried and reports it otherwise, never withholding the document for it.
+        $categoryRefs = array_values(array_filter($references, static fn(array $ref): bool
+            => $ref['role'] === 'category' && $ref['resource'] === 'categories'));
         return [$canonical, [], ['money' => $money,
             'references' => [['workspaceId' => $counterparty['workspaceId'], 'resource' => 'contacts',
-                'id' => $counterparty['id'], 'role' => $bill ? 'supplier' : 'customer', 'type' => 'reference']],
+                'id' => $counterparty['id'], 'role' => $bill ? 'supplier' : 'customer', 'type' => 'reference'],
+                ...$categoryRefs],
             'evidence' => $evidence]];
     }
 
