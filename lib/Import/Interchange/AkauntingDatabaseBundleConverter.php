@@ -417,10 +417,16 @@ final class AkauntingDatabaseBundleConverter {
                     $eligibleDocs[] = $id;
                     foreach ($context['lines'][$id] ?? [] as $row) $lineIds[] = (string)$row['id'];
                 }
+                $presentLines = [];
+                foreach ($eligibleDocs as $id) {
+                    foreach ($context['lines'][$id] ?? [] as $row) $presentLines[(string)$row['id']] = $id;
+                }
                 $documentTaxes = $eligibleDocs === [] ? [] : $lookup('document_item_taxes', 'document_id', $eligibleDocs);
                 foreach ($documentTaxes as $row) {
                     if (($row['deleted_at'] ?? null) !== null) continue;
                     $id = (string)$row['document_id'];
+                    // A row whose line was removed in the source is stale; the document tax total still has to match.
+                    if (($presentLines[(string)($row['document_item_id'] ?? '')] ?? null) !== $id) continue;
                     if (count($context['taxDocs'][$id] ?? []) <= self::MAX_DOCUMENT_TAX_ROWS) {
                         $context['taxDocs'][$id][(string)$row['id']] = true;
                     }
@@ -1067,13 +1073,23 @@ final class AkauntingDatabaseBundleConverter {
         foreach ($tables['document_items'] ?? [] as $l) {
             $lines[(string)($l['document_id'] ?? '')][] = $l;
         }
+        $presentLines = [];
+        foreach ($tables['document_items'] ?? [] as $l) {
+            if (($l['deleted_at'] ?? null) === null) $presentLines[(string)($l['id'] ?? '')] = (string)($l['document_id'] ?? '');
+        }
         $taxDocs = [];
         $taxLines = [];
         foreach ($tables['document_item_taxes'] ?? [] as $t) {
             if (($t['deleted_at'] ?? null) === null) {
                 $docId = (string)($t['document_id'] ?? '');
                 $lineId = (string)($t['document_item_id'] ?? '');
-                if (count($taxDocs[$docId] ?? []) <= self::MAX_DOCUMENT_TAX_ROWS) $taxDocs[$docId][(string)$t['id']] = true;
+                // A row whose line was removed in the source is stale document evidence; the document tax total
+                // still has to match. It stays line evidence, so a row naming a present line of another document
+                // still withholds that line.
+                if (($presentLines[$lineId] ?? null) === $docId
+                    && count($taxDocs[$docId] ?? []) <= self::MAX_DOCUMENT_TAX_ROWS) {
+                    $taxDocs[$docId][(string)$t['id']] = true;
+                }
                 if (count($taxLines[$lineId] ?? []) <= self::MAX_TAX_COMPONENTS) $taxLines[$lineId][] = $t;
             }
         }
@@ -1994,16 +2010,25 @@ final class AkauntingDatabaseBundleConverter {
             }
         }
         $tax = $this->scaled($line['tax'] ?? null, $p, true);
+        // The source line `tax` column is a cached sum rounded on its own. With explicit positive withholding rows
+        // it may differ from their exact sum by one minor unit; the rows stay authoritative and the document tax
+        // total must still equal them exactly. Without rows, or by more than one unit, it is never reinterpreted.
+        $lineTax = null;
         if ($tax === null) {
             $why[] = 'tax_ambiguous';
         } elseif (abs((int)$tax) !== $withheld) {
-            $why[] = 'tax_not_zero';
+            if ($components !== [] && $withheld > 0 && abs(abs((int)$tax) - $withheld) === 1) {
+                $lineTax = abs((int)$tax);
+            } else {
+                $why[] = 'tax_not_zero';
+            }
         }
         $total = $this->scaled($line['total'] ?? null, $p, $quantity !== null && $quantity < 0);
         // The original line total can be recorded before or after retention.
         // The document proof independently verifies gross minus retention.
         if ($total === null || ($gross !== null && $total !== $gross
-            && ($components === [] || (int)$total !== (int)$gross - $withheld))) {
+            && ($components === [] || ((int)$total !== (int)$gross - $withheld
+                && ($lineTax === null || (int)$total !== (int)$gross - $lineTax))))) {
             $why[] = 'total_mismatch';
         }
         return ['reasons' => $why, 'price' => $why === [] ? $price : null,
