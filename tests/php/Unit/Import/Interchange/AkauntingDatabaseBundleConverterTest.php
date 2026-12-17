@@ -91,7 +91,8 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame('settlement', $settlement['kind']);
         $states = array_column(self::records($result, 'categories'), 'state', 'id');
         $this->assertSame(['1' => 'active', '2' => 'archived'], $states);
-        $this->assertSame('deleted', self::records($result, 'contacts')[0]['state']);
+        // A contact soft-deleted at the source is archived history, never live and never dropped.
+        $this->assertSame('archived', self::records($result, 'contacts')[0]['state']);
         $this->assertArrayNotHasKey('layout', $bill['fields']);
     }
 
@@ -1496,6 +1497,10 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             $x['companies'][1]['documents'][0]['amount'] = '30.000000000000004';
             return $x;
         }, 'total_ambiguous', []];
+        yield 'deleted counterparty' => [static function (array $x): array {
+            $x['companies'][1]['contacts'][0]['deleted_at'] = '2026-02-01 00:00:00';
+            return $x;
+        }, 'supplier_unproven', []];
         yield 'tax is not zero' => [static function (array $x): array {
             $x['companies'][1]['document_totals'][1]['amount'] = '1.0000';
             return $x;
@@ -1587,10 +1592,6 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             $x['companies'][1]['documents'][0]['status'] = 'void';
             return $x;
         }, 'status_not_importable', []];
-        yield 'deleted counterparty' => [static function (array $x): array {
-            $x['companies'][1]['contacts'][0]['deleted_at'] = '2026-02-01 00:00:00';
-            return $x;
-        }, 'supplier_unproven', []];
         yield 'counterparty of the other type' => [static function (array $x): array {
             $x['companies'][1]['contacts'][0]['type'] = 'customer';
             return $x;
@@ -1787,8 +1788,11 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         yield 'archived member on a sale' => ['invoice', ['type' => 'employee', 'enabled' => '0'], '', 'both', 'archived'];
         yield 'archived customer on a sale' => ['invoice', ['enabled' => '0'], '', 'customer', 'archived'];
         yield 'vendor on a sale' => ['invoice', ['type' => 'vendor'], 'customer_unproven', 'vendor', 'active'];
-        yield 'deleted vendor' => ['bill', ['deleted_at' => '2026-02-01 00:00:00'], 'supplier_unproven', 'vendor', 'deleted'];
-        yield 'deleted payee' => ['bill', ['type' => 'employee', 'deleted_at' => '2026-02-01 00:00:00'], 'supplier_unproven', 'payee', 'deleted'];
+        // A contact deleted at the source is imported as an archived contact, but it never proves a live
+        // document: only a document that is archived history too may name it.
+        yield 'deleted vendor' => ['bill', ['deleted_at' => '2026-02-01 00:00:00'], 'supplier_unproven', 'vendor', 'archived'];
+        yield 'deleted payee' => ['bill', ['type' => 'employee', 'deleted_at' => '2026-02-01 00:00:00'], 'supplier_unproven', 'payee', 'archived'];
+        yield 'deleted customer' => ['invoice', ['deleted_at' => '2026-02-01 00:00:00'], 'customer_unproven', 'customer', 'archived'];
         yield 'unknown role' => ['bill', ['type' => 'supplier'], 'supplier_unproven', null, 'active'];
     }
 
@@ -1865,6 +1869,194 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame('both', $contacts['2']['fields']['contact_kind']);
         $this->assertContains(['workspaceId' => 'synthetic-alpha:1', 'resource' => 'contacts', 'id' => '2',
             'role' => 'customer', 'type' => 'reference'], self::records($result, 'invoices')[0]['references']);
+    }
+
+    public function testSourceDeletedMasterRecordsBecomeArchivedHistoryAndDirectAndStreamingAgree(): void {
+        $x = self::positive();
+        $x['companies'][1]['contacts'] = [
+            self::row('contacts', ['id' => '1', 'name' => 'Acme  Coop', 'type' => 'vendor']),
+            // The same vendor registered again and deleted: merged into the only live same-name vendor.
+            self::row('contacts', ['id' => '2', 'name' => 'ACME coop', 'type' => 'vendor', 'deleted_at' => '2026-01-01 00:00:00']),
+            // A deleted vendor with no live twin is its own archived contact.
+            self::row('contacts', ['id' => '3', 'name' => 'Old Supplier', 'type' => 'vendor', 'deleted_at' => '2026-01-02 00:00:00']),
+            // A deleted customer is never merged into a vendor of the same name.
+            self::row('contacts', ['id' => '4', 'name' => 'Acme Coop', 'type' => 'customer', 'deleted_at' => '2026-01-03 00:00:00']),
+        ];
+        $x['companies'][1]['categories'][] = self::row('categories',
+            ['id' => '9', 'name' => 'Old costs', 'type' => 'expense', 'code' => 'OLD', 'deleted_at' => '2026-01-04 00:00:00']);
+        $x['companies'][1]['documents'][0]['contact_id'] = '2';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $contacts = array_column(self::records($result, 'contacts'), null, 'id');
+        $this->assertSame('active', $contacts['1']['state']);
+        $this->assertSame('vendor', $contacts['1']['fields']['contact_kind']);
+        $this->assertArrayNotHasKey('source_lifecycle', (array)$contacts['1']['fields']['evidence']);
+        $this->assertSame(['merged_into_same_name_contact'], $contacts['2']['fields']['qualification']['withheld']);
+        foreach (['3', '4'] as $id) {
+            $this->assertSame('archived', $contacts[$id]['state'], $id);
+            $this->assertArrayHasKey('layout', $contacts[$id]['fields'], $id);
+            $this->assertSame('deleted', $contacts[$id]['fields']['evidence']['source_lifecycle']['state'], $id);
+            $this->assertNotNull($contacts[$id]['fields']['evidence']['source_lifecycle']['deleted_at'], $id);
+        }
+        $this->assertSame('customer', $contacts['4']['fields']['contact_kind']);
+        // A live document never names a contact deleted at the source, merged or not: unchanged live behaviour.
+        $bill = self::records($result, 'bills')[0];
+        $this->assertSame('active', $bill['state']);
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertContains('supplier_unproven', $bill['fields']['qualification']['withheld']);
+        // A live document of a live contact never carries a category deleted at the source.
+        $live = $x;
+        $live['companies'][1]['documents'][0]['contact_id'] = '1';
+        $live['companies'][1]['documents'][0]['category_id'] = '9';
+        $liveBill = self::records((new AkauntingDatabaseBundleConverter())->convert($live, 'synthetic-alpha',
+            self::evidence()), 'bills')[0];
+        $this->assertSame('librefinance.neutral.bill.v1', $liveBill['fields']['layout']);
+        $this->assertSame([], array_values(array_filter($liveBill['references'],
+            static fn(array $r): bool => $r['role'] === 'category')));
+        $this->assertSame('9', $liveBill['fields']['observed']['category_id']);
+        // Archived history may name a deleted contact (through its same-name merge) and a deleted category.
+        $history = self::deletedBill();
+        $history['companies'][1]['contacts'] = $x['companies'][1]['contacts'];
+        $history['companies'][1]['categories'] = $x['companies'][1]['categories'];
+        $history['companies'][1]['documents'][0]['contact_id'] = '2';
+        $history['companies'][1]['documents'][0]['category_id'] = '9';
+        $archivedBill = self::records((new AkauntingDatabaseBundleConverter())->convert($history, 'synthetic-alpha',
+            self::evidence()), 'bills')[0];
+        $this->assertSame('archived', $archivedBill['state']);
+        $this->assertSame('librefinance.neutral.bill.v1', $archivedBill['fields']['layout']);
+        $this->assertContains(['workspaceId' => 'synthetic-alpha:1', 'resource' => 'contacts', 'id' => '1',
+            'role' => 'supplier', 'type' => 'reference'], $archivedBill['references']);
+        $this->assertSame('2', $archivedBill['fields']['evidence']['document']['source_contact_id']);
+        $this->assertContains(['workspaceId' => 'synthetic-alpha:1', 'resource' => 'categories', 'id' => '9',
+            'role' => 'category', 'type' => 'reference'], $archivedBill['references']);
+        foreach ([$live, $history] as $variant) {
+            $direct = (new AkauntingDatabaseBundleConverter())->convert($variant, 'synthetic-alpha', self::evidence());
+            $pages = self::streamed($variant);
+            foreach (['contacts', 'bills', 'bill_lines'] as $name) {
+                $this->assertSame(array_column(self::records($direct, $name), null, 'id'), $pages[$name] ?? [], $name);
+            }
+        }
+        // A deleted category is archived and never keeps a code a live category could use.
+        $category = array_column(self::records($result, 'categories'), null, 'id')['9'];
+        $this->assertSame('archived', $category['state']);
+        $this->assertMatchesRegularExpression('/^AKC-[0-9A-F]{32}$/D', $category['fields']['code']);
+        $this->assertSame('OLD', $category['fields']['observed']['code']);
+        $this->assertSame('source_deleted', $category['fields']['evidence']['derived_identity']['source_value']);
+        $pages = self::streamed($x);
+        foreach (['contacts', 'categories', 'bills', 'bill_lines'] as $name) {
+            $this->assertSame(array_column(self::records($result, $name), null, 'id'), $pages[$name] ?? [], $name);
+        }
+    }
+
+    public function testLiveCategoryUnderADeletedParentStaysWithheldAndLiveDocumentsAreUnchanged(): void {
+        $x = self::positive();
+        $x['companies'][1]['categories'][] = self::row('categories',
+            ['id' => '8', 'name' => 'Old group', 'type' => 'expense', 'code' => 'OLDG', 'deleted_at' => '2026-01-04 00:00:00']);
+        $x['companies'][1]['categories'][] = self::row('categories',
+            ['id' => '7', 'name' => 'Still used', 'type' => 'expense', 'code' => 'USED', 'parent_id' => '8']);
+        $x['companies'][1]['documents'][0]['category_id'] = '7';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $categories = array_column(self::records($result, 'categories'), null, 'id');
+        $this->assertSame('archived', $categories['8']['state']);
+        $this->assertArrayHasKey('layout', $categories['8']['fields']);
+        $this->assertSame('active', $categories['7']['state']);
+        $this->assertArrayNotHasKey('layout', $categories['7']['fields']);
+        $this->assertContains('parent_category_deleted', $categories['7']['fields']['qualification']['withheld']);
+        // The live bill still qualifies; its (withheld) category stays unresolved in the core, as before.
+        $bill = self::records($result, 'bills')[0];
+        $this->assertSame('librefinance.neutral.bill.v1', $bill['fields']['layout']);
+        $pages = self::streamed($x);
+        foreach (['categories', 'bills'] as $name) {
+            $this->assertSame(array_column(self::records($result, $name), null, 'id'), $pages[$name] ?? [], $name);
+        }
+    }
+
+    public function testLiveLineUnderADeletedDocumentNeverJoinsItsArchivedHistory(): void {
+        $x = self::deletedBill();
+        $x['companies'][1]['document_items'][] = self::row('document_items', ['id' => '4', 'name' => 'Stray line',
+            'price' => '7.0000', 'total' => '7.0000', 'type' => 'bill-item', 'document_id' => '1', 'quantity' => '1',
+            'tax' => '0.0000', 'discount_rate' => '0.0000', 'discount_type' => 'normal']);
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $this->assertSame('archived', self::records($result, 'bills')[0]['state']);
+        $this->assertArrayHasKey('layout', self::records($result, 'bills')[0]['fields']);
+        $lines = array_column(self::records($result, 'bill_lines'), null, 'id');
+        $this->assertSame('active', $lines['4']['state']);
+        $this->assertArrayNotHasKey('layout', $lines['4']['fields']);
+        $this->assertContains('line_not_part_of_document', $lines['4']['fields']['qualification']['withheld']);
+        $this->assertSame($lines, self::streamed($x)['bill_lines'] ?? []);
+    }
+
+    /** A bill deleted at the source with the children Akaunting deleted together with it (synthetic values). */
+    private static function deletedBill(): array {
+        $x = self::positive();
+        $with = '2026-03-10 11:59:58';
+        $x['companies'][1]['documents'][0]['deleted_at'] = '2026-03-10 12:00:00';
+        foreach (['document_items', 'document_totals'] as $table) {
+            foreach (array_keys($x['companies'][1][$table]) as $k) {
+                $x['companies'][1][$table][$k]['deleted_at'] = $with;
+            }
+        }
+        $x['companies'][1]['transactions'][0]['deleted_at'] = $with;
+        // A line removed by an earlier edit is not part of the archived document.
+        $x['companies'][1]['document_items'][] = self::row('document_items', ['id' => '3', 'name' => 'Old line',
+            'price' => '5.0000', 'total' => '5.0000', 'type' => 'bill-item', 'document_id' => '1', 'quantity' => '1',
+            'tax' => '0.0000', 'discount_rate' => '0.0000', 'discount_type' => 'normal',
+            'deleted_at' => '2026-03-02 00:00:00']);
+        return $x;
+    }
+
+    public function testDeletedDocumentIsArchivedHistoryWithTheChildrenDeletedWithItAndDirectAndStreamingAgree(): void {
+        $x = self::deletedBill();
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $bill = self::records($result, 'bills')[0];
+        $this->assertSame('archived', $bill['state']);
+        $this->assertSame('librefinance.neutral.bill.v1', $bill['fields']['layout']);
+        $this->assertSame('2026-03-10T12:00:00Z', $bill['fields']['source_deleted_at']);
+        $this->assertSame('deleted', $bill['fields']['evidence']['source_lifecycle']['state']);
+        // Archived history always takes a derived number; the original stays exact.
+        $this->assertMatchesRegularExpression('/^AKD-[0-9A-F]{32}$/D', $bill['fields']['number']);
+        $this->assertSame('DOC-1', $bill['fields']['source_number']);
+        $this->assertSame('source_deleted', $bill['fields']['evidence']['derived_identity']['source_value']);
+        $this->assertSame(['total' => '3000', 'subtotal' => '3000', 'tax' => '0', 'paid' => '1250'],
+            array_column($bill['money'], 'minor', 'role'));
+        $this->assertSame(1, $bill['fields']['evidence']['document']['payment_count']);
+        $lines = array_column(self::records($result, 'bill_lines'), null, 'id');
+        foreach (['1', '2'] as $id) {
+            $this->assertSame('archived', $lines[$id]['state'], $id);
+            $this->assertArrayHasKey('layout', $lines[$id]['fields'], $id);
+        }
+        $this->assertSame('deleted', $lines['3']['state']);
+        $this->assertArrayNotHasKey('layout', $lines['3']['fields']);
+        $pages = self::streamed($x);
+        foreach (['bills', 'bill_lines', 'contacts'] as $name) {
+            $this->assertSame(array_column(self::records($result, $name), null, 'id'), $pages[$name] ?? [], $name);
+        }
+    }
+
+    public function testDeletedDocumentWhoseChildrenWereNotDeletedWithItIsWithheld(): void {
+        // Totals still live: the archived document has no proven totals.
+        $x = self::deletedBill();
+        foreach (array_keys($x['companies'][1]['document_totals']) as $k) {
+            $x['companies'][1]['document_totals'][$k]['deleted_at'] = null;
+        }
+        $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()), 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertContains('subtotal_not_in_source', $bill['fields']['qualification']['withheld']);
+        // The payment deleted long before the document is not paid proof: the partial status contradicts it.
+        $x = self::deletedBill();
+        $x['companies'][1]['transactions'][0]['deleted_at'] = '2026-03-08 00:00:00';
+        $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()), 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertContains('status_contradicts_paid', $bill['fields']['qualification']['withheld']);
+        // A child deleted after its document is never part of it.
+        $x = self::deletedBill();
+        foreach (array_keys($x['companies'][1]['document_items']) as $k) {
+            if ($x['companies'][1]['document_items'][$k]['id'] !== '3') {
+                $x['companies'][1]['document_items'][$k]['deleted_at'] = '2026-03-10 12:00:01';
+            }
+        }
+        $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()), 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertContains('lines_not_in_source', $bill['fields']['qualification']['withheld']);
     }
 
     public function testPayeeRecordPassesTheCoreLayoutValidatorOnlyWithTheCombinedCoreCandidate(): void {
