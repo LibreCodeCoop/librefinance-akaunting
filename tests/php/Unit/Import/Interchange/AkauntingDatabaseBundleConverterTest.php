@@ -465,6 +465,52 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         self::assertArrayNotHasKey('layout', $doc['fields']);
     }
 
+    public function testRoundingDiscountOutsideTheDocumentTotalIsProvenByTheLineShortfall(): void {
+        $converter = new AkauntingDatabaseBundleConverter();
+        $withDiscount = static function (string $discount, string $lineTotal, array $x): array {
+            $x['companies'][1]['document_totals'][] = self::row('document_totals', ['id' => '9', 'type' => 'invoice',
+                'document_id' => '1', 'code' => 'discount', 'amount' => $discount]);
+            $x['companies'][1]['document_items'][0]['total'] = $lineTotal;
+            return $x;
+        };
+        // One cent recorded as discount and missing from the line total, but not from the billed total.
+        foreach (['plain' => self::positive('invoice'), 'withholding' => self::withheldInvoice()] as $name => $x) {
+            $total = $x['companies'][1]['document_items'][0]['total'];
+            $short = number_format((float)$total - 0.01, 4, '.', '');
+            $result = $converter->convert($withDiscount('0.0100', $short, $x), 'synthetic-alpha', self::evidence());
+            $doc = self::records($result, 'invoices')[0];
+            self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null, $name);
+            self::assertSame($x['companies'][1]['documents'][0]['amount'] === '28.5000' ? '2850' : '3000',
+                array_column($doc['money'], 'minor', 'role')['total'], $name);
+            self::assertSame(1, $doc['fields']['evidence']['document']['source_discount_outside_total_minor'] ?? null, $name);
+            $line = self::records($result, 'invoice_lines')[0];
+            self::assertSame('0', array_column($line['money'], 'minor', 'role')['discount'], $name);
+            // Without a discount row nothing changes: the evidence key is absent.
+            $plain = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), 'invoices')[0];
+            self::assertArrayNotHasKey('source_discount_outside_total_minor', $plain['fields']['evidence']['document'] ?? [], $name);
+        }
+        $x = self::withheldInvoice();
+        $cases = [
+            'discount above the rounding bound' => $withDiscount('0.0300', '9.9700', $x),
+            'line shortfall without discount row' => (static function (array $x): array {
+                $x['companies'][1]['document_items'][0]['total'] = '9.9900';
+                return $x;
+            })($x),
+            'discount without line shortfall' => $withDiscount('0.0100', '10.0000', $x),
+            'shortfall differs from discount' => $withDiscount('0.0200', '9.9900', $x),
+            'discount inside the billed total' => (static function (array $x): array {
+                $x['companies'][1]['documents'][0]['amount'] = '28.4900';
+                $x['companies'][1]['document_totals'][2]['amount'] = '28.4900';
+                return $x;
+            })($withDiscount('0.0100', '9.9900', $x)),
+            'negative discount' => $withDiscount('-0.0100', '10.0100', $x),
+        ];
+        foreach ($cases as $name => $case) {
+            $doc = self::records($converter->convert($case, 'synthetic-alpha', self::evidence()), 'invoices')[0];
+            self::assertArrayNotHasKey('layout', $doc['fields'], $name);
+        }
+    }
+
     public function testTaxRowsOfRemovedLinesAreStaleButTheDocumentTaxTotalStillBinds(): void {
         $converter = new AkauntingDatabaseBundleConverter();
         $x = self::withheldInvoice();
