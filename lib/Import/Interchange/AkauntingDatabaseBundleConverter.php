@@ -819,7 +819,8 @@ final class AkauntingDatabaseBundleConverter {
         $why = match (true) {
             $category === null => 'category_missing',
             ($category['company_id'] ?? null) !== ($tx['company_id'] ?? null) => 'category_unproven',
-            ($category['deleted_at'] ?? null) !== null => 'category_deleted',
+            // A category deleted at the source is imported as archived history; the core accepts archived
+            // categories for historical posting, so the cash row keeps it (cash basis follows the row).
             !in_array($category['type'] ?? null, ['income', 'expense'], true) => 'category_type_unsupported',
             default => null,
         };

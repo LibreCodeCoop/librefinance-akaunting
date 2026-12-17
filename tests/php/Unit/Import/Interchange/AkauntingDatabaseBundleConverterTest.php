@@ -987,7 +987,7 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertArrayNotHasKey('account_code', $byId['2']['fields']);
     }
 
-    public function testCashRowsCarryOnlyTheirOwnLiveIncomeOrExpenseCategory(): void {
+    public function testCashRowsCarryOnlyTheirOwnIncomeOrExpenseCategoryArchivedIncluded(): void {
         $x = self::masterData();
         $x['companies'][1]['categories'] = [
             self::row('categories', ['id' => '1', 'code' => 'INC', 'name' => 'Income', 'type' => 'income']),
@@ -1013,12 +1013,12 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame(['1', '2', '3', '4', '5', '6', '7'], array_column($built['movements'], 'id'));
         $categoryOf = static fn(array $m): ?string => array_values(array_filter($m['references'],
             static fn(array $r): bool => $r['role'] === 'category'))[0]['id'] ?? null;
-        $this->assertSame(['1', '1', null, null, null, null, '4'], array_map($categoryOf, $built['movements']));
+        $this->assertSame(['1', '1', '2', null, null, null, '4'], array_map($categoryOf, $built['movements']));
         $this->assertSame(['workspaceId' => 'synthetic-alpha:1', 'resource' => 'categories', 'id' => '4',
             'role' => 'category', 'type' => 'reference'], $built['movements'][6]['references'][1]);
         $uncategorized = $report['derivedUncategorized']['movements'];
         ksort($uncategorized);
-        $this->assertSame(['category_deleted' => 1, 'category_missing' => 2, 'category_type_unsupported' => 1],
+        $this->assertSame(['category_missing' => 2, 'category_type_unsupported' => 1],
             $uncategorized);
         $this->assertArrayNotHasKey('movements', $report['derivedWithheld'] ?? []);
         // The category is part of the row version: re-categorising at the source is a new version.
@@ -1029,7 +1029,7 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame($built['movements'][0]['version'], $again['movements'][0]['version']);
 
         // Historical payments: the payment transaction's own category, same rule.
-        foreach (['7' => '7', '8' => null] as $category => $expected) {
+        foreach (['7' => '7', '8' => '8', '9' => null] as $category => $expected) {
             $h = self::historicalFixture();
             $h['companies'][1]['categories'][] = self::row('categories', ['id' => '7', 'code' => 'PAY',
                 'name' => 'Pay', 'type' => 'expense']);
@@ -1039,7 +1039,7 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             [$built, $report] = $this->deriveDocuments($h);
             $this->assertSame(['1'], array_column($built['historical_payments'], 'id'));
             $this->assertSame($expected, $categoryOf($built['historical_payments'][0]));
-            $this->assertSame($expected === null ? ['category_deleted' => 1] : [],
+            $this->assertSame($expected === null ? ['category_missing' => 1] : [],
                 $report['derivedUncategorized']['historical_payments'] ?? []);
             $this->assertArrayNotHasKey('historical_payments', $report['derivedWithheld'] ?? []);
         }
