@@ -254,6 +254,13 @@ final class AkauntingDatabaseExtractor {
             yield from $this->relatedText($company, $table, $column, $ids, $lease);
             return;
         }
+        if ($table === 'documents' && $column === 'document_number') {
+            if ($liveLineLimit !== null) {
+                throw new DomainException('database_invalid_related_scope');
+            }
+            yield from $this->relatedNumber($company, $ids, $lease);
+            return;
+        }
         if (!isset(DatabaseSchema::tables()[$table]) || ($column !== 'id' && !in_array($column, $allowed[$table] ?? [], true))
             || !array_is_list($ids) || count($ids) > DatabaseSchema::PAGE) {
             throw new DomainException('database_invalid_related_scope');
@@ -337,6 +344,53 @@ final class AkauntingDatabaseExtractor {
                 }
                 $lastId = $id;
                 if (is_string($row[$column] ?? null) && isset($wanted[$row[$column]])) {
+                    yield $row;
+                }
+            }
+        } while (count($page) === DatabaseSchema::PAGE);
+    }
+
+    /**
+     * Company-scoped documents (any type or state) whose document number, trimmed of outer spaces and upper-cased
+     * as the native mapper does, equals one of the bounded derived values. Server comparison may be looser; each
+     * candidate is re-normalized byte-for-byte here. Every value the server omitted for length is yielded too,
+     * because it cannot be normalized and so cannot be proven different. Ordered and paged by primary key.
+     */
+    private function relatedNumber(int $company, array $values, \stdClass $lease): iterable {
+        if (!array_is_list($values) || count($values) > DatabaseSchema::PAGE) {
+            throw new DomainException('database_invalid_related_scope');
+        }
+        foreach ($values as $value) {
+            if (!is_string($value) || preg_match('/^[A-Z0-9._-]{1,48}$/D', $value) !== 1) {
+                throw new DomainException('database_invalid_related_scope');
+            }
+        }
+        if ($values === []) {
+            return;
+        }
+        $values = array_values(array_unique($values));
+        $wanted = array_fill_keys($values, true);
+        $cast = 'CAST(`src`.`document_number` AS CHAR CHARACTER SET utf8mb4)';
+        $sql = 'SELECT ' . $this->projection('documents') . ' FROM ' . $this->table('documents')
+            . ' AS `src` WHERE `src`.`company_id` = ? AND (UPPER(TRIM(' . $cast . ')) IN ('
+            . implode(', ', array_fill(0, count($values), '?')) . ') OR LENGTH(' . $cast . ') > '
+            . DatabaseSchema::MAX_VALUE_BYTES
+            . ') AND `src`.`id` > CAST(? AS DECIMAL(20,0)) ORDER BY `src`.`id` ASC LIMIT ' . DatabaseSchema::PAGE;
+        $lastId = '0';
+        do {
+            if (!$lease->active) throw new DomainException('database_related_snapshot_closed');
+            $page = $this->run($sql, [$company, ...$values, $lastId]);
+            foreach ($page as $row) {
+                if (!$lease->active) throw new DomainException('database_related_snapshot_closed');
+                $id = (string)$row['id'];
+                if ((string)$row['company_id'] !== (string)$company
+                    || preg_match('/^[1-9][0-9]{0,19}$/D', $id) !== 1 || self::compareId($id, $lastId) <= 0) {
+                    throw new DomainException('database_scope_violation');
+                }
+                $lastId = $id;
+                $number = $row['document_number'] ?? null;
+                if (is_string($number) && (str_starts_with($number, "\0lfa-omitted:")
+                    || isset($wanted[strtoupper(trim($number, ' '))]))) {
                     yield $row;
                 }
             }

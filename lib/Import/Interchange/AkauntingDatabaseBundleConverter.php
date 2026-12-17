@@ -48,6 +48,11 @@ final class AkauntingDatabaseBundleConverter {
         'invoice_lines', 'other_documents', 'other_document_lines', 'settlements',
         'taxes', 'document_totals', 'document_item_taxes', 'item_taxes', 'transfers', 'reconciliations',
         'currencies', 'media'];
+    /** Additive projections emitted only by stream()/convertPage(derive: true); never counted as source rows. */
+    private const DERIVED = ['movements', 'transfer_legs', 'historical_payments'];
+    private const HISTORICAL_PAYMENT_LAYOUT = 'librefinance.neutral.historical_payment.v1';
+    private const MOVEMENT_LAYOUT = 'librefinance.neutral.movement.v1';
+    private const TRANSFER_LEG_LAYOUT = 'librefinance.neutral.transfer_leg.v1';
     private const FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS;
     private const CHUNK_BYTES = 1000000;
     /** Core rejects a bundleJson string over this many bytes (stated by the pinned handoff; not read from core). */
@@ -158,6 +163,14 @@ final class AkauntingDatabaseBundleConverter {
     }
 
     /**
+     * Resources declared by a staged (streaming) capture: every raw source resource plus the additive derived
+     * projection. Derived resources are capture-only; the direct bundle (convert()) never contains them.
+     */
+    public function stagedResources(): array {
+        return [...self::RESOURCES, ...self::DERIVED];
+    }
+
+    /**
      * Convert within the source's single consistent snapshot. Every callback
      * contains only a bounded group of records; no whole-company envelope or
      * collection is assembled. The receiver must not seal its capture until
@@ -173,7 +186,8 @@ final class AkauntingDatabaseBundleConverter {
         }
         $declared = $this->evidence($evidence);
         $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0,
-            'records' => 0, 'companies' => [], 'unavailable' => [], 'numericStorage' => []];
+            'records' => 0, 'companies' => [], 'unavailable' => [], 'numericStorage' => [],
+            'derived' => [], 'derivedRecords' => 0];
         $cutoff = '';
         $claimIndex = null;
         $claimCompany = null;
@@ -189,9 +203,15 @@ final class AkauntingDatabaseBundleConverter {
                 }
                 foreach (array_chunk($page, 10) as $part) {
                     $mapped = $this->convertPage($company, $table, $part, $lookup,
-                        $instanceId . ':' . $company, $cutoff, $report, $declared[$company] ?? null, $claimIndex);
+                        $instanceId . ':' . $company, $cutoff, $report, $declared[$company] ?? null, $claimIndex, true);
                     foreach ($mapped as $resource => $records) {
                         $consume($company, $resource, $records);
+                        if (in_array($resource, self::DERIVED, true)) {
+                            // Derived rows are counted apart: they are never source rows and never enter the raw receipt.
+                            $report['derived'][$company][$resource] += count($records);
+                            $report['derivedRecords'] += count($records);
+                            continue;
+                        }
                         $report['companies'][$company][$resource] += count($records);
                         $report['records'] += count($records);
                     }
@@ -204,6 +224,7 @@ final class AkauntingDatabaseBundleConverter {
                 $report['unavailable'] = $unavailable;
                 foreach ($companyIds as $company) {
                     $report['companies'][$company] = array_fill_keys(self::RESOURCES, 0);
+                    $report['derived'][$company] = array_fill_keys(self::DERIVED, 0);
                 }
                 $begin($at, $storage, $unavailable);
             });
@@ -229,7 +250,7 @@ final class AkauntingDatabaseBundleConverter {
      */
     public function convertPage(int $company, string $table, array $page, callable $lookup,
         string $label, string $cutoff, array &$report, ?array $evidence = null,
-        ?ReconciliationClaimIndex $claimIndex = null): array {
+        ?ReconciliationClaimIndex $claimIndex = null, bool $derive = false): array {
         $schema = DatabaseSchema::tables();
         if (!isset($schema[$table]) || !array_is_list($page) || count($page) > 10) {
             $this->fail('database_invalid_page');
@@ -310,13 +331,12 @@ final class AkauntingDatabaseBundleConverter {
             }
         }
         $contactType = [];
-        $contactActive = [];
+        $contactLifecycle = [];
         $contactQualified = [];
         foreach ($tables['contacts'] ?? [] as $id => $row) {
             $contactType[$id] = $row['type'] ?? null;
-            $state = ($row['deleted_at'] ?? null) !== null ? 'deleted'
-                : (($row['enabled'] ?? null) === '1' ? 'active' : 'archived');
-            $contactActive[$id] = $state === 'active';
+            $state = self::contactLifecycle($row);
+            $contactLifecycle[$id] = $state;
             if ($this->qualify('contacts', $row, [], $state)[0] !== null) $contactQualified[$id] = true;
         }
         $owners = [];
@@ -325,7 +345,7 @@ final class AkauntingDatabaseBundleConverter {
             'accountTransactions' => [], 'transactionsComplete' => true, 'ids' => $ids,
             'docRes' => $docRes, 'docCurrency' => $docCurrency, 'lineRes' => $lineRes,
             'contactType' => $contactType, 'lineDoc' => $lineDoc, 'totals' => [], 'evidence' => $evidence,
-            'cutoff' => $cutoff, 'contactActive' => $contactActive, 'lines' => [], 'taxDocs' => [],
+            'cutoff' => $cutoff, 'contactLifecycle' => $contactLifecycle, 'lines' => [], 'taxDocs' => [],
             'taxLines' => [], 'taxCatalog' => [], 'payments' => [], 'contactQualified' => $contactQualified, 'docQualified' => [],
             // Exact, company-scoped, bounded source lookup of a derived code/SKU: any other row carrying exactly
             // that value (live, archived or deleted) is a collision. A failing lookup fails the page closed.
@@ -333,15 +353,17 @@ final class AkauntingDatabaseBundleConverter {
             // once per row. The source schema proves no index on code/sku, so each lookup is a company-scoped
             // paged scan; batching bounds the scans per page but does not make them indexed.
             'collide' => static function (string $resource, string $value, string $id) use ($lookup, $page, $table, $label, &$owners): bool {
+                if ($resource === 'documents') {
+                    return self::documentNumberCollides($lookup, $page, $table, $label, $value, $id, $owners);
+                }
                 $column = $resource === 'items' ? 'sku' : 'code';
                 $key = $label . '|' . $resource;
                 if (!isset($owners[$key])) {
                     $values = [$value];
                     if ($table === $resource) {
                         foreach ($page as $r) {
-                            $raw = $r[$column] ?? null;
                             $rid = (string)($r['id'] ?? '');
-                            if (($raw === null || $raw === '') && preg_match('/^[1-9][0-9]{0,19}$/D', $rid) === 1) {
+                            if (self::needsDerivedIdentity($resource, $r)) {
                                 $values[] = self::derivedValue($label, $resource, $rid);
                             }
                         }
@@ -435,12 +457,14 @@ final class AkauntingDatabaseBundleConverter {
         if ($table === 'accounts' && $evidence !== null) {
             $accountIds = array_map('strval', array_column($page, 'id'));
             $transactions = new RelatedRowCursor(
-                $this->annotateLegs($lookup('transactions', 'account_id', $accountIds), $lookup), 'account_id');
+                $this->annotateLegs($lookup('transactions', 'account_id', $accountIds), $lookup, $company), 'account_id');
             foreach ($accountIds as $id) $context['accountTransactions'][$id] = $transactions->forId($id);
         }
         if ($table === 'transactions') {
             // The page's own rows may be legs of a transfer: look both legs up for exactly these ids.
-            $page = iterator_to_array($this->annotateLegs($page, $lookup), false);
+            // Only a derived capture needs the verified-pair proof (bounded, same analyzer as the account path).
+            $page = iterator_to_array($this->annotateLegs($page, $lookup,
+                $derive && $evidence !== null ? $company : null), false);
         }
         $built = [];
         foreach ($page as $row) {
@@ -451,8 +475,384 @@ final class AkauntingDatabaseBundleConverter {
                 default => $schema[$table]['resource'],
             };
             $built[$resource][] = $this->record($label, $table, $resource, $row, $context, $cutoff, $report);
+            if ($derive && $table === 'transactions' && $evidence !== null) {
+                // Additive, capture-only projection of the same already-annotated source row.
+                $movement = $this->movement($label, $row, $tables['accounts'] ?? [], $evidence, $cutoff, $report);
+                if ($movement !== null) {
+                    $built['movements'][] = $movement;
+                }
+                $leg = $this->transferLeg($label, $row, $evidence, $cutoff, $report);
+                if ($leg !== null) {
+                    $built['transfer_legs'][] = $leg;
+                }
+            }
+        }
+        if ($derive && $table === 'documents' && $evidence !== null) {
+            $payments = $this->historicalPayments($label, $built, $evidence, $cutoff, $report, $lookup, $fetch, $tables);
+            if ($payments !== []) {
+                $built['historical_payments'] = $payments;
+            }
         }
         return $built;
+    }
+
+    /**
+     * Additive, capture-only projection of the already proven paid amount of a canonical bill/invoice into its
+     * individual historical payments. Only a bounded (at most 100) related transaction group is re-read from the
+     * same snapshot, for the current page's paid documents; it must reproduce the canonical proof exactly (count,
+     * ordered id digest and minor sum) and every row must be ordinary, active, in the document currency at unit
+     * rate, before the cutoff day, positive and on an existing same-company bank/cash account of that currency.
+     * Otherwise NO row of that document is emitted (never partial) and the reason is counted under
+     * report.derivedWithheld.historical_payments. Raw rows are unchanged. No posting, allocation or settlement.
+     *
+     * @param array<string,list<array>> $built
+     * @return list<array<string,mixed>>
+     */
+    private function historicalPayments(string $label, array $built, array $ev, string $cutoff, array &$report,
+        callable $lookup, callable $fetch, array &$tables): array {
+        $candidates = [];
+        foreach (['bills' => 'bill', 'invoices' => 'invoice'] as $resource => $role) {
+            foreach ($built[$resource] ?? [] as $record) {
+                $fields = $record['fields'];
+                if (($record['state'] ?? null) !== 'active' || !isset($fields->layout)
+                    || !isset($fields->evidence->document)) {
+                    continue;
+                }
+                $paid = null;
+                foreach ($record['money'] as $money) {
+                    if ($money['role'] === 'paid') {
+                        $paid = $money['minor'];
+                    }
+                }
+                if ($paid !== null && $paid !== '0' && preg_match('/^[1-9][0-9]*$/D', $paid) === 1) {
+                    $candidates[(string)$record['id']] = [$resource, $role, $record, $paid];
+                }
+            }
+        }
+        if ($candidates === []) {
+            return [];
+        }
+        uksort($candidates, self::compareId(...));
+        $ids = array_map('strval', array_keys($candidates));
+        $cap = 100;
+        // Re-read ONLY these documents' related transactions (the first cursor is consumed), bounded per document.
+        $cursor = new RelatedRowCursor($this->annotateLegs($lookup('transactions', 'document_id', $ids), $lookup),
+            'document_id');
+        $groups = [];
+        $overflow = [];
+        foreach ($ids as $id) {
+            foreach ($cursor->forId($id) as $tx) {
+                if (count($groups[$id] ?? []) >= $cap) {
+                    $overflow[$id] = true;
+                    break;
+                }
+                $groups[$id][] = $tx;
+            }
+        }
+        $accountIds = [];
+        foreach ($groups as $rows) {
+            foreach ($rows as $tx) {
+                $accountIds[] = (string)($tx['account_id'] ?? '');
+            }
+        }
+        $fetch('accounts', $accountIds);
+        $accounts = $tables['accounts'] ?? [];
+        $out = [];
+        $why = static function (string $reason) use (&$report): void {
+            $report['derivedWithheld']['historical_payments'][$reason]
+                = ($report['derivedWithheld']['historical_payments'][$reason] ?? 0) + 1;
+        };
+        $p = $ev['precision'];
+        foreach ($candidates as $id => [$resource, $role, $record, $paid]) {
+            if (isset($overflow[$id])) {
+                $why('group_over_limit');
+                continue;
+            }
+            $built = [];
+            $sum = 0;
+            $reason = null;
+            $digest = hash_init('sha256');
+            hash_update($digest, '[');
+            foreach ($groups[$id] ?? [] as $tx) {
+                if (($tx['deleted_at'] ?? null) !== null) {
+                    $reason = 'payment_deleted';
+                    break;
+                }
+                if ($this->unsupportedShape('transactions', $tx, [], true) !== null
+                    || ($tx[self::LEG_KEY] ?? false) === true
+                    || !in_array($tx['parent_id'] ?? null, [null, '', '0'], true)
+                    || !in_array($tx['split_id'] ?? null, [null, '', '0'], true)
+                    || ($tx['type'] ?? null) !== ($role === 'bill' ? 'expense' : 'income')
+                    || (string)($tx['document_id'] ?? '') !== (string)$id
+                    || ($tx['company_id'] ?? null) !== ($tables['documents'][(string)$id]['company_id'] ?? null)) {
+                    $reason = 'payment_shape_unsupported';
+                    break;
+                }
+                if (($tx['currency_code'] ?? null) !== $ev['currency']
+                    || preg_match('/^1(?:\.0{1,8})?$/D', (string)($tx['currency_rate'] ?? '')) !== 1) {
+                    $reason = 'currency_unproven';
+                    break;
+                }
+                $accountId = (string)($tx['account_id'] ?? '');
+                $account = $accounts[$accountId] ?? null;
+                if ($account === null || ($account['company_id'] ?? null) !== ($tx['company_id'] ?? null)
+                    || ($account['deleted_at'] ?? null) !== null
+                    || ($account['currency_code'] ?? null) !== $ev['currency']
+                    || !in_array($account['type'] ?? null, ['bank', 'cash'], true)) {
+                    $reason = 'account_unproven';
+                    break;
+                }
+                $day = $this->day($tx['paid_at'] ?? null);
+                if ($day === null || $day >= substr($cutoff, 0, 10)) {
+                    $reason = 'date_unqualified';
+                    break;
+                }
+                $minor = $this->scaled($tx['amount'] ?? null, $p);
+                if ($minor === null || preg_match('/^[1-9][0-9]*$/D', $minor) !== 1
+                    || (int)$minor > PHP_INT_MAX - $sum) {
+                    $reason = 'amount_unqualified';
+                    break;
+                }
+                $sum += (int)$minor;
+                hash_update($digest, ($built === [] ? '' : ',') . json_encode((string)$tx['id'], JSON_THROW_ON_ERROR));
+                $createdAt = $this->instant($tx['created_at'] ?? null, $cutoff);
+                $updatedAt = $this->instant($tx['updated_at'] ?? null, $cutoff);
+                if ($createdAt !== null && $updatedAt !== null && $updatedAt < $createdAt) {
+                    $updatedAt = null;
+                }
+                $canonical = ['layout' => self::HISTORICAL_PAYMENT_LAYOUT, 'origin_id' => (string)$tx['id'],
+                    'date' => $day, 'direction' => $role === 'bill' ? 'out' : 'in'];
+                $money = [['role' => 'amount', 'minor' => $minor, 'currency' => $ev['currency'], 'scale' => $p]];
+                $row = $tx;
+                unset($row[self::LEG_KEY], $row[self::PROOF_KEY], $row[self::PAIR_KEY]);
+                ksort($row, SORT_STRING);
+                $built[] = ['id' => (string)$tx['id'],
+                    'version' => 'hp-' . substr(hash('sha256', 'historical_payments|' . serialize([$row, $canonical,
+                        $money, $id])), 0, 32),
+                    'kind' => 'settlement', 'state' => 'active', 'createdAt' => $createdAt, 'updatedAt' => $updatedAt,
+                    'money' => $money,
+                    'references' => [
+                        ['workspaceId' => $label, 'resource' => 'accounts', 'id' => $accountId,
+                            'role' => 'account', 'type' => 'reference'],
+                        ['workspaceId' => $label, 'resource' => $resource, 'id' => (string)$id,
+                            'role' => $role, 'type' => 'reference'],
+                    ],
+                    'artifacts' => [],
+                    'fields' => (object)($canonical + [
+                        'evidence' => (object)['table' => 'transactions', 'protocol' => DatabaseSchema::PROTOCOL,
+                            'method' => 'document_payment_group', 'source_attested' => false,
+                            'settlement_id' => (string)$tx['id'], 'document_id' => (string)$id,
+                            'precision' => $p]]),
+                ];
+            }
+            hash_update($digest, ']');
+            if ($reason === null) {
+                $proof = $record['fields']->evidence->document;
+                if ($built === [] || (string)$sum !== $paid || count($built) !== ($proof->payment_count ?? null)
+                    || hash_final($digest) !== ($proof->payment_ids_sha256 ?? null)) {
+                    $reason = 'group_unproven';
+                }
+            }
+            if ($reason !== null) {
+                $why($reason);
+                continue;
+            }
+            foreach ($built as $payment) {
+                $out[] = $payment;
+            }
+        }
+        usort($out, static fn(array $a, array $b): int => self::compareId($a['id'], $b['id']));
+        return $out;
+    }
+
+    /**
+     * Standalone bank-evidence movement for one active, ordinary income/expense transaction. Every condition is
+     * proven by the row itself or its same-company account; any doubt emits nothing (the raw settlement is
+     * unchanged either way) and is counted by reason under report.derivedWithheld.movements. Nothing is guessed:
+     * no currency, date, description or account is defaulted, trimmed or converted. A row that is a document
+     * payment, claimed by any transfer (verified or not, even deleted), split, child or of another type is never
+     * a movement. Source-derived, not independently attested.
+     *
+     * @param array<string,array<string,?string>> $accounts company-scoped account rows fetched for the page
+     * @return ?array<string,mixed>
+     */
+    private function movement(string $label, array $row, array $accounts, array $ev, string $cutoff, array &$report): ?array {
+        $reason = static function (string $why) use (&$report): ?array {
+            $report['derivedWithheld']['movements'][$why] = ($report['derivedWithheld']['movements'][$why] ?? 0) + 1;
+            return null;
+        };
+        $id = (string)($row['id'] ?? '');
+        if ($this->unsupportedShape('transactions', $row, [], true) !== null) {
+            return $reason('shape_or_transfer_claim');
+        }
+        if (($row['deleted_at'] ?? null) !== null) {
+            return $reason('state_not_active');
+        }
+        if (!in_array($row['document_id'] ?? null, [null, '', '0'], true)) {
+            return $reason('document_linked');
+        }
+        if (($row['currency_code'] ?? null) !== $ev['currency']
+            || preg_match('/^1(?:\.0{1,8})?$/D', (string)($row['currency_rate'] ?? '')) !== 1) {
+            return $reason('currency_unproven');
+        }
+        $accountId = (string)($row['account_id'] ?? '');
+        $account = $accounts[$accountId] ?? null;
+        if ($account === null || ($account['company_id'] ?? null) !== ($row['company_id'] ?? null)
+            || ($account['deleted_at'] ?? null) !== null || ($account['currency_code'] ?? null) !== $ev['currency']
+            || !in_array($account['type'] ?? null, ['bank', 'cash'], true)) {
+            return $reason('account_unproven');
+        }
+        $day = $this->day($row['paid_at'] ?? null);
+        // A DATETIME on the UTC cutoff day does not prove its ordering (same rule as the account balance proof).
+        if ($day === null || $day >= substr($cutoff, 0, 10)) {
+            return $reason('date_unqualified');
+        }
+        $minor = $this->scaled($row['amount'] ?? null, $ev['precision']);
+        if ($minor === null || $minor === '0') {
+            return $reason('amount_unqualified');
+        }
+        $description = $this->canonicalText($row['description'] ?? null, 255);
+        if ($description === null) {
+            return $reason('description_unqualified');
+        }
+        $createdAt = $this->instant($row['created_at'] ?? null, $cutoff);
+        $updatedAt = $this->instant($row['updated_at'] ?? null, $cutoff);
+        if ($createdAt !== null && $updatedAt !== null && $updatedAt < $createdAt) {
+            $updatedAt = null;
+        }
+        $canonical = ['layout' => self::MOVEMENT_LAYOUT, 'origin_id' => $id, 'date' => $day,
+            'direction' => $row['type'] === 'income' ? 'in' : 'out', 'description' => $description];
+        $money = [['role' => 'amount', 'minor' => $minor, 'currency' => $ev['currency'], 'scale' => $ev['precision']]];
+        $references = [['workspaceId' => $label, 'resource' => 'accounts', 'id' => $accountId,
+            'role' => 'account', 'type' => 'reference']];
+        unset($row[self::LEG_KEY], $row[self::PROOF_KEY], $row[self::PAIR_KEY]);
+        ksort($row, SORT_STRING);
+        return ['id' => $id,
+            'version' => 'mov-' . substr(hash('sha256', 'movements|' . serialize([$row, $canonical, $money])), 0, 32),
+            'kind' => 'bank_evidence', 'state' => 'active', 'createdAt' => $createdAt, 'updatedAt' => $updatedAt,
+            'money' => $money, 'references' => $references, 'artifacts' => [],
+            'fields' => (object)($canonical + [
+                'evidence' => (object)['table' => 'transactions', 'protocol' => DatabaseSchema::PROTOCOL,
+                    'method' => 'ordinary_income_expense_row', 'source_attested' => false,
+                    'settlement_id' => $id, 'precision' => $ev['precision']]])];
+    }
+
+    /**
+     * Qualification of ONE leg of a verified transfer pair. Null reason = qualified; the minor amount is returned.
+     *
+     * @return array{0:?string,1:?string} [reason, minor]
+     */
+    private function legQualification(array $leg, ?array $account, array $ev, string $cutoff, ?string $company): array {
+        if (($leg['deleted_at'] ?? null) !== null) {
+            return ['state_not_active', null];
+        }
+        if (!in_array($leg['document_id'] ?? null, [null, '', '0'], true)
+            || !in_array($leg['parent_id'] ?? null, [null, '', '0'], true)
+            || !in_array($leg['split_id'] ?? null, [null, '', '0'], true)
+            || ($company !== null && ($leg['company_id'] ?? null) !== $company)) {
+            return ['shape_unsupported', null];
+        }
+        if (($leg['currency_code'] ?? null) !== $ev['currency']
+            || preg_match('/^1(?:\.0{1,8})?$/D', (string)($leg['currency_rate'] ?? '')) !== 1) {
+            return ['currency_unproven', null];
+        }
+        if ($account === null || ($account['company_id'] ?? null) !== ($leg['company_id'] ?? null)
+            || ($account['id'] ?? null) !== ($leg['account_id'] ?? null)
+            || ($account['deleted_at'] ?? null) !== null || ($account['currency_code'] ?? null) !== $ev['currency']
+            || !in_array($account['type'] ?? null, ['bank', 'cash'], true)) {
+            return ['account_unproven', null];
+        }
+        $day = $this->day($leg['paid_at'] ?? null);
+        if ($day === null || $day >= substr($cutoff, 0, 10)) {
+            return ['date_unqualified', null];
+        }
+        $minor = $this->scaled($leg['amount'] ?? null, $ev['precision']);
+        if ($minor === null || $minor === '0' || str_starts_with($minor, '-')) {
+            return ['amount_unqualified', null];
+        }
+        return [null, $minor];
+    }
+
+    /**
+     * One side of a transfer proven complete and unique (same currency, no competing claim) by
+     * CashRelationshipExtractor through the bounded leg proof. Emitted only when BOTH legs qualify together, so a
+     * leg never references a reciprocal that is not emitted. Same source id as the raw transaction; never an
+     * ordinary movement (shape_or_transfer_claim) and never a second source row. Any doubt emits nothing and is
+     * counted under report.derivedWithheld.transfer_legs. Source-derived, not independently attested.
+     *
+     * The proof annotation carries both accounts, so qualification does not depend on the page's own fetches.
+     *
+     * @return ?array<string,mixed>
+     */
+    private function transferLeg(string $label, array $row, array $ev, string $cutoff, array &$report): ?array {
+        $reason = static function (string $why) use (&$report): ?array {
+            $report['derivedWithheld']['transfer_legs'][$why] = ($report['derivedWithheld']['transfer_legs'][$why] ?? 0) + 1;
+            return null;
+        };
+        $pair = $row[self::PAIR_KEY] ?? null;
+        if (($row[self::LEG_KEY] ?? null) !== true) {
+            return null; // not named by any transfer: an ordinary row, handled by movement()
+        }
+        $direction = $row[self::PROOF_KEY] ?? null;
+        if (!is_array($pair) || !in_array($direction, ['income', 'expense'], true) || !is_array($pair['peer'] ?? null)) {
+            return $reason('transfer_unverified');
+        }
+        $id = (string)($row['id'] ?? '');
+        $peer = $pair['peer'];
+        $peerId = (string)($peer['id'] ?? '');
+        $company = $row['company_id'] ?? null;
+        [$why, $minor] = $this->legQualification($row, $pair['own_account'] ?? null, $ev, $cutoff, $company);
+        if ($why !== null) {
+            return $reason($why);
+        }
+        [$peerWhy, $peerMinor] = $this->legQualification($peer, $pair['peer_account'] ?? null, $ev, $cutoff, $company);
+        if ($peerWhy !== null) {
+            return $reason('counterpart_' . $peerWhy);
+        }
+        if ($peerMinor !== $minor || $peerId === '' || $peerId === $id
+            || ($peer['account_id'] ?? null) === ($row['account_id'] ?? null)) {
+            return $reason('pair_inconsistent');
+        }
+        $transferId = (string)($pair['transfer'] ?? '');
+        $sourceDescription = $row['description'] ?? null;
+        if ($sourceDescription === null || $sourceDescription === '') {
+            // Deterministic and derived only from the transfer id; the (absent) observed value stays in the raw row.
+            $description = 'Transfer AKA-TR-' . $transferId;
+            $descriptionSource = 'derived_from_transfer_id';
+        } else {
+            $description = $this->canonicalText($sourceDescription, 255);
+            $descriptionSource = 'source';
+            if ($description === null) {
+                return $reason('description_unqualified');
+            }
+        }
+        $createdAt = $this->instant($row['created_at'] ?? null, $cutoff);
+        $updatedAt = $this->instant($row['updated_at'] ?? null, $cutoff);
+        if ($createdAt !== null && $updatedAt !== null && $updatedAt < $createdAt) {
+            $updatedAt = null;
+        }
+        $canonical = ['layout' => self::TRANSFER_LEG_LAYOUT, 'origin_id' => $id,
+            'date' => $this->day($row['paid_at'] ?? null), 'direction' => $direction === 'income' ? 'in' : 'out',
+            'description' => $description];
+        $money = [['role' => 'amount', 'minor' => $minor, 'currency' => $ev['currency'], 'scale' => $ev['precision']]];
+        $references = [
+            ['workspaceId' => $label, 'resource' => 'accounts', 'id' => (string)$row['account_id'],
+                'role' => 'account', 'type' => 'reference'],
+            ['workspaceId' => $label, 'resource' => 'transfer_legs', 'id' => $peerId,
+                'role' => 'counterpart', 'type' => 'reference'],
+        ];
+        unset($row[self::LEG_KEY], $row[self::PROOF_KEY], $row[self::PAIR_KEY]);
+        ksort($row, SORT_STRING);
+        return ['id' => $id,
+            'version' => 'tl-' . substr(hash('sha256', 'transfer_legs|' . serialize([$row, $canonical, $money,
+                $transferId, $peerId])), 0, 32),
+            'kind' => 'bank_evidence', 'state' => 'active', 'createdAt' => $createdAt, 'updatedAt' => $updatedAt,
+            'money' => $money, 'references' => $references, 'artifacts' => [],
+            'fields' => (object)($canonical + [
+                'evidence' => (object)['table' => 'transactions', 'protocol' => DatabaseSchema::PROTOCOL,
+                    'method' => 'verified_transfer_pair', 'source_attested' => false,
+                    'settlement_id' => $id, 'transfer_id' => $transferId, 'counterpart_id' => $peerId,
+                    'description_source' => $descriptionSource, 'precision' => $ev['precision']]])];
     }
 
     /**
@@ -646,9 +1046,9 @@ final class AkauntingDatabaseBundleConverter {
             $id = (string)($t['document_id'] ?? '');
             if (count($totals[$id] ?? []) <= self::MAX_DOCUMENT_TOTAL_ROWS) $totals[$id][] = self::totalEvidence($t);
         }
-        $contactActive = [];
+        $contactLifecycle = [];
         foreach ($tables['contacts'] ?? [] as $c) {
-            $contactActive[(string)$c['id']] = ($c['deleted_at'] ?? null) === null && ($c['enabled'] ?? null) === '1';
+            $contactLifecycle[(string)$c['id']] = self::contactLifecycle($c);
         }
         $lines = [];
         foreach ($tables['document_items'] ?? [] as $l) {
@@ -680,6 +1080,16 @@ final class AkauntingDatabaseBundleConverter {
         $cash = CashRelationshipExtractor::analyze($tables);
         // Legs of verified AND of unverified transfer rows are never ordinary settlement money: the first are
         // proven transfer movements, the second are incomplete or contradictory evidence kept as raw text only.
+        // Direction of every leg of a VERIFIED transfer only (expense column = outflow, income column = inflow);
+        // quarantined legs never appear here, so they stay withheld from account movement.
+        $cash['verifiedLegs'] = [];
+        foreach ($cash['transfers'] as $transfer) {
+            // Distinct-currency pairs are verified as pairs but no conversion is proven: not counted here.
+            if (($transfer['status'] ?? null) === 'verified' && ($transfer['distinct_currencies'] ?? true) === false) {
+                $cash['verifiedLegs'][(string)$transfer['expense']] = 'expense';
+                $cash['verifiedLegs'][(string)$transfer['income']] = 'income';
+            }
+        }
         $cash['transferLegs'] = array_values(array_unique(array_merge($cash['transferLegs'], $cash['quarantinedLegs'])));
         // Keyed once per company so every per-record check is an isset() lookup, not a list scan.
         $cash['legSet'] = array_fill_keys($cash['transferLegs'], true);
@@ -689,7 +1099,20 @@ final class AkauntingDatabaseBundleConverter {
             'reconciliations' => [],
             'payments' => $cash['payments'], 'accounts' => $cash['accounts']];
         // Every source code/SKU of this company only, compared exactly; nothing from another company counts.
-        $known = ['categories' => [], 'items' => []];
+        $known = ['categories' => [], 'items' => [], 'documents' => []];
+        // Native-compatible document numbers of every document of this company (any type or state), normalized as
+        // the native mapper does. A server-omitted over-long value cannot be normalized and blocks every derivation.
+        foreach ($tables['documents'] ?? [] as $r) {
+            $v = $r['document_number'] ?? null;
+            if (!is_string($v)) {
+                continue;
+            }
+            if (str_starts_with($v, "\0lfa-omitted:")) {
+                $known['documents']["\0omitted"] = true;
+            } elseif (($n = self::nativeNumber($v)) !== null) {
+                $known['documents'][$n] = true;
+            }
+        }
         foreach (['categories' => 'code', 'items' => 'sku'] as $resource => $column) {
             foreach ($tables[$resource] ?? [] as $r) {
                 if (is_string($r[$column] ?? null)) {
@@ -701,12 +1124,12 @@ final class AkauntingDatabaseBundleConverter {
             'transactionsComplete' => isset($tables['transactions']) && is_array($tables['transactions']),
             'ids' => $ids, 'docRes' => $docRes, 'docCurrency' => $docCurrency, 'lineRes' => $lineRes,
             'contactType' => $contactType, 'lineDoc' => $lineDoc, 'totals' => $totals,
-            'evidence' => $evidence, 'cutoff' => $cutoff, 'contactActive' => $contactActive, 'lines' => $lines,
+            'evidence' => $evidence, 'cutoff' => $cutoff, 'contactLifecycle' => $contactLifecycle, 'lines' => $lines,
             'taxDocs' => $taxDocs, 'taxLines' => $taxLines, 'taxCatalog' => array_column($tables['taxes'] ?? [], null, 'id'),
             'payments' => $payments,
             'contactQualified' => [], 'docQualified' => [],
             'collide' => static fn(string $resource, string $value, string $id): bool
-                => isset($known[$resource][$value])];
+                => isset($known[$resource][$value]) || ($resource === 'documents' && isset($known['documents']["\0omitted"]))];
         $built = [];
         foreach ($plan as [$table, $resource, $row]) {
             $record = $this->record($label, $table, $resource, $row, $context, $cutoff, $report);
@@ -754,7 +1177,7 @@ final class AkauntingDatabaseBundleConverter {
         $shape = $this->unsupportedShape($table, $row, $context['cash']['legSet'] ?? [],
             ($context['cash']['annotated'] ?? false) === true);
         // The internal annotation is never source evidence: it must not reach observed fields or the version hash.
-        unset($row[self::LEG_KEY]);
+        unset($row[self::LEG_KEY], $row[self::PROOF_KEY], $row[self::PAIR_KEY]);
         foreach ($cfg['money'] as $column => $currencySource) {
             $text = $row[$column] ?? null;
             if ($text === null) {
@@ -890,13 +1313,18 @@ final class AkauntingDatabaseBundleConverter {
             $context['evidence']['catalogPrecision']))) {
             $derived = $this->derivedIdentity($label, $resource, $row, $context);
             $context['derived'] = $derived;
+        } elseif (in_array($resource, ['bills', 'invoices'], true) && ($context['evidence'] ?? null) !== null) {
+            // A present, valid original number that cannot be a native number gets a separate stable native
+            // number; the original stays exact in source_number and fields.observed.
+            $derived = $this->derivedNumber($label, $resource, $row, $context);
+            $context['derived'] = $derived;
         }
         $qualified = $this->qualify($resource, $row, $references, $state, $context);
         $canonical = $qualified[0];
         $withheld = $qualified[1];
         $override = $qualified[2] ?? null;
         $usedDerived = $derived !== null && $canonical !== null && $derived['collision'] === false
-            && ($canonical['code'] ?? $canonical['sku'] ?? null) === $derived['value'];
+            && ($canonical['code'] ?? $canonical['sku'] ?? $canonical['number'] ?? null) === $derived['value'];
         if ($derived !== null) {
             $key = $usedDerived ? 'derivedIdentities' : ($derived['collision'] ? 'derivedIdentityCollisions' : null);
             if ($key !== null) {
@@ -941,6 +1369,10 @@ final class AkauntingDatabaseBundleConverter {
                 $fields['evidence']->derived_identity = (object)['field' => $derived['column'],
                     'source_value' => $derived['source'], 'method' => 'sha256_workspace_resource_row_id',
                     'workspace' => $label, 'row_id' => $id, 'collision_checked' => true];
+                if ($derived['column'] === 'document_number') {
+                    $fields['evidence']->derived_identity->native_field = 'number';
+                    $fields['evidence']->derived_identity->original_field = 'source_number';
+                }
             }
             $fields = $canonical + $fields;
         } elseif ($withheld !== []) {
@@ -971,6 +1403,18 @@ final class AkauntingDatabaseBundleConverter {
         'invoices' => ['subtotal_not_extracted', 'tax_not_extracted', 'paid_not_extracted', 'customer_role_unmapped'],
         'invoice_lines' => ['discount_amount_not_in_source', 'tax_evidence_not_extracted', 'invoice_role_unmapped'],
     ];
+
+    /** Explicit source lifecycle proof of a contact: deleted, active, archived or unknown (never inferred). */
+    private static function contactLifecycle(array $row): string {
+        if (($row['deleted_at'] ?? null) !== null) {
+            return 'deleted';
+        }
+        return match ($row['enabled'] ?? null) {
+            '1' => 'active',
+            '0' => 'archived',
+            default => 'unknown',
+        };
+    }
 
     /**
      * Canonical NeutralRecordLayout fields for the resources whose required evidence the source can supply
@@ -1022,7 +1466,7 @@ final class AkauntingDatabaseBundleConverter {
             $code = $text('code');
             $type = $text('type');
             $derived = $context['derived'] ?? null;
-            if ($code === null && $derived !== null) {
+            if ($derived !== null && $derived['column'] === 'code') {
                 if ($derived['collision']) {
                     return [null, ['derived_code_collision']];
                 }
@@ -1046,8 +1490,10 @@ final class AkauntingDatabaseBundleConverter {
             }
             return [['layout' => $layout['id'], 'code' => $code, 'name' => $name, 'category_kind' => $type], []];
         }
-        $kind = $row['type'] ?? null;
-        if (!in_array($kind, ['customer', 'vendor'], true)) {
+        // The source type is never inferred beyond this explicit map; the original value stays in fields.observed.
+        // `employee` becomes the neutral `payee` kind (purchase-only; needs the core contact_kind=payee layout).
+        $kind = ['customer' => 'customer', 'vendor' => 'vendor', 'employee' => 'payee'][$row['type'] ?? null] ?? null;
+        if ($kind === null) {
             return [null, ['contact_kind_unsupported']];
         }
         foreach ($references as $ref) {
@@ -1108,7 +1554,8 @@ final class AkauntingDatabaseBundleConverter {
                 $counterparty = $ref['id'];
             }
         }
-        if ($counterparty === null || ($context['contactType'][$counterparty] ?? null) !== $expected) {
+        if ($counterparty === null || !in_array($context['contactType'][$counterparty] ?? null,
+                $resource === 'bills' ? ['vendor', 'employee'] : [$expected], true)) {
             $reasons[] = $role . '_unproven';
         }
         $reasons[] = 'country_not_in_source';
@@ -1147,9 +1594,23 @@ final class AkauntingDatabaseBundleConverter {
         // Keep the original document_number under fields.observed; never
         // strip internal characters or invent a replacement identifier.
         $rawNumber = $row['document_number'] ?? null;
-        $number = is_string($rawNumber) ? strtoupper(trim($rawNumber, ' ')) : null;
-        if ($number === null || preg_match('~^[A-Z0-9_./: -]{2,80}$~D', $number) !== 1) {
-            $why[] = 'number_unqualified';
+        $number = is_string($rawNumber) ? self::nativeNumber($rawNumber) : null;
+        $sourceNumber = is_string($rawNumber) ? self::sourceNumber($rawNumber) : null;
+        if ($number !== null && $sourceNumber === null && $rawNumber !== $number) {
+            // A native-compatible number whose exact original (outer spaces / case) cannot be carried in
+            // source_number (over 80 bytes) is refused, never silently reduced to the normalized form.
+            $why[] = 'number_original_unrepresentable';
+        }
+        if ($number === null) {
+            $derived = $context['derived'] ?? null;
+            if ($sourceNumber === null || $derived === null || ($derived['column'] ?? null) !== 'document_number') {
+                // Absent, corrupt, over-long, control-bearing or blank original: nothing is derived.
+                $why[] = 'number_unqualified';
+            } elseif ($derived['collision']) {
+                $why[] = 'derived_number_collision';
+            } else {
+                $number = $derived['value'];
+            }
         }
         $sourceStatus = $row['status'] ?? null;
         $status = match ($sourceStatus) {
@@ -1247,9 +1708,13 @@ final class AkauntingDatabaseBundleConverter {
                 $counterparty = $ref;
             }
         }
-        $expected = $bill ? 'vendor' : 'customer';
-        if ($counterparty === null || ($context['contactType'][$counterparty['id']] ?? null) !== $expected
-            || !($context['contactActive'][$counterparty['id']] ?? false)
+        // Purchases: vendor or employee-as-payee, active or archived (historical bill; no new live authorization).
+        // Sales stay customer-only and active-only. Deleted or unknown lifecycle is never proof.
+        $expected = $bill ? ['vendor', 'employee'] : ['customer'];
+        $allowedState = $bill ? ['active', 'archived'] : ['active'];
+        if ($counterparty === null
+            || !in_array($context['contactType'][$counterparty['id']] ?? null, $expected, true)
+            || !in_array($context['contactLifecycle'][$counterparty['id']] ?? 'unknown', $allowedState, true)
             || !isset($context['contactQualified'][$counterparty['id']])) {
             $why[] = ($bill ? 'supplier' : 'customer') . '_unproven';
         }
@@ -1365,6 +1830,10 @@ final class AkauntingDatabaseBundleConverter {
         }
         $canonical = ['layout' => $layout['id'], 'number' => $number, 'issue_on' => $issue, 'due_on' => $due,
             'status' => $status, 'country' => $ev['country']];
+        if ($sourceNumber !== null && $sourceNumber !== $number) {
+            // Exact original, distinct from the native number (normalized or derived). Equal text is not repeated.
+            $canonical['source_number'] = $sourceNumber;
+        }
         if ($ev['region'] !== '') {
             $canonical['region'] = $ev['region'];
         }
@@ -1568,14 +2037,19 @@ final class AkauntingDatabaseBundleConverter {
         $balance = (int)$opening;
         $cutoff = substr($context['cutoff'], 0, 10);
         $transactionCount = 0;
+        $legCount = 0;
         $transactionHash = hash_init('sha256');
         hash_update($transactionHash, '[');
         foreach ($context['accountTransactions'][(string)$row['id']] ?? [] as $tx) {
             if (($tx['deleted_at'] ?? null) !== null) {
                 continue;
             }
-            if ($this->unsupportedShape('transactions', $tx, $context['cash']['legSet'] ?? [],
-                    ($context['cash']['annotated'] ?? false) === true) !== null
+            // A leg of a transfer proven complete and unique by CashRelationshipExtractor carries its direction;
+            // it is counted once, in this account only, with the sign of its transfer column. Everything else
+            // (quarantined, unproven, split, typed transfer without a pairing row) keeps the ordinary shape gate.
+            $direction = $this->verifiedLegDirection($tx, $context);
+            if (($direction === null && $this->unsupportedShape('transactions', $tx, $context['cash']['legSet'] ?? [],
+                    ($context['cash']['annotated'] ?? false) === true) !== null)
                 || ($tx['company_id'] ?? null) !== ($row['company_id'] ?? null)
                 || ($tx['currency_code'] ?? null) !== $currency
                 || preg_match('/^1(?:\.0{1,8})?$/D', (string)($tx['currency_rate'] ?? '')) !== 1) {
@@ -1590,9 +2064,12 @@ final class AkauntingDatabaseBundleConverter {
             if ($minor === null || strlen($minor) > 15) {
                 return [null, ['account_transaction_amount_ambiguous']];
             }
-            $balance += ($tx['type'] === 'income' ? 1 : -1) * (int)$minor;
+            $balance += (($direction ?? $tx['type']) === 'income' ? 1 : -1) * (int)$minor;
             if (abs($balance) > 9000000000000) {
                 return [null, ['account_balance_out_of_range']];
+            }
+            if ($direction !== null) {
+                ++$legCount;
             }
             hash_update($transactionHash, ($transactionCount === 0 ? '' : ',')
                 . json_encode((string)$tx['id'], JSON_THROW_ON_ERROR));
@@ -1614,11 +2091,30 @@ final class AkauntingDatabaseBundleConverter {
         foreach (['opening_balance' => $opening, 'current_balance' => (string)$balance] as $role => $minor) {
             $money[] = ['role' => $role, 'minor' => $minor, 'currency' => $currency, 'scale' => $p];
         }
-        return [$fields, [], ['money' => $money, 'references' => [], 'evidence' => [
+        $evidence = [
             'method' => 'opening_plus_ordinary_income_minus_expense', 'source_attested' => false,
             'cutoff_day' => $cutoff, 'transaction_count' => $transactionCount,
             'transaction_ids_sha256' => $transactionDigest, 'precision' => $p,
-            'code' => 'derived_source_identity']]];
+            'code' => 'derived_source_identity'];
+        if ($legCount > 0) {
+            // Additive and only present when legs were counted: accounts without transfers are unchanged.
+            // transaction_count already includes these legs (each counted once); this is the verified subset.
+            $evidence['method'] = 'opening_plus_ordinary_income_minus_expense_plus_verified_transfer_legs';
+            $evidence['verified_transfer_leg_count'] = $legCount;
+        }
+        return [$fields, [], ['money' => $money, 'references' => [], 'evidence' => $evidence]];
+    }
+
+    /**
+     * Direction ('income' inflow / 'expense' outflow) of a leg proven by a complete, unique, same-currency
+     * transfer pair, else null. Direct path: the whole-company proof. Streaming path: the per-batch proof
+     * annotation, honoured only where convertPage() produced it.
+     */
+    private function verifiedLegDirection(array $tx, array $context): ?string {
+        $direction = ($context['cash']['annotated'] ?? false) === true
+            ? ($tx[self::PROOF_KEY] ?? null)
+            : ($context['cash']['verifiedLegs'][(string)($tx['id'] ?? '')] ?? null);
+        return in_array($direction, ['income', 'expense'], true) ? $direction : null;
     }
 
     /** The catalog currency is explicitly declared separately from the document currency. */
@@ -1681,20 +2177,135 @@ final class AkauntingDatabaseBundleConverter {
     private function derivedIdentity(string $label, string $resource, array $row, array $context): ?array {
         $column = $resource === 'items' ? 'sku' : 'code';
         $raw = $row[$column] ?? null;
-        if (($raw !== null && $raw !== '') || preg_match('/^[1-9][0-9]{0,19}$/D', (string)($row['id'] ?? '')) !== 1) {
+        if (!self::needsDerivedIdentity($resource, $row)) {
             return null;
         }
         $value = self::derivedValue($label, $resource, (string)$row['id']);
         $collide = $context['collide'] ?? null;
         $collision = !is_callable($collide) || $collide($resource, $value, (string)$row['id']) !== false;
-        return ['column' => $column, 'value' => $value, 'source' => $raw === null ? 'null' : 'empty',
+        return ['column' => $column, 'value' => $value,
+            'source' => $raw === null ? 'null' : ($raw === '' ? 'empty' : 'incompatible_native_key'),
             'collision' => $collision];
+    }
+
+    /**
+     * True when the row needs a derived native key: a valid row id and either an absent (NULL/empty) code/SKU,
+     * or, for an income/expense category only, a present code that is not a valid native key. A present valid
+     * native key is never replaced, and the present source value itself is never rewritten (it stays verbatim
+     * in fields.observed).
+     */
+    private static function needsDerivedIdentity(string $resource, array $row): bool {
+        if (preg_match('/^[1-9][0-9]{0,19}$/D', (string)($row['id'] ?? '')) !== 1) {
+            return false;
+        }
+        $raw = $row[$resource === 'items' ? 'sku' : 'code'] ?? null;
+        if ($raw === null || $raw === '') {
+            return true;
+        }
+        return $resource === 'categories' && in_array($row['type'] ?? null, ['income', 'expense'], true)
+            && (!is_string($raw) || preg_match('/^[A-Z0-9_-]{2,40}$/D', $raw) !== 1);
     }
 
     /** Deterministic neutral-alphabet identity of one source row within one exact workspace label. */
     private static function derivedValue(string $label, string $resource, string $id): string {
-        return ($resource === 'items' ? 'AKI-' : 'AKC-') . strtoupper(substr(hash('sha256',
+        $prefix = match ($resource) {'items' => 'AKI-', 'bills', 'invoices' => 'AKD-', default => 'AKC-'};
+        return $prefix . strtoupper(substr(hash('sha256',
             'librefinance-akaunting-derived-v1|' . $resource . '|' . $label . '|' . $id), 0, 32));
+    }
+
+    /**
+     * The native bill/invoice number exactly as the neutral layout accepts it: outer spaces trimmed, ASCII
+     * upper-cased, 2..80 characters of the native alphabet. Null when the source text cannot be one.
+     */
+    private static function nativeNumber(string $raw): ?string {
+        $number = strtoupper(trim($raw, ' '));
+        return preg_match('~^[A-Z0-9_./: -]{2,80}$~D', $number) === 1 ? $number : null;
+    }
+
+    /**
+     * The exact original document number as evidence for `source_number`: valid UTF-8, at most 80 bytes, no
+     * control characters and at least one visible character. Null (refusal) otherwise; never trimmed or altered.
+     */
+    private static function sourceNumber(string $raw): ?string {
+        if ($raw === '' || strlen($raw) > 80 || preg_match('//u', $raw) !== 1
+            || preg_match('/[\p{Cc}]/u', $raw) === 1 || preg_match('/[^\p{Z}\p{C}]/u', $raw) !== 1) {
+            return null;
+        }
+        return $raw;
+    }
+
+    /**
+     * Stable separate native number for a PRESENT, valid original number that cannot be a native number. Never
+     * produced for an absent, corrupt, over-long or control-bearing original, nor for a natively qualified one.
+     *
+     * @return ?array{column:string,value:string,source:string,collision:bool}
+     */
+    private function derivedNumber(string $label, string $resource, array $row, array $context): ?array {
+        $raw = $row['document_number'] ?? null;
+        $id = (string)($row['id'] ?? '');
+        if (!is_string($raw) || self::sourceNumber($raw) === null || self::nativeNumber($raw) !== null
+            || preg_match('/^[1-9][0-9]{0,19}$/D', $id) !== 1) {
+            return null;
+        }
+        $value = self::derivedValue($label, $resource, $id);
+        $collide = $context['collide'] ?? null;
+        $collision = !is_callable($collide) || $collide('documents', $value, $id) !== false;
+        return ['column' => 'document_number', 'value' => $value, 'source' => 'present_unsupported',
+            'collision' => $collision];
+    }
+
+    /**
+     * Streaming proof that no document of this company (any type or state) already has the derived value as its
+     * native number. Lookups are exact-after-normalization and batched per page; an over-long value that the
+     * server omitted cannot be normalized, so it counts as a collision for every queried value.
+     */
+    private static function documentNumberCollides(callable $lookup, array $page, string $table, string $label,
+        string $value, string $id, array &$owners): bool {
+        $key = $label . '|documents';
+        if (!isset($owners[$key]['queried'][$value])) {
+            $values = [$value];
+            if (!isset($owners[$key])) {
+                $owners[$key] = ['queried' => [], 'owners' => []];
+                if ($table === 'documents') {
+                    foreach ($page as $r) {
+                        $raw = $r['document_number'] ?? null;
+                        $rid = (string)($r['id'] ?? '');
+                        $res = ['bill' => 'bills', 'invoice' => 'invoices'][(string)($r['type'] ?? '')] ?? null;
+                        if ($res !== null && is_string($raw) && self::sourceNumber($raw) !== null
+                            && self::nativeNumber($raw) === null && preg_match('/^[1-9][0-9]{0,19}$/D', $rid) === 1) {
+                            $values[] = self::derivedValue($label, $res, $rid);
+                        }
+                    }
+                }
+            }
+            $values = array_values(array_unique($values));
+            foreach ($values as $v) {
+                $owners[$key]['queried'][$v] = true;
+            }
+            foreach ($lookup('documents', 'document_number', $values) as $found) {
+                $raw = $found['document_number'] ?? null;
+                $fid = (string)($found['id'] ?? '');
+                if (!is_string($raw)) {
+                    continue;
+                }
+                if (str_starts_with($raw, "\0lfa-omitted:")) {
+                    foreach ($values as $v) {
+                        $owners[$key]['owners'][$v][$fid] = true;
+                    }
+                    continue;
+                }
+                $native = self::nativeNumber($raw);
+                if ($native !== null && in_array($native, $values, true)) {
+                    $owners[$key]['owners'][$native][$fid] = true;
+                }
+            }
+        }
+        foreach (array_keys($owners[$key]['owners'][$value] ?? []) as $owner) {
+            if ((string)$owner !== $id) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** True when the exact decimal text is zero, false when not, null when it is not provably exact. */
@@ -1756,29 +2367,39 @@ final class AkauntingDatabaseBundleConverter {
     private const LEG_KEY = "\0lfa-transfer-leg";
 
     /**
+     * Internal per-row proof annotation ('income' or 'expense') of a leg of a transfer verified complete and unique
+     * by CashRelationshipExtractor. Same lifecycle as LEG_KEY; only set when a company is supplied (account pages).
+     */
+    private const PROOF_KEY = "\0lfa-verified-leg";
+
+    /** Internal annotation next to PROOF_KEY: transfer id, reciprocal leg row and the two accounts of the proof. */
+    private const PAIR_KEY = "\0lfa-verified-pair";
+
+    /**
      * Stream the rows unchanged and in order, annotating each with whether any transfer of the same company
      * (deleted, unverified, duplicate or otherwise) names it as expense or income leg. Membership is looked up
-     * per bounded batch of ids; only that batch is retained.
+     * per bounded batch of ids; only that batch is retained. With a company, legs of a verified transfer
+     * additionally carry their proven direction.
      *
      * @return \Generator<int,array>
      */
-    private function annotateLegs(iterable $rows, callable $lookup): \Generator {
+    private function annotateLegs(iterable $rows, callable $lookup, ?int $company = null): \Generator {
         $batch = [];
         foreach ($rows as $row) {
-            unset($row[self::LEG_KEY]);
+            unset($row[self::LEG_KEY], $row[self::PROOF_KEY], $row[self::PAIR_KEY]);
             $batch[] = $row;
             if (count($batch) >= DatabaseSchema::PAGE) {
-                yield from $this->annotateBatch($batch, $lookup);
+                yield from $this->annotateBatch($batch, $lookup, $company);
                 $batch = [];
             }
         }
         if ($batch !== []) {
-            yield from $this->annotateBatch($batch, $lookup);
+            yield from $this->annotateBatch($batch, $lookup, $company);
         }
     }
 
     /** @return \Generator<int,array> */
-    private function annotateBatch(array $batch, callable $lookup): \Generator {
+    private function annotateBatch(array $batch, callable $lookup, ?int $company = null): \Generator {
         $want = [];
         foreach ($batch as $row) {
             $id = (string)($row['id'] ?? '');
@@ -1789,6 +2410,8 @@ final class AkauntingDatabaseBundleConverter {
         $legs = [];
         $ids = array_map('strval', array_keys($want));
         $columns = ['expense_transaction_id', 'income_transaction_id'];
+        $kept = [];
+        $claims = [];
         foreach ($columns as $column) {
             foreach (array_chunk($ids, DatabaseSchema::PAGE) as $part) {
                 foreach ($lookup('transfers', $column, $part) as $transfer) {
@@ -1798,13 +2421,158 @@ final class AkauntingDatabaseBundleConverter {
                             $legs[$named] = true;
                         }
                     }
+                    if ($company !== null) {
+                        $this->keepBounded($company, $kept, $claims, $want, $transfer);
+                    }
                 }
             }
         }
+        $proof = $company !== null && $legs !== [] ? $this->verifiedLegProof($company, $kept, $claims, $want, $lookup) : [];
         foreach ($batch as $row) {
-            $row[self::LEG_KEY] = isset($legs[(string)($row['id'] ?? '')]);
+            $id = (string)($row['id'] ?? '');
+            $row[self::LEG_KEY] = isset($legs[$id]);
+            if (isset($proof[$id])) {
+                $row[self::PROOF_KEY] = $proof[$id]['direction'];
+                $row[self::PAIR_KEY] = $proof[$id];
+            }
             yield $row;
         }
+    }
+
+    /**
+     * Company-scope check plus bounded retention of one transfer. A transfer is kept only while at least one of
+     * its legs that is "tracked" (a batch leg, or later a counterpart of a kept transfer) still has fewer than two
+     * kept claimants; two kept claimants already make a leg shared and every further claimant of that leg is
+     * redundant, whichever counterpart it names. Retention is therefore at most two transfers per tracked leg
+     * regardless of how many competing claimants exist or how many different counterparts they name.
+     *
+     * @param array<string,array<string,?string>> $kept transfer id => transfer
+     * @param array<string,array<string,true>> $claims tracked leg id => kept transfer ids
+     * @param array<string,true> $tracked
+     */
+    private function keepBounded(int $company, array &$kept, array &$claims, array $tracked, array $transfer): void {
+        if (($transfer['company_id'] ?? null) !== (string)$company) {
+            $this->fail('database_scope_violation');
+        }
+        $id = (string)($transfer['id'] ?? '');
+        if (isset($kept[$id])) {
+            return;
+        }
+        $legs = [(string)($transfer['expense_transaction_id'] ?? ''), (string)($transfer['income_transaction_id'] ?? '')];
+        $adds = false;
+        foreach ($legs as $leg) {
+            if (isset($tracked[$leg]) && count($claims[$leg] ?? []) < 2) {
+                $adds = true;
+            }
+        }
+        if (!$adds) {
+            return;
+        }
+        $kept[$id] = $transfer;
+        foreach ($legs as $leg) {
+            if (isset($tracked[$leg])) {
+                $claims[$leg][$id] = true;
+            }
+        }
+    }
+
+    /**
+     * Bounded, company-scoped proof for the legs of one batch: the already bounded transfers naming a batch leg
+     * (at most two claimants per leg; two already make the leg shared), the bounded transfers naming their
+     * counterparts, the counterpart legs and the accounts of all legs, judged by the same pure analyzer as the
+     * whole-company path.
+     *
+     * @param array<string,array<string,?string>> $kept Bounded transfers of the batch legs (see keepBounded()).
+     * @param array<string,array<string,true>> $claims
+     * @param array<string,true> $want Batch transaction ids.
+     * @return array<string,string> batch leg id => 'income'|'expense'
+     */
+    private function verifiedLegProof(int $company, array $kept, array $claims, array $want, callable $lookup): array {
+        $columns = ['expense_transaction_id', 'income_transaction_id'];
+        $valid = static fn(string $id): bool => preg_match('/^[1-9][0-9]{0,19}$/D', $id) === 1;
+        $scoped = function (array $row) use ($company): array {
+            if (($row['company_id'] ?? null) !== (string)$company) {
+                $this->fail('database_scope_violation');
+            }
+            return $row;
+        };
+        $counterparts = [];
+        foreach ($kept as $transfer) {
+            foreach ($columns as $column) {
+                $leg = (string)($transfer[$column] ?? '');
+                if (!isset($want[$leg]) && $valid($leg)) {
+                    $counterparts[$leg] = true;
+                }
+            }
+        }
+        $tracked = $want + $counterparts;
+        foreach ($kept as $id => $transfer) {
+            foreach ($columns as $column) {
+                $leg = (string)($transfer[$column] ?? '');
+                if (isset($counterparts[$leg])) {
+                    $claims[$leg][(string)$id] = true;
+                }
+            }
+        }
+        foreach ($columns as $column) {
+            foreach (array_chunk(array_map('strval', array_keys($counterparts)), DatabaseSchema::PAGE) as $part) {
+                foreach ($lookup('transfers', $column, $part) as $transfer) {
+                    $this->keepBounded($company, $kept, $claims, $tracked, $transfer);
+                }
+            }
+        }
+        $legIds = [];
+        foreach ($kept as $transfer) {
+            foreach ($columns as $column) {
+                $leg = (string)($transfer[$column] ?? '');
+                if ($valid($leg)) {
+                    $legIds[$leg] = true;
+                }
+            }
+        }
+        $transactions = [];
+        foreach (array_chunk(array_map('strval', array_keys($legIds)), DatabaseSchema::PAGE) as $part) {
+            foreach ($lookup('transactions', 'id', $part) as $row) {
+                if (!in_array((string)($row['id'] ?? ''), $part, true)) {
+                    $this->fail('database_scope_violation');
+                }
+                $transactions[(string)$row['id']] = $scoped($row);
+            }
+        }
+        $accountIds = [];
+        foreach ($transactions as $row) {
+            if ($valid((string)($row['account_id'] ?? ''))) {
+                $accountIds[(string)$row['account_id']] = true;
+            }
+        }
+        $accounts = [];
+        foreach (array_chunk(array_map('strval', array_keys($accountIds)), DatabaseSchema::PAGE) as $part) {
+            foreach ($lookup('accounts', 'id', $part) as $row) {
+                if (!in_array((string)($row['id'] ?? ''), $part, true)) {
+                    $this->fail('database_scope_violation');
+                }
+                $accounts[(string)$row['id']] = $scoped($row);
+            }
+        }
+        $analysis = CashRelationshipExtractor::analyze(['transfers' => array_values($kept),
+            'transactions' => array_values($transactions), 'accounts' => array_values($accounts)]);
+        $proof = [];
+        foreach ($analysis['transfers'] as $transferId => $transfer) {
+            if (($transfer['status'] ?? null) !== 'verified' || ($transfer['distinct_currencies'] ?? true) !== false) {
+                continue;
+            }
+            foreach (['expense' => 'income', 'income' => 'expense'] as $key => $other) {
+                $leg = (string)$transfer[$key];
+                if (isset($want[$leg])) {
+                    // Direction plus the reciprocal leg and the rows already fetched for the proof (no extra read).
+                    $peer = $transactions[(string)$transfer[$other]] ?? null;
+                    $proof[$leg] = ['direction' => $key, 'transfer' => (string)$transferId, 'peer' => $peer,
+                        'own_account' => $accounts[(string)($transactions[$leg]['account_id'] ?? '')] ?? null,
+                        'peer_account' => $accounts[(string)($peer['account_id'] ?? '')] ?? null];
+                }
+            }
+        }
+        return $proof;
     }
 
     /**

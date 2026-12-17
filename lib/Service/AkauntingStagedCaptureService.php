@@ -46,7 +46,7 @@ final class AkauntingStagedCaptureService {
                 function (string $cutoff, array $storage, array $unavailable) use ($destinations, $instanceId, &$runs): void {
                     foreach ($destinations as $company => $space) {
                         $runs[$company] = $this->staging->start($space, 'akaunting', $instanceId,
-                            $instanceId . ':' . $company, $cutoff, $this->converter->resources(), $unavailable);
+                            $instanceId . ':' . $company, $cutoff, $this->converter->stagedResources(), $unavailable);
                     }
                 },
                 function (int $company, string $resource, array $records) use (&$runs, $destinations): void {
@@ -68,15 +68,20 @@ final class AkauntingStagedCaptureService {
             // Only after the entire read-only snapshot has finished may any
             // capture advance to cross-page verification.
             foreach ($runs as $company => $run) {
+                // Raw source rows and derived rows are reconciled independently: raw converted counts must equal
+                // the source receipt, and the staged total must equal raw plus derived. No conflation.
                 $counts = $result['report']['companies'][$company];
-                if ($run['rowCount'] !== array_sum($counts)
-                    || $run['rowCount'] !== array_sum($result['source']['counts'][$company])) {
+                $derived = $result['report']['derived'][$company] ?? [];
+                if (array_sum($counts) !== array_sum($result['source']['counts'][$company])
+                    || $run['rowCount'] !== array_sum($counts) + array_sum($derived)) {
                     throw new DomainException('database_conversion_count_mismatch');
                 }
             }
             foreach ($runs as $company => $run) {
+                // Staged resource totals: raw per-resource counts unchanged, derived projections additional.
+                $staged = $result['report']['companies'][$company] + ($result['report']['derived'][$company] ?? []);
                 $runs[$company] = $this->staging->finishCapture($destinations[$company], $run['id'],
-                    $run['nextPage'], $run['chainSha256'], $result['report']['companies'][$company]);
+                    $run['nextPage'], $run['chainSha256'], $staged);
             }
             return ['captures' => $runs, 'report' => $result['report'], 'source' => $result['source'],
                 'applyAuthorized' => false];

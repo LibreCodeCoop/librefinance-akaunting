@@ -102,10 +102,18 @@ pinned layouts requires all of the following
 `fields.qualification.withheld` and the report's `withheldReasons`, and the raw columns stay in
 `fields.observed`):
 
-- active (not deleted), document currency equals the declared currency, number canonicalizable by the native
-  ASCII uppercase and outer-space normalization (internal spaces retained, original kept verbatim,
-  collisions remain subject to core mapping/conflict checks), canonical status (status
+- active (not deleted), document currency equals the declared currency, canonical status (status
   `cancelled` is not offered), valid issue and due dates, issue date not after the extraction cutoff;
+- number: a number the native ASCII uppercase and outer-space normalization accepts is used as `number` and is
+  never rewritten (the exact original is added as `source_number` only when it differs). A PRESENT original
+  that is valid evidence (UTF-8, at most 80 bytes, no control characters, a visible character) but cannot be a
+  native number gets a separate stable `number` `AKD-<32 hex>` (SHA-256 of instance:company, resource and row id),
+  the exact original in `source_number` and `fields.evidence.derived_identity` provenance. Collision proof: no
+  document of the same company (any type or state, normalized as the native mapper does; a server-omitted
+  over-long value counts as a collision) may already own that number, else the document is withheld with
+  `derived_number_collision`. Absent, corrupt, control-bearing, blank or over-long originals are refused
+  (`number_unqualified`) and nothing is derived. Streaming uses
+  `lookup('documents','document_number',<derived values>)`, matched on `UPPER(TRIM(...))` and re-normalized in PHP;
 - exact total at the declared precision (no digit lost: `30.0050` at precision 2 is ambiguous), positive;
 - exactly one live `sub_total` row and one live `total` row that agree with the document amount and each other;
   tax and discount proven zero (zero or absent rows, zero rates, no line-tax rows); any other total code withholds;
@@ -146,7 +154,11 @@ A category `code` or item `sku` that is genuinely absent in the source (`NULL` o
 `SHA-256("librefinance-akaunting-derived-v1|<resource>|<instance>:<company>|<row id>")`. The value is a
 LibreFinance-derived identity, not a source value: the raw absence stays in `fields.observed`, and the record
 carries `fields.evidence.derived_identity` (`source_value` `null`/`empty`, method `sha256_workspace_resource_row_id`,
-workspace, row id, `collision_checked`). A present value, valid or not, is never rewritten. The identity is exact
+workspace, row id, `collision_checked`). A present valid native key is never replaced, and no present value is ever
+rewritten. For an `income`/`expense` category only, a present `code` that is not a valid native key (`[A-Z0-9_-]{2,40}`,
+e.g. spaces, punctuation, too short) receives the same derived key with `source_value` `incompatible_native_key`;
+the original text stays verbatim in `fields.observed.code`. Items and categories of any other type are not derived
+for a present value. The identity is exact
 per instance label, company and row id, so it is deterministic across whole and staged conversion and replays.
 
 Collision proof: the derived value must equal no code/SKU of any row (live, archived or deleted) of the same
