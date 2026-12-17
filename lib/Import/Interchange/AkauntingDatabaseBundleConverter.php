@@ -60,6 +60,8 @@ final class AkauntingDatabaseBundleConverter {
     private const MAX_AMBIGUITY_LIST = 100;
     private const MAX_TAX_COMPONENTS = 10;
     private const MAX_DOCUMENT_TOTAL_ROWS = 256;
+    /** Description of the explicit one-unit rounding line (wording approved 17/12). */
+    private const ROUNDING_ADJUSTMENT_LABEL = 'Ajuste de arredondamento (Akaunting)';
     /** @var array<string,array{alias:array<string,string>,kind:array<string,string>}> per company label and cutoff */
     private array $contactRoleCache = [];
     /** Largest source discount (minor units) accepted as a rounding residue the document total ignores. */
@@ -1431,7 +1433,7 @@ final class AkauntingDatabaseBundleConverter {
             $fields['qualification'] = (object)['layout' => null, 'withheld' => $withheld];
         }
         $versionEvidence = ($override !== null || $usedDerived) && ($usedDerived || in_array($resource, ['accounts', 'items'], true)
-            || isset($canonical['recorded_withholdings'])
+            || isset($canonical['recorded_withholdings']) || isset($canonical['rounding_adjustment_minor'])
             || in_array('withheld', array_column($override['money'], 'role'), true))
             ? [$row, $canonical, $override] : $row;
         return ['id' => $id, 'version' => 'row-' . substr(hash('sha256', $table . '|' . serialize($versionEvidence)), 0, 32),
@@ -1910,8 +1912,17 @@ final class AkauntingDatabaseBundleConverter {
             $why[] = 'tax_not_zero';
             $why[] = 'tax_component_total_mismatch';
         }
+        // The source rounds its total apart from its lines: a residue of exactly one minor unit is carried as an
+        // explicit adjustment line (approved 17/12), never absorbed silently; any larger difference withholds.
+        $adjustment = 0;
         if ($subtotal !== null && $total !== null && (int)$subtotal - $withheld !== (int)$total) {
-            $why[] = 'subtotal_total_mismatch';
+            $residue = (int)$total - ((int)$subtotal - $withheld);
+            // Never together with a cent discount proven outside the total: one cent is never explained twice.
+            if (abs($residue) === 1 && ($centDiscount ?? 0) === 0 && count($lines) < NeutralRecordLayout::MAX_BILL_LINES) {
+                $adjustment = $residue;
+            } else {
+                $why[] = 'subtotal_total_mismatch';
+            }
         }
         if ($matchedTaxes !== []) {
             foreach ($rows as $t) {
@@ -1985,8 +1996,14 @@ final class AkauntingDatabaseBundleConverter {
         if ($ev['region'] !== '') {
             $canonical['region'] = $ev['region'];
         }
+        if ($adjustment !== 0) {
+            $canonical['rounding_adjustment_minor'] = $adjustment;
+            $canonical['rounding_adjustment_description'] = self::ROUNDING_ADJUSTMENT_LABEL;
+        }
         $money = [];
-        $amounts = ['total' => $total, 'subtotal' => $subtotal, 'tax' => '0', 'paid' => (string)$paid];
+        // The neutral subtotal includes the adjustment line; the source subtotal stays in the evidence.
+        $amounts = ['total' => $total, 'subtotal' => (string)((int)$subtotal + $adjustment), 'tax' => '0',
+            'paid' => (string)$paid];
         if ($matchedTaxes !== []) $amounts['withheld'] = (string)$withheld;
         foreach ($amounts as $role => $minor) {
             $money[] = ['role' => $role, 'minor' => $minor, 'currency' => $ev['currency'], 'scale' => $p];
@@ -1996,6 +2013,10 @@ final class AkauntingDatabaseBundleConverter {
             'payment_ids_sha256' => $paymentDigest];
         if ($sourceContact !== null) {
             $evidence['source_contact_id'] = $sourceContact;
+        }
+        if ($adjustment !== 0) {
+            $evidence['source_subtotal_minor'] = $subtotal;
+            $evidence['rounding_adjustment_minor'] = $adjustment;
         }
         if (($centDiscount ?? 0) > 0) {
             // Recorded by the source but absent from its document total, which is what was billed and paid.
