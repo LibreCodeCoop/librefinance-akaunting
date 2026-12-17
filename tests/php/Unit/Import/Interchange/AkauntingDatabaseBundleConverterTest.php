@@ -1909,6 +1909,80 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         }
     }
 
+    /** A bill deleted at the source with the children Akaunting deleted together with it (synthetic values). */
+    private static function deletedBill(): array {
+        $x = self::positive();
+        $with = '2026-03-10 11:59:58';
+        $x['companies'][1]['documents'][0]['deleted_at'] = '2026-03-10 12:00:00';
+        foreach (['document_items', 'document_totals'] as $table) {
+            foreach (array_keys($x['companies'][1][$table]) as $k) {
+                $x['companies'][1][$table][$k]['deleted_at'] = $with;
+            }
+        }
+        $x['companies'][1]['transactions'][0]['deleted_at'] = $with;
+        // A line removed by an earlier edit is not part of the archived document.
+        $x['companies'][1]['document_items'][] = self::row('document_items', ['id' => '3', 'name' => 'Old line',
+            'price' => '5.0000', 'total' => '5.0000', 'type' => 'bill-item', 'document_id' => '1', 'quantity' => '1',
+            'tax' => '0.0000', 'discount_rate' => '0.0000', 'discount_type' => 'normal',
+            'deleted_at' => '2026-03-02 00:00:00']);
+        return $x;
+    }
+
+    public function testDeletedDocumentIsArchivedHistoryWithTheChildrenDeletedWithItAndDirectAndStreamingAgree(): void {
+        $x = self::deletedBill();
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $bill = self::records($result, 'bills')[0];
+        $this->assertSame('archived', $bill['state']);
+        $this->assertSame('librefinance.neutral.bill.v1', $bill['fields']['layout']);
+        $this->assertSame('2026-03-10T12:00:00Z', $bill['fields']['source_deleted_at']);
+        $this->assertSame('deleted', $bill['fields']['evidence']['source_lifecycle']['state']);
+        // Archived history always takes a derived number; the original stays exact.
+        $this->assertMatchesRegularExpression('/^AKD-[0-9A-F]{32}$/D', $bill['fields']['number']);
+        $this->assertSame('DOC-1', $bill['fields']['source_number']);
+        $this->assertSame('source_deleted', $bill['fields']['evidence']['derived_identity']['source_value']);
+        $this->assertSame(['total' => '3000', 'subtotal' => '3000', 'tax' => '0', 'paid' => '1250'],
+            array_column($bill['money'], 'minor', 'role'));
+        $this->assertSame(1, $bill['fields']['evidence']['document']['payment_count']);
+        $lines = array_column(self::records($result, 'bill_lines'), null, 'id');
+        foreach (['1', '2'] as $id) {
+            $this->assertSame('archived', $lines[$id]['state'], $id);
+            $this->assertArrayHasKey('layout', $lines[$id]['fields'], $id);
+        }
+        $this->assertSame('deleted', $lines['3']['state']);
+        $this->assertArrayNotHasKey('layout', $lines['3']['fields']);
+        $pages = self::streamed($x);
+        foreach (['bills', 'bill_lines', 'contacts'] as $name) {
+            $this->assertSame(array_column(self::records($result, $name), null, 'id'), $pages[$name] ?? [], $name);
+        }
+    }
+
+    public function testDeletedDocumentWhoseChildrenWereNotDeletedWithItIsWithheld(): void {
+        // Totals still live: the archived document has no proven totals.
+        $x = self::deletedBill();
+        foreach (array_keys($x['companies'][1]['document_totals']) as $k) {
+            $x['companies'][1]['document_totals'][$k]['deleted_at'] = null;
+        }
+        $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()), 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertContains('subtotal_not_in_source', $bill['fields']['qualification']['withheld']);
+        // The payment deleted long before the document is not paid proof: the partial status contradicts it.
+        $x = self::deletedBill();
+        $x['companies'][1]['transactions'][0]['deleted_at'] = '2026-03-08 00:00:00';
+        $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()), 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertContains('status_contradicts_paid', $bill['fields']['qualification']['withheld']);
+        // A child deleted after its document is never part of it.
+        $x = self::deletedBill();
+        foreach (array_keys($x['companies'][1]['document_items']) as $k) {
+            if ($x['companies'][1]['document_items'][$k]['id'] !== '3') {
+                $x['companies'][1]['document_items'][$k]['deleted_at'] = '2026-03-10 12:00:01';
+            }
+        }
+        $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()), 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertContains('lines_not_in_source', $bill['fields']['qualification']['withheld']);
+    }
+
     public function testPayeeRecordPassesTheCoreLayoutValidatorOnlyWithTheCombinedCoreCandidate(): void {
         // Version gate: needs the core layout that admits contact_kind=payee (and archived contacts).
         $x = self::positive();

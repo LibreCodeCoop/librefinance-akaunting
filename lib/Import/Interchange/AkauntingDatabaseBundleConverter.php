@@ -51,7 +51,13 @@ final class AkauntingDatabaseBundleConverter {
     /** Additive projections emitted only by stream()/convertPage(derive: true); never counted as source rows. */
     private const DERIVED = ['movements', 'transfer_legs', 'historical_payments'];
     /** Master resources whose rows soft-deleted at the source are imported as archived history. */
-    private const ARCHIVED_WHEN_DELETED = ['contacts', 'categories', 'items'];
+    private const ARCHIVED_WHEN_DELETED = ['contacts', 'categories', 'items', 'bills', 'invoices'];
+    /**
+     * Akaunting soft-deletes a document's items, taxes, totals and transactions in the same request, just before
+     * the document itself. Only children deleted at most this many seconds before (and never after) their
+     * document belong to its archived history; earlier deletions are edit leftovers or removed payments.
+     */
+    private const DELETED_WITH_DOCUMENT_SECONDS = 60;
     private const HISTORICAL_PAYMENT_LAYOUT = 'librefinance.neutral.historical_payment.v1';
     private const MOVEMENT_LAYOUT = 'librefinance.neutral.movement.v1';
     private const TRANSFER_LEG_LAYOUT = 'librefinance.neutral.transfer_leg.v1';
@@ -372,7 +378,7 @@ final class AkauntingDatabaseBundleConverter {
             'contactType' => $contactType, 'lineDoc' => $lineDoc, 'totals' => [], 'evidence' => $evidence,
             'cutoff' => $cutoff, 'contactLifecycle' => $contactLifecycle, 'lines' => [], 'taxDocs' => [],
             'taxLines' => [], 'taxCatalog' => [], 'payments' => [], 'contactQualified' => $contactQualified, 'docQualified' => [],
-            'contactRoles' => $contactRoles,
+            'contactRoles' => $contactRoles, 'documentRows' => array_map(static fn(array $d): array => $d, $tables['documents'] ?? []),
             // Exact, company-scoped, bounded source lookup of a derived code/SKU: any other row carrying exactly
             // that value (live, archived or deleted) is a collision. A failing lookup fails the page closed.
             // The lookup is batched once per page and resource (at most 10 derived values, the page limit), not
@@ -424,7 +430,7 @@ final class AkauntingDatabaseBundleConverter {
             uksort($documents, self::compareId(...));
             $docIds = array_map('strval', array_keys($documents));
             foreach ($lookup('document_totals', 'document_id', $docIds) as $row) {
-                if (($row['deleted_at'] ?? null) !== null) continue;
+                if (!self::childOf($documents[(string)$row['document_id']] ?? [], $row)) continue;
                 $id = (string)$row['document_id'];
                 if (count($context['totals'][$id] ?? []) > self::MAX_DOCUMENT_TOTAL_ROWS) continue;
                 $context['totals'][$id][] = self::totalEvidence($row);
@@ -434,8 +440,11 @@ final class AkauntingDatabaseBundleConverter {
                 $eligibleDocs = [];
                 foreach ($docIds as $id) {
                     $limit = NeutralRecordLayout::MAX_BILL_LINES + 1;
-                    foreach ($lookup('document_items', 'document_id', [$id], $limit) as $row) {
-                        if (($row['deleted_at'] ?? null) !== null) continue;
+                    // A live document reads only its live lines (bounded in the source query); archived history
+                    // reads its lines and keeps the ones deleted together with it.
+                    $deletedDocument = ($documents[$id]['deleted_at'] ?? null) !== null;
+                    foreach ($lookup('document_items', 'document_id', [$id], $deletedDocument ? null : $limit) as $row) {
+                        if (!self::childOf($documents[$id], $row)) continue;
                         $context['lines'][$id][] = $row;
                         if (count($context['lines'][$id]) === $limit) break;
                     }
@@ -449,7 +458,7 @@ final class AkauntingDatabaseBundleConverter {
                 }
                 $documentTaxes = $eligibleDocs === [] ? [] : $lookup('document_item_taxes', 'document_id', $eligibleDocs);
                 foreach ($documentTaxes as $row) {
-                    if (($row['deleted_at'] ?? null) !== null) continue;
+                    if (!self::childOf($documents[(string)$row['document_id']] ?? [], $row)) continue;
                     $id = (string)$row['document_id'];
                     // A row whose line was removed in the source is stale; the document tax total still has to match.
                     if (($presentLines[(string)($row['document_item_id'] ?? '')] ?? null) !== $id) continue;
@@ -460,7 +469,7 @@ final class AkauntingDatabaseBundleConverter {
                 $taxIds = [];
                 foreach (array_chunk(array_values(array_unique($lineIds)), DatabaseSchema::PAGE) as $part) {
                     foreach ($lookup('document_item_taxes', 'document_item_id', $part) as $row) {
-                        if (($row['deleted_at'] ?? null) !== null) continue;
+                        if (!self::childOf($documents[(string)($row['document_id'] ?? '')] ?? [], $row)) continue;
                         $lineId = (string)$row['document_item_id'];
                         if (count($context['taxLines'][$lineId] ?? []) > self::MAX_TAX_COMPONENTS) continue;
                         $context['taxLines'][$lineId][] = $row;
@@ -1078,9 +1087,13 @@ final class AkauntingDatabaseBundleConverter {
         foreach ($tables['document_items'] ?? [] as $l) {
             $lineDoc[(string)$l['id']] = (string)($l['document_id'] ?? '');
         }
+        $documentRows = [];
+        foreach ($tables['documents'] ?? [] as $d) {
+            $documentRows[(string)($d['id'] ?? '')] = $d;
+        }
         $totals = [];
         foreach ($tables['document_totals'] ?? [] as $t) {
-            if (($t['deleted_at'] ?? null) !== null) continue;
+            if (!self::childOf($documentRows[(string)($t['document_id'] ?? '')] ?? [], $t)) continue;
             // Only totals that belong to a document of this company and carry the same document type.
             $id = (string)($t['document_id'] ?? '');
             if (count($totals[$id] ?? []) <= self::MAX_DOCUMENT_TOTAL_ROWS) $totals[$id][] = self::totalEvidence($t);
@@ -1102,12 +1115,14 @@ final class AkauntingDatabaseBundleConverter {
         }
         $presentLines = [];
         foreach ($tables['document_items'] ?? [] as $l) {
-            if (($l['deleted_at'] ?? null) === null) $presentLines[(string)($l['id'] ?? '')] = (string)($l['document_id'] ?? '');
+            if (self::childOf($documentRows[(string)($l['document_id'] ?? '')] ?? [], $l)) {
+                $presentLines[(string)($l['id'] ?? '')] = (string)($l['document_id'] ?? '');
+            }
         }
         $taxDocs = [];
         $taxLines = [];
         foreach ($tables['document_item_taxes'] ?? [] as $t) {
-            if (($t['deleted_at'] ?? null) === null) {
+            if (self::childOf($documentRows[(string)($t['document_id'] ?? '')] ?? [], $t)) {
                 $docId = (string)($t['document_id'] ?? '');
                 $lineId = (string)($t['document_item_id'] ?? '');
                 // A row whose line was removed in the source is stale document evidence; the document tax total
@@ -1182,7 +1197,7 @@ final class AkauntingDatabaseBundleConverter {
             'contactType' => $contactType, 'lineDoc' => $lineDoc, 'totals' => $totals,
             'evidence' => $evidence, 'cutoff' => $cutoff, 'contactLifecycle' => $contactLifecycle, 'lines' => $lines,
             'taxDocs' => $taxDocs, 'taxLines' => $taxLines, 'taxCatalog' => array_column($tables['taxes'] ?? [], null, 'id'),
-            'payments' => $payments, 'contactRoles' => $contactRoles,
+            'payments' => $payments, 'contactRoles' => $contactRoles, 'documentRows' => $documentRows,
             'contactQualified' => [], 'docQualified' => [],
             'collide' => static fn(string $resource, string $value, string $id): bool
                 => isset($known[$resource][$value]) || ($resource === 'documents' && isset($known['documents']["\0omitted"]))];
@@ -1346,7 +1361,10 @@ final class AkauntingDatabaseBundleConverter {
         $state = ($row['deleted_at'] ?? null) !== null ? 'deleted' : ($enabled === '0' ? 'archived' : 'active');
         // Master records soft-deleted at the source are imported as archived (inactive) history, never as live
         // data; the deletion stays explicit in fields.evidence.source_lifecycle and fields.observed.deleted_at.
-        $sourceDeleted = $state === 'deleted' && in_array($resource, self::ARCHIVED_WHEN_DELETED, true);
+        $sourceDeleted = $state === 'deleted' && (in_array($resource, self::ARCHIVED_WHEN_DELETED, true)
+            || (in_array($resource, ['bill_lines', 'invoice_lines'], true)
+                && isset($context['documentRows'][(string)($row['document_id'] ?? '')])
+                && self::childOf($context['documentRows'][(string)$row['document_id']], $row)));
         if ($sourceDeleted) {
             $state = 'archived';
         }
@@ -1562,6 +1580,30 @@ final class AkauntingDatabaseBundleConverter {
     }
 
     /**
+     * Whether a child row (item, item tax, total or transaction) is part of its document as imported: a live
+     * document has only its live children; a document deleted at the source (archived history) has exactly the
+     * children deleted together with it (see DELETED_WITH_DOCUMENT_SECONDS), never a live or older one.
+     */
+    private static function childOf(array $document, array $child): bool {
+        $documentDeleted = $document['deleted_at'] ?? null;
+        $childDeleted = $child['deleted_at'] ?? null;
+        if ($documentDeleted === null) {
+            return $childDeleted === null;
+        }
+        if (!is_string($documentDeleted) || !is_string($childDeleted)) {
+            return false;
+        }
+        $utc = new DateTimeZone('UTC');
+        $d = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $documentDeleted, $utc);
+        $c = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $childDeleted, $utc);
+        if ($d === false || $c === false) {
+            return false;
+        }
+        $gap = $d->getTimestamp() - $c->getTimestamp();
+        return $gap >= 0 && $gap <= self::DELETED_WITH_DOCUMENT_SECONDS;
+    }
+
+    /**
      * Explicit source lifecycle proof of a contact as imported: active, archived (disabled, or deleted at the
      * source and imported as archived history) or unknown (never inferred).
      */
@@ -1750,7 +1792,10 @@ final class AkauntingDatabaseBundleConverter {
         $bill = $resource === 'bills';
         $layout = NeutralRecordLayout::forResource($resource);
         $why = [];
-        if ($layout === null || $state !== 'active') {
+        // Archived: a document deleted at the source, imported as read-only history with its deletion instant.
+        $archived = $state === 'archived';
+        $deletedAt = $archived ? $this->instant($row['deleted_at'] ?? null, (string)$context['cutoff']) : null;
+        if ($layout === null || !in_array($state, ['active', 'archived'], true) || ($archived && $deletedAt === null)) {
             $why[] = 'state_not_qualified';
         }
         if (($row['currency_code'] ?? null) !== $ev['currency']) {
@@ -1767,7 +1812,10 @@ final class AkauntingDatabaseBundleConverter {
             // source_number (over 80 bytes) is refused, never silently reduced to the normalized form.
             $why[] = 'number_original_unrepresentable';
         }
-        if ($number === null) {
+        if ($number === null || $archived) {
+            // Archived history always takes its derived number: Akaunting lets a live document reuse a deleted
+            // number, and the original stays exact in source_number.
+            $number = null;
             $derived = $context['derived'] ?? null;
             if ($sourceNumber === null || $derived === null || ($derived['column'] ?? null) !== 'document_number') {
                 // Absent, corrupt, over-long, control-bearing or blank original: nothing is derived.
@@ -1896,7 +1944,7 @@ final class AkauntingDatabaseBundleConverter {
             $why[] = ($bill ? 'supplier' : 'customer') . '_unproven';
         }
         $lines = array_values(array_filter($context['lines'][$id] ?? [],
-            static fn(array $l): bool => ($l['deleted_at'] ?? null) === null));
+            static fn(array $l): bool => self::childOf($row, $l)));
         $lineIds = [];
         $withheld = 0;
         $shortfall = 0;
@@ -1968,7 +2016,9 @@ final class AkauntingDatabaseBundleConverter {
         hash_update($paymentHash, '[');
         $paymentReasons = [];
         foreach ($context['payments'][$id] ?? [] as $tx) {
-            if (($tx['deleted_at'] ?? null) !== null) {
+            // Live payments of a live document; the payments deleted together with an archived document (a live
+            // payment naming a deleted document still moved the account and stays a movement, not paid proof).
+            if (!self::childOf($row, $tx)) {
                 continue;
             }
             if ($this->unsupportedShape('transactions', $tx, $context['cash']['legSet'] ?? [],
@@ -2022,6 +2072,9 @@ final class AkauntingDatabaseBundleConverter {
         }
         $canonical = ['layout' => $layout['id'], 'number' => $number, 'issue_on' => $issue, 'due_on' => $due,
             'status' => $status, 'country' => $ev['country']];
+        if ($archived) {
+            $canonical['source_deleted_at'] = $deletedAt;
+        }
         if ($sourceNumber !== null && $sourceNumber !== $number) {
             // Exact original, distinct from the native number (normalized or derived). Equal text is not repeated.
             $canonical['source_number'] = $sourceNumber;
@@ -2074,7 +2127,7 @@ final class AkauntingDatabaseBundleConverter {
     private function qualifyLine(string $resource, array $row, array $references, string $state, array $context): array {
         $docId = (string)($row['document_id'] ?? '');
         $layout = NeutralRecordLayout::forResource($resource);
-        if ($layout === null || $state !== 'active') {
+        if ($layout === null || !in_array($state, ['active', 'archived'], true)) {
             return [null, ['state_not_qualified'], null];
         }
         if (!isset($context['docQualified'][$docId])) {
@@ -2522,15 +2575,16 @@ final class AkauntingDatabaseBundleConverter {
     private function derivedNumber(string $label, string $resource, array $row, array $context): ?array {
         $raw = $row['document_number'] ?? null;
         $id = (string)($row['id'] ?? '');
-        if (!is_string($raw) || self::sourceNumber($raw) === null || self::nativeNumber($raw) !== null
+        $deleted = ($row['deleted_at'] ?? null) !== null;
+        if (!is_string($raw) || self::sourceNumber($raw) === null || (self::nativeNumber($raw) !== null && !$deleted)
             || preg_match('/^[1-9][0-9]{0,19}$/D', $id) !== 1) {
             return null;
         }
         $value = self::derivedValue($label, $resource, $id);
         $collide = $context['collide'] ?? null;
         $collision = !is_callable($collide) || $collide('documents', $value, $id) !== false;
-        return ['column' => 'document_number', 'value' => $value, 'source' => 'present_unsupported',
-            'collision' => $collision];
+        return ['column' => 'document_number', 'value' => $value,
+            'source' => $deleted ? 'source_deleted' : 'present_unsupported', 'collision' => $collision];
     }
 
     /**
