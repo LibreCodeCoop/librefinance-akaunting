@@ -263,16 +263,24 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame('EXP', $cat['1']['fields']['observed']['code']);
         $this->assertSame('1', $cat['4']['references'][0]['id']);
         $this->assertArrayHasKey('layout', $cat['4']['fields']);
-        foreach (['2', '3', '5'] as $id) {
+        // A present but incompatible income/expense code now gets a separate derived native key; the raw
+        // value stays verbatim in fields.observed.
+        $this->assertSame('librefinance.neutral.category.v1', $cat['2']['fields']['layout']);
+        $this->assertSame(self::derived('categories', 'synthetic-alpha:1', '2'), $cat['2']['fields']['code']);
+        $this->assertSame('exp', $cat['2']['fields']['observed']['code']);
+        // Unsupported kind and unresolved parent stay withheld.
+        foreach (['3', '5'] as $id) {
             $this->assertArrayNotHasKey('layout', $cat[$id]['fields'], $id);
             $this->assertNull($cat[$id]['fields']['qualification']['layout']);
         }
         $contact = array_column(self::records($result, 'contacts'), null, 'id');
         $this->assertSame('vendor', $contact['1']['fields']['contact_kind']);
         $this->assertSame('12.345/0001-00', $contact['1']['fields']['tax_id']);
-        $this->assertArrayNotHasKey('layout', $contact['2']['fields']);
+        // An employee is now the purchase-only neutral payee kind (converter maps employee => payee).
+        $this->assertSame($contact['1']['fields']['layout'], $contact['2']['fields']['layout']);
+        $this->assertSame('payee', $contact['2']['fields']['contact_kind']);
         $this->assertArrayNotHasKey('layout', $contact['3']['fields']);
-        $this->assertSame(2, $result['report']['qualified']['categories']);
+        $this->assertSame(3, $result['report']['qualified']['categories']);
     }
 
     public function testAccountsItemsAndBillsStayWithheldWithoutManufacturedEvidence(): void {
@@ -589,6 +597,276 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertContains(['transfers', 'income_transaction_id', ['5', '6']], $calls);
     }
 
+    public function testStreamedMovementsAreAdditiveAndOnlyForProvenOrdinaryRows(): void {
+        $x = self::masterData();
+        $base = ['account_id' => '1', 'currency_code' => 'USD', 'currency_rate' => '1', 'parent_id' => '0',
+            'paid_at' => '2026-01-05 00:00:00', 'description' => 'Synthetic note'];
+        $tx = static fn(string $id, array $over = []): array => self::row('transactions',
+            $over + ['id' => $id, 'type' => 'income', 'amount' => '20.00'] + $base);
+        $x['companies'][1]['transactions'] = [
+            $tx('1'),
+            $tx('2', ['type' => 'expense', 'amount' => '3.25']),
+            $tx('3', ['document_id' => '9']),
+            $tx('4', ['description' => null]),
+            $tx('5', ['currency_code' => 'EUR']),
+            $tx('6', ['deleted_at' => '2026-01-06 00:00:00']),
+            $tx('7', ['amount' => '0.0050']),
+            $tx('8', ['paid_at' => '2026-12-02 00:00:00']),
+            $tx('9'),
+        ];
+        $x['companies'][1]['transfers'] = [self::row('transfers', ['id' => '1',
+            'expense_transaction_id' => '9', 'income_transaction_id' => '77'])];
+        $source = $x['companies'][1];
+        $lookup = static function (string $table, string $column, array $ids) use ($source): iterable {
+            yield from array_values(array_filter($source[$table] ?? [], static fn(array $r): bool =>
+                in_array((string)$r[$column], $ids, true) && $r['company_id'] === '1'));
+        };
+        $ev = self::evidence()[0];
+        unset($ev['company']);
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => []];
+        $converter = new AkauntingDatabaseBundleConverter();
+        $page = $source['transactions'];
+        $plain = $converter->convertPage(1, 'transactions', $page, $lookup, 'synthetic-alpha:1',
+            self::CUTOFF, $report, $ev);
+        $this->assertArrayNotHasKey('movements', $plain, 'derivation is opt-in');
+        $built = $converter->convertPage(1, 'transactions', $page, $lookup, 'synthetic-alpha:1',
+            self::CUTOFF, $report, $ev, null, true);
+        // Raw settlements are identical with and without the projection.
+        $this->assertSame(json_encode($plain['settlements']), json_encode($built['settlements']));
+        $this->assertCount(9, $built['settlements']);
+        $this->assertSame(['1', '2'], array_column($built['movements'], 'id'));
+        [$in, $out] = $built['movements'];
+        $this->assertSame('bank_evidence', $in['kind']);
+        $this->assertSame('librefinance.neutral.movement.v1', $in['fields']->layout);
+        $this->assertSame($in['id'], $in['fields']->origin_id);
+        $this->assertSame($out['id'], $out['fields']->origin_id);
+        $this->assertSame('2026-01-05', $in['fields']->date);
+        $this->assertSame(['in', 'out'], [$in['fields']->direction, $out['fields']->direction]);
+        $this->assertSame([['role' => 'amount', 'minor' => '2000', 'currency' => 'USD', 'scale' => 2]], $in['money']);
+        $this->assertSame('325', $out['money'][0]['minor']);
+        $this->assertSame([['workspaceId' => 'synthetic-alpha:1', 'resource' => 'accounts', 'id' => '1',
+            'role' => 'account', 'type' => 'reference']], $in['references']);
+        $withheld = $report['derivedWithheld']['movements'];
+        ksort($withheld);
+        $this->assertSame(['amount_unqualified' => 1, 'currency_unproven' => 1, 'date_unqualified' => 1,
+            'description_unqualified' => 1, 'document_linked' => 1, 'shape_or_transfer_claim' => 1,
+            'state_not_active' => 1], $withheld);
+        // Without declared company evidence nothing is derived.
+        $none = $converter->convertPage(1, 'transactions', $page, $lookup, 'synthetic-alpha:1',
+            self::CUTOFF, $report, null, null, true);
+        $this->assertArrayNotHasKey('movements', $none);
+        $this->assertStringNotContainsString('lfa-transfer-leg', json_encode($built, JSON_THROW_ON_ERROR));
+    }
+
+    /** @return array{0:array<string,list<array<string,mixed>>>,1:array<string,mixed>} derived page of all transactions */
+    private function deriveTransactions(array $x): array {
+        // Ordinary movements need a source description (never defaulted); give the plain rows one, leave legs alone.
+        foreach ($x['companies'][1]['transactions'] as &$tx) {
+            if (in_array($tx['type'], ['income', 'expense'], true) && ($tx['description'] ?? null) === null) {
+                $tx['description'] = 'Synthetic note ' . $tx['id'];
+            }
+        }
+        unset($tx);
+        $source = $x['companies'][1];
+        $lookup = static function (string $table, string $column, array $ids) use ($source): iterable {
+            $rows = array_values(array_filter($source[$table] ?? [], static fn(array $r): bool =>
+                in_array((string)$r[$column], $ids, true) && $r['company_id'] === '1'));
+            usort($rows, static fn(array $a, array $b): int =>
+                [(int)$a[$column], (int)$a['id']] <=> [(int)$b[$column], (int)$b['id']]);
+            yield from $rows;
+        };
+        $ev = self::evidence()[0];
+        unset($ev['company']);
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => []];
+        $built = (new AkauntingDatabaseBundleConverter())->convertPage(1, 'transactions', $source['transactions'],
+            $lookup, 'synthetic-alpha:1', self::CUTOFF, $report, $ev, null, true);
+        return [$built, $report];
+    }
+
+    /** @return array{0:array<string,list<array<string,mixed>>>,1:array<string,mixed>} derived page of all documents */
+    private function deriveDocuments(array $x): array {
+        $source = $x['companies'][1];
+        $lookup = static function (string $table, string $column, array $ids) use ($source): iterable {
+            $rows = array_values(array_filter($source[$table] ?? [], static fn(array $r): bool =>
+                in_array((string)$r[$column], $ids, true) && $r['company_id'] === '1'));
+            usort($rows, static fn(array $a, array $b): int =>
+                [(int)$a[$column], (int)$a['id']] <=> [(int)$b[$column], (int)$b['id']]);
+            yield from $rows;
+        };
+        $ev = self::evidence()[0];
+        unset($ev['company']);
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => []];
+        $built = (new AkauntingDatabaseBundleConverter())->convertPage(1, 'documents', $source['documents'],
+            $lookup, 'synthetic-alpha:1', self::CUTOFF, $report, $ev, null, true);
+        return [$built, $report];
+    }
+
+    private static function historicalFixture(string $kind = 'bill'): array {
+        $x = self::positive($kind);
+        $x['companies'][1]['accounts'][0]['type'] = 'bank';
+        $x['companies'][1]['transactions'] = [
+            self::row('transactions', ['id' => '1', 'type' => $kind === 'bill' ? 'expense' : 'income',
+                'amount' => '12.5000', 'currency_code' => 'USD', 'currency_rate' => '1', 'account_id' => '1',
+                'document_id' => '1', 'paid_at' => '2026-03-05 00:00:00', 'parent_id' => '0']),
+        ];
+        return $x;
+    }
+
+    public function testHistoricalPaymentsProjectTheProvenGroupAndWithholdAnythingUnproven(): void {
+        foreach (['bill' => ['out', 'bills', 'bill'], 'invoice' => ['in', 'invoices', 'invoice']] as $kind => [$direction, $resource, $role]) {
+            [$built, $report] = $this->deriveDocuments(self::historicalFixture($kind));
+            $this->assertNotNull($built[$resource][0]['fields']->layout ?? null);
+            $this->assertSame(['1'], array_column($built['historical_payments'], 'id'));
+            $payment = $built['historical_payments'][0];
+            $this->assertSame('settlement', $payment['kind']);
+            $this->assertSame('active', $payment['state']);
+            $this->assertSame('librefinance.neutral.historical_payment.v1', $payment['fields']->layout);
+            $this->assertSame('1', $payment['fields']->origin_id);
+            $this->assertSame('2026-03-05', $payment['fields']->date);
+            $this->assertSame($direction, $payment['fields']->direction);
+            $this->assertSame([['role' => 'amount', 'minor' => '1250', 'currency' => 'USD', 'scale' => 2]], $payment['money']);
+            $this->assertSame([
+                ['workspaceId' => 'synthetic-alpha:1', 'resource' => 'accounts', 'id' => '1', 'role' => 'account', 'type' => 'reference'],
+                ['workspaceId' => 'synthetic-alpha:1', 'resource' => $resource, 'id' => '1', 'role' => $role, 'type' => 'reference'],
+            ], $payment['references']);
+            $this->assertArrayNotHasKey('historical_payments', $report['derivedWithheld'] ?? []);
+            [$again] = $this->deriveDocuments(self::historicalFixture($kind));
+            $this->assertEquals($built['historical_payments'], $again['historical_payments'], 'replay is identical');
+        }
+        $cases = [
+            'account_unproven' => static function (array $x): array {
+                $x['companies'][1]['transactions'][0]['account_id'] = '9'; // no such account
+                return $x;
+            },
+            'account_unproven_type' => static function (array $x): array {
+                $x['companies'][1]['accounts'][0]['type'] = 'credit_card';
+                return $x;
+            },
+            'payment_deleted' => static function (array $x): array {
+                $x['companies'][1]['transactions'][] = self::row('transactions', ['id' => '2', 'type' => 'expense',
+                    'amount' => '1.0000', 'currency_code' => 'USD', 'currency_rate' => '1', 'account_id' => '1',
+                    'document_id' => '1', 'paid_at' => '2026-03-06 00:00:00', 'parent_id' => '0',
+                    'deleted_at' => '2026-03-07 00:00:00']);
+                return $x;
+            },
+            'currency_unproven' => static function (array $x): array {
+                $x['companies'][1]['transactions'][0]['currency_rate'] = '2';
+                return $x;
+            },
+        ];
+        foreach ($cases as $reason => $mutate) {
+            [$built, $report] = $this->deriveDocuments($mutate(self::historicalFixture()));
+            $this->assertArrayNotHasKey('historical_payments', $built, $reason);
+            $expected = str_starts_with($reason, 'account_unproven') ? 'account_unproven' : $reason;
+            $this->assertSame([$expected => 1], $report['derivedWithheld']['historical_payments'], $reason);
+        }
+        $x = self::historicalFixture();
+        [$none] = (function () use ($x): array {
+            $source = $x['companies'][1];
+            $lookup = static fn(string $t, string $c, array $ids): iterable => array_values(array_filter(
+                $source[$t] ?? [], static fn(array $r): bool => in_array((string)$r[$c], $ids, true)));
+            $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => []];
+            return [(new AkauntingDatabaseBundleConverter())->convertPage(1, 'documents', $source['documents'],
+                $lookup, 'synthetic-alpha:1', self::CUTOFF, $report, null, null, true)];
+        })();
+        $this->assertArrayNotHasKey('historical_payments', $none, 'nothing is derived without declared evidence');
+    }
+
+    public function testStreamedTransferLegsProjectOnlyACompleteUniquePairAndNeverDoubleCount(): void {
+        $x = self::transferData();
+        $x['companies'][1]['transactions'][2]['description'] = 'Synthetic transfer out';
+        [$built, $report] = $this->deriveTransactions($x);
+        $this->assertSame(['3', '4'], array_column($built['transfer_legs'], 'id'), 'same ids as the raw transactions');
+        $this->assertSame(['1', '2'], array_column($built['movements'], 'id'), 'no leg is also an ordinary movement');
+        $this->assertCount(4, $built['settlements'], 'raw source rows are unchanged by the projection');
+        [$out, $in] = $built['transfer_legs'];
+        $this->assertSame('librefinance.neutral.transfer_leg.v1', $out['fields']->layout);
+        $this->assertSame(['3', '2026-01-03', 'out', 'Synthetic transfer out'],
+            [$out['fields']->origin_id, $out['fields']->date, $out['fields']->direction, $out['fields']->description]);
+        $this->assertSame(['4', '2026-01-03', 'in'],
+            [$in['fields']->origin_id, $in['fields']->date, $in['fields']->direction]);
+        // Absent source description: deterministic text from the transfer id, provenance marked.
+        $this->assertSame('Transfer AKA-TR-1', $in['fields']->description);
+        $this->assertSame('source', $out['fields']->evidence->description_source);
+        $this->assertSame('derived_from_transfer_id', $in['fields']->evidence->description_source);
+        $this->assertFalse($in['fields']->evidence->source_attested);
+        $this->assertSame(['1', '3'], [$in['fields']->evidence->transfer_id, $in['fields']->evidence->counterpart_id]);
+        $this->assertSame(['1', '4'], [$out['fields']->evidence->transfer_id, $out['fields']->evidence->counterpart_id]);
+        $this->assertSame([['role' => 'amount', 'minor' => '1000', 'currency' => 'USD', 'scale' => 2]], $out['money']);
+        $this->assertSame($out['money'], $in['money']);
+        $this->assertSame([
+            ['workspaceId' => 'synthetic-alpha:1', 'resource' => 'accounts', 'id' => '1', 'role' => 'account', 'type' => 'reference'],
+            ['workspaceId' => 'synthetic-alpha:1', 'resource' => 'transfer_legs', 'id' => '4', 'role' => 'counterpart', 'type' => 'reference'],
+        ], $out['references']);
+        $this->assertSame([
+            ['workspaceId' => 'synthetic-alpha:1', 'resource' => 'accounts', 'id' => '2', 'role' => 'account', 'type' => 'reference'],
+            ['workspaceId' => 'synthetic-alpha:1', 'resource' => 'transfer_legs', 'id' => '3', 'role' => 'counterpart', 'type' => 'reference'],
+        ], $in['references']);
+        $this->assertArrayNotHasKey('transfer_legs', $report['derivedWithheld'] ?? []);
+        $this->assertStringNotContainsString('lfa-', json_encode($built, JSON_THROW_ON_ERROR));
+        // Exact replay: identical versions and bytes.
+        [$again] = $this->deriveTransactions($x);
+        $this->assertSame(json_encode($built, JSON_THROW_ON_ERROR), json_encode($again, JSON_THROW_ON_ERROR));
+    }
+
+    public function testPartialOrAmbiguousTransferWithholdsBothLegs(): void {
+        $cases = [
+            'amount mismatch' => static function (array &$r): void { $r['transactions'][3]['amount'] = '10.01'; },
+            'unresolved counterpart' => static function (array &$r): void { $r['transfers'][0]['income_transaction_id'] = '99'; },
+            'shared leg' => static function (array &$r): void {
+                $r['transfers'][] = self::row('transfers', ['id' => '2', 'expense_transaction_id' => '3',
+                    'income_transaction_id' => '4']);
+            },
+            'competing claim on the counterpart' => static function (array &$r): void {
+                $r['transactions'][] = self::row('transactions', ['id' => '5', 'type' => 'expense-transfer',
+                    'account_id' => '1', 'currency_code' => 'USD', 'currency_rate' => '1', 'amount' => '10.00',
+                    'paid_at' => '2026-01-03 00:00:00']);
+                $r['transfers'][] = self::row('transfers', ['id' => '2', 'expense_transaction_id' => '5',
+                    'income_transaction_id' => '4']);
+            },
+            'same account' => static function (array &$r): void { $r['transactions'][3]['account_id'] = '1'; },
+            'split leg' => static function (array &$r): void { $r['transactions'][2]['split_id'] = '5'; },
+            'deleted transfer' => static function (array &$r): void { $r['transfers'][0]['deleted_at'] = '2026-02-01 00:00:00'; },
+            'deleted leg' => static function (array &$r): void { $r['transactions'][3]['deleted_at'] = '2026-02-01 00:00:00'; },
+            'non-unit rate' => static function (array &$r): void { $r['transactions'][3]['currency_rate'] = '1.5'; },
+            'ambiguous amount' => static function (array &$r): void {
+                $r['transactions'][2]['amount'] = '10.00001';
+                $r['transactions'][3]['amount'] = '10.00001';
+            },
+            'zero amount' => static function (array &$r): void {
+                $r['transactions'][2]['amount'] = '0.00';
+                $r['transactions'][3]['amount'] = '0.00';
+            },
+            'counterpart on the cutoff day' => static function (array &$r): void {
+                $r['transactions'][3]['paid_at'] = '2026-12-02 00:00:00';
+            },
+            'counterpart date invalid' => static function (array &$r): void { $r['transactions'][3]['paid_at'] = '2026-02-30 00:00:00'; },
+            'counterpart account deleted' => static function (array &$r): void {
+                $r['accounts'][1]['deleted_at'] = '2026-02-01 00:00:00';
+            },
+            'counterpart account other currency' => static function (array &$r): void {
+                $r['accounts'][1]['currency_code'] = 'EUR';
+            },
+            // Each leg's own description rule must withhold the pair as a whole, never one side.
+            'income description unqualified' => static function (array &$r): void {
+                $r['transactions'][3]['description'] = ' padded';
+            },
+            'expense description unqualified' => static function (array &$r): void {
+                $r['transactions'][2]['description'] = "line\tbreak";
+            },
+        ];
+        foreach ($cases as $name => $mutate) {
+            $x = self::transferData();
+            $mutate($x['companies'][1]);
+            [$built] = $this->deriveTransactions($x);
+            $this->assertSame([], array_column($built['transfer_legs'] ?? [], 'id'), $name);
+            $this->assertSame(['1', '2'], array_column($built['movements'] ?? [], 'id'), $name . ' (no ordinary movement from a leg)');
+        }
+        // A fully qualified pair is still emitted in the same harness.
+        [$built] = $this->deriveTransactions(self::transferData());
+        $this->assertSame(['3', '4'], array_column($built['transfer_legs'], 'id'));
+    }
+
     public function testManyPaymentsKeepExactTotalAndBoundedEvidence(): void {
         $x = self::positive();
         $ids = [];
@@ -852,6 +1130,123 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertArrayHasKey('layout', self::records($r, 'accounts')[0]['fields']);
     }
 
+    /** Synthetic: accounts 1 and 2 (USD) joined by one explicit transfer of 10.00 between legs 3 (out) and 4 (in). */
+    private static function transferData(): array {
+        $x = self::masterData();
+        $rows = &$x['companies'][1];
+        $rows['accounts'][] = self::row('accounts', ['id' => '2', 'type' => 'cash', 'name' => 'Till',
+            'currency_code' => 'USD', 'opening_balance' => '0']);
+        $rows['transactions'][] = self::row('transactions', ['id' => '3', 'type' => 'expense-transfer',
+            'account_id' => '1', 'currency_code' => 'USD', 'currency_rate' => '1', 'amount' => '10.00',
+            'paid_at' => '2026-01-03 00:00:00']);
+        $rows['transactions'][] = self::row('transactions', ['id' => '4', 'type' => 'income-transfer',
+            'account_id' => '2', 'currency_code' => 'USD', 'currency_rate' => '1', 'amount' => '10.00',
+            'paid_at' => '2026-01-03 00:00:00']);
+        $rows['transfers'] = [self::row('transfers', ['id' => '1', 'expense_transaction_id' => '3',
+            'income_transaction_id' => '4'])];
+        return $x;
+    }
+
+    /** @return array<string,array<string,mixed>> accounts keyed by source id, by whole conversion and by pages */
+    private function accountsBothWays(array $x): array {
+        $ev = self::evidence();
+        $converter = new AkauntingDatabaseBundleConverter();
+        $whole = [];
+        foreach (self::records($converter->convert($x, 'synthetic-alpha', $ev), 'accounts') as $record) {
+            $whole[$record['id']] = $record;
+        }
+        $source = $x['companies'][1];
+        $lookup = static function (string $table, string $column, array $ids) use ($source): iterable {
+            $rows = array_values(array_filter($source[$table] ?? [], static fn(array $r): bool =>
+                in_array((string)$r[$column], $ids, true) && $r['company_id'] === '1'));
+            usort($rows, static fn(array $a, array $b): int =>
+                [(int)$a[$column], (int)$a['id']] <=> [(int)$b[$column], (int)$b['id']]);
+            yield from $rows;
+        };
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0,
+            'numericStorage' => $x['storage']];
+        $evidence = $ev[0];
+        unset($evidence['company']);
+        $paged = [];
+        foreach (array_chunk($source['accounts'], 1) as $part) {
+            foreach ($converter->convertPage(1, 'accounts', $part, $lookup, 'synthetic-alpha:1',
+                self::CUTOFF, $report, $evidence)['accounts'] ?? [] as $record) {
+                $paged[$record['id']] = json_decode(json_encode($record, JSON_THROW_ON_ERROR), true);
+            }
+        }
+        $this->assertSame($whole, $paged, 'direct and streaming account records must be identical');
+        return $whole;
+    }
+
+    public function testVerifiedTransferLegsAreCountedOncePerAccountWithTheirSign(): void {
+        $accounts = $this->accountsBothWays(self::transferData());
+        $out = $accounts['1'];
+        $in = $accounts['2'];
+        $this->assertSame('librefinance.neutral.account.v1', $out['fields']['layout']);
+        // 100.50 + 20.00 - 3.25 - 10.00 leg out
+        $this->assertSame(['opening_balance' => '10050', 'current_balance' => '10725'],
+            array_column($out['money'], 'minor', 'role'));
+        $this->assertSame(3, $out['fields']['evidence']['account']['transaction_count']);
+        $this->assertSame(1, $out['fields']['evidence']['account']['verified_transfer_leg_count']);
+        $this->assertSame(hash('sha256', json_encode(['1', '2', '3'], JSON_THROW_ON_ERROR)),
+            $out['fields']['evidence']['account']['transaction_ids_sha256']);
+        // The same transfer is an inflow of exactly 10.00 on the other account, never a second outflow.
+        $this->assertSame(['opening_balance' => '0', 'current_balance' => '1000'],
+            array_column($in['money'], 'minor', 'role'));
+        $this->assertSame(1, $in['fields']['evidence']['account']['verified_transfer_leg_count']);
+        // Accounts without legs keep the previous evidence shape.
+        $plain = $this->accountsBothWays(self::masterData())['1'];
+        $this->assertArrayNotHasKey('verified_transfer_leg_count', $plain['fields']['evidence']['account']);
+        $this->assertSame('opening_plus_ordinary_income_minus_expense', $plain['fields']['evidence']['account']['method']);
+    }
+
+    public function testUnprovenOrContradictoryTransferLegsKeepBothAccountsWithheld(): void {
+        $cases = [
+            'amount mismatch' => static function (array &$r): void { $r['transactions'][3]['amount'] = '10.01'; },
+            'non-unit rate' => static function (array &$r): void { $r['transactions'][2]['currency_rate'] = '1.5'; },
+            'unresolved counter leg' => static function (array &$r): void { $r['transfers'][0]['income_transaction_id'] = '99'; },
+            'shared leg' => static function (array &$r): void {
+                $r['transfers'][] = self::row('transfers', ['id' => '2', 'expense_transaction_id' => '3',
+                    'income_transaction_id' => '4']);
+            },
+            'same account' => static function (array &$r): void { $r['transactions'][3]['account_id'] = '1'; },
+            'split leg' => static function (array &$r): void { $r['transactions'][2]['split_id'] = '5'; },
+            'deleted transfer' => static function (array &$r): void { $r['transfers'][0]['deleted_at'] = '2026-02-01 00:00:00'; },
+            'ambiguous amount' => static function (array &$r): void {
+                $r['transactions'][2]['amount'] = '10.00001';
+                $r['transactions'][3]['amount'] = '10.00001';
+            },
+            'distinct currency' => static function (array &$r): void {
+                $r['accounts'][1]['currency_code'] = 'EUR';
+                $r['transactions'][3]['currency_code'] = 'EUR';
+            },
+        ];
+        foreach ($cases as $name => $mutate) {
+            $x = self::transferData();
+            $mutate($x['companies'][1]);
+            $accounts = $this->accountsBothWays($x);
+            $this->assertArrayNotHasKey('layout', $accounts['1']['fields'], $name);
+        }
+        // A typed transfer leg without any pairing row is never inferred from amount or type.
+        $x = self::transferData();
+        $x['companies'][1]['transfers'] = [];
+        $this->assertArrayNotHasKey('layout', $this->accountsBothWays($x)['1']['fields']);
+    }
+
+    public function testManyCompetingClaimantsNamingDifferentCounterpartsNeverQualifyTheLeg(): void {
+        // Synthetic negative control: many extra transfers claim leg 3, each naming a different (unresolved)
+        // counterpart. The leg stays shared, both accounts stay withheld, and direct/stream results are identical
+        // (accountsBothWays asserts the parity).
+        $x = self::transferData();
+        for ($i = 2; $i <= 60; $i++) {
+            $x['companies'][1]['transfers'][] = self::row('transfers', ['id' => (string)$i,
+                'expense_transaction_id' => '3', 'income_transaction_id' => (string)(100 + $i)]);
+        }
+        $accounts = $this->accountsBothWays($x);
+        $this->assertArrayNotHasKey('layout', $accounts['1']['fields']);
+        $this->assertArrayNotHasKey('layout', $accounts['2']['fields']);
+    }
+
     public function testDocumentsStayWithheldWithoutDeclaredEvidenceForTheirCompany(): void {
         foreach ([[], self::evidence(['company' => 2])] as $evidence) {
             $result = (new AkauntingDatabaseBundleConverter())->convert(self::positive(), 'synthetic-alpha', $evidence);
@@ -968,7 +1363,9 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             $x['companies'][1]['contacts'][0]['email'] = 'not-an-email';
             return $x;
         }, 'supplier_unproven', []];
-        foreach (["doc\t1", 'doc@1', "doc-1\n", 'a', str_repeat('A', 81)] as $number) {
+        // 'doc@1' and 'a' are present, valid originals: they now receive a derived native number (see
+        // testUnsupportedOriginalNumberGetsDerivedNativeNumber). Corrupt, control, blank and over-long stay refused.
+        foreach (["doc\t1", "doc-1\n", str_repeat('A', 81), "doc\x001", '   ', str_repeat('é', 41), null] as $number) {
             yield 'document number cannot be normalized ' . json_encode($number) => [static function (array $x) use ($number): array {
                 $x['companies'][1]['documents'][0]['document_number'] = $number;
                 return $x;
@@ -1106,6 +1503,130 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame('Line 1 ', self::records($result, 'bill_lines')[0]['fields']['observed']['name']);
     }
 
+    /**
+     * Indexed single-record pages over company 1, the streaming twin of convert().
+     *
+     * @return array<string,array<string,array<string,mixed>>>
+     */
+    private static function streamed(array $x): array {
+        $converter = new AkauntingDatabaseBundleConverter();
+        $source = $x['companies'][1];
+        $lookup = static function (string $table, string $column, array $ids) use ($source): iterable {
+            $rows = array_values(array_filter($source[$table] ?? [], static fn(array $r): bool =>
+                in_array((string)$r[$column], $ids, true) && $r['company_id'] === '1'));
+            usort($rows, static fn(array $a, array $b): int => [(int)$a[$column], (int)$a['id']] <=> [(int)$b[$column], (int)$b['id']]);
+            yield from $rows;
+        };
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => $x['storage']];
+        $evidence = self::evidence()[0];
+        unset($evidence['company']);
+        $pages = [];
+        foreach (DatabaseSchema::order() as $table) {
+            foreach (array_chunk($source[$table], 1) as $part) {
+                foreach ($converter->convertPage(1, $table, $part, $lookup, 'synthetic-alpha:1', self::CUTOFF,
+                    $report, $evidence) as $resource => $records) {
+                    foreach ($records as $record) {
+                        $pages[$resource][$record['id']] = json_decode(json_encode($record, JSON_THROW_ON_ERROR),
+                            true, 32, JSON_THROW_ON_ERROR);
+                    }
+                }
+            }
+        }
+        return $pages;
+    }
+
+    /** @return iterable<string,array{0:string,1:array<string,?string>,2:string,3:?string,4:?string}> */
+    public static function counterpartyCases(): iterable {
+        // [document kind, contact overrides, expected document reason or '' when qualified, contact kind, contact state]
+        yield 'active payee purchase' => ['bill', ['type' => 'employee'], '', 'payee', 'active'];
+        yield 'archived vendor purchase' => ['bill', ['enabled' => '0'], '', 'vendor', 'archived'];
+        yield 'archived payee purchase' => ['bill', ['type' => 'employee', 'enabled' => '0'], '', 'payee', 'archived'];
+        yield 'active vendor purchase unchanged' => ['bill', [], '', 'vendor', 'active'];
+        yield 'payee on a sale' => ['invoice', ['type' => 'employee'], 'customer_unproven', 'payee', 'active'];
+        yield 'archived customer on a sale' => ['invoice', ['enabled' => '0'], 'customer_unproven', 'customer', 'archived'];
+        yield 'deleted vendor' => ['bill', ['deleted_at' => '2026-02-01 00:00:00'], 'supplier_unproven', 'vendor', 'deleted'];
+        yield 'deleted payee' => ['bill', ['type' => 'employee', 'deleted_at' => '2026-02-01 00:00:00'], 'supplier_unproven', 'payee', 'deleted'];
+        yield 'unknown role' => ['bill', ['type' => 'supplier'], 'supplier_unproven', null, 'active'];
+    }
+
+    /**
+     * @param array<string,?string> $contact
+     */
+    #[DataProvider('counterpartyCases')]
+    public function testCounterpartyRoleAndLifecycleDecideTheDocumentAndDirectAndStreamingAgree(
+        string $kind, array $contact, string $reason, ?string $contactKind, string $contactState
+    ): void {
+        $x = self::positive($kind);
+        $x['companies'][1]['contacts'][0] = $contact + $x['companies'][1]['contacts'][0];
+        $resource = $kind . 's';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $doc = self::records($result, $resource)[0];
+        $row = self::records($result, 'contacts')[0];
+        // The original source type and lifecycle are always preserved as raw evidence.
+        $this->assertSame($x['companies'][1]['contacts'][0]['type'], $row['fields']['observed']['type']);
+        $this->assertSame($contactState, $row['state']);
+        if ($contactKind === null) {
+            $this->assertArrayNotHasKey('layout', $row['fields']);
+            $this->assertContains('contact_kind_unsupported', $row['fields']['qualification']['withheld']);
+        } elseif ($contactState === 'deleted') {
+            $this->assertArrayNotHasKey('layout', $row['fields']);
+        }
+        if ($reason === '') {
+            $this->assertSame($contactKind, $row['fields']['contact_kind']);
+            $this->assertSame('librefinance.neutral.bill.v1', $doc['fields']['layout']);
+            $this->assertContains(['workspaceId' => 'synthetic-alpha:1', 'resource' => 'contacts', 'id' => '1',
+                'role' => 'supplier', 'type' => 'reference'], $doc['references']);
+            // Amount and tax rules are untouched by the counterparty change.
+            $this->assertSame(['total' => '3000', 'subtotal' => '3000', 'tax' => '0', 'paid' => '1250'],
+                array_column($doc['money'], 'minor', 'role'));
+        } else {
+            $this->assertArrayNotHasKey('layout', $doc['fields']);
+            $this->assertContains($reason, $doc['fields']['qualification']['withheld']);
+        }
+        $pages = self::streamed($x);
+        foreach (['contacts', 'bills', 'invoices', 'bill_lines', 'invoice_lines'] as $name) {
+            $this->assertSame(array_column(self::records($result, $name), null, 'id'), $pages[$name] ?? [], $name);
+        }
+    }
+
+    public function testPayeeRecordPassesTheCoreLayoutValidatorOnlyWithTheCombinedCoreCandidate(): void {
+        // Version gate: needs the core layout that admits contact_kind=payee (and archived contacts).
+        $x = self::positive();
+        $x['companies'][1]['contacts'][0]['type'] = 'employee';
+        $x['companies'][1]['contacts'][0]['enabled'] = '0';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $entries = [];
+        $resources = [];
+        foreach (['contacts', 'bills'] as $resource) {
+            $record = self::records($result, $resource)[0];
+            $key = 'synthetic-alpha:1/' . $resource;
+            $resources[$key] = 'complete';
+            $entries[$key . '/1'] = ['workspaceId' => 'synthetic-alpha:1', 'resource' => $resource, 'id' => '1',
+                'version' => $record['version'], 'sha256' => hash('sha256', json_encode($record, JSON_THROW_ON_ERROR)),
+                'state' => $record['state'], 'record' => $record];
+        }
+        $qualified = (new \OCA\LibreFinance\Import\Interchange\NeutralRecordLayoutValidator())
+            ->qualify($entries, $resources, []);
+        foreach ($qualified['items'] as $item) {
+            if ($item['resource'] === 'contacts') {
+                $this->assertTrue($item['qualified'], json_encode($item['reasons'], JSON_THROW_ON_ERROR));
+            }
+        }
+    }
+
+    public function testContactOfAnotherCompanyNeverProvesTheCounterparty(): void {
+        $x = self::positive();
+        $x['companies'][1]['contacts'] = [];
+        $x['companies'][2] = array_fill_keys(DatabaseSchema::order(), []);
+        $x['companies'][2]['contacts'] = [self::row('contacts', ['id' => '1', 'company_id' => '2', 'name' => 'Acme', 'type' => 'employee'])];
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $bill = self::records($result, 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertContains('supplier_unproven', $bill['fields']['qualification']['withheld']);
+        $pages = self::streamed($x);
+        $this->assertSame(array_column(self::records($result, 'bills'), null, 'id'), $pages['bills']);
+    }
+
     public function testAmountAboveTheNativeMoneyBoundIsWithheldNotAborted(): void {
         $x = self::positive();
         $x['companies'][1]['documents'][0]['amount'] = '1000000000.0000';
@@ -1209,20 +1730,20 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame(self::derived('categories', 'synthetic-alpha:1', '2'), $cat['2']['fields']['code']);
         $this->assertSame('', $cat['2']['fields']['observed']['code']);
         $this->assertSame('empty', $cat['2']['fields']['evidence']['derived_identity']['source_value']);
-        // A present value is copied as-is when valid and withheld when malformed; it is never replaced.
+        // A present valid value is copied as-is. A present incompatible income/expense code gets a separate
+        // derived native key, while the original stays verbatim in the sealed observed fields.
         $this->assertSame('REAL-1', $cat['4']['fields']['code']);
         $this->assertArrayNotHasKey('derived_identity', $cat['4']['fields']['evidence']);
-        $this->assertArrayNotHasKey('layout', $cat['3']['fields']);
+        $this->assertSame(self::derived('categories', 'synthetic-alpha:1', '3'), $cat['3']['fields']['code']);
         $this->assertSame('bad code', $cat['3']['fields']['observed']['code']);
-        $this->assertContains('code_unqualified', $cat['3']['fields']['qualification']['withheld']);
-        $this->assertArrayNotHasKey('derived_identity', $cat['3']['fields']['evidence']);
+        $this->assertSame('incompatible_native_key', $cat['3']['fields']['evidence']['derived_identity']['source_value']);
         // A valid source code equal to a derived value is a collision: the missing-code row is quarantined.
         $this->assertSame(self::derived('categories', 'synthetic-alpha:1', '6'), $cat['5']['fields']['code']);
         $this->assertArrayNotHasKey('derived_identity', $cat['5']['fields']['evidence']);
         $this->assertArrayNotHasKey('layout', $cat['6']['fields']);
         $this->assertSame(['derived_code_collision'], $cat['6']['fields']['qualification']['withheld']);
         $this->assertNull($cat['6']['fields']['observed']['code']);
-        $this->assertEquals(['derivedIdentities' => ['categories' => 3, 'items' => 2],
+        $this->assertEquals(['derivedIdentities' => ['categories' => 4, 'items' => 2],
             'derivedIdentityCollisions' => ['categories' => 1, 'items' => 1]],
             array_intersect_key($result['report'], ['derivedIdentities' => 1, 'derivedIdentityCollisions' => 1]));
 
@@ -1288,12 +1809,109 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         foreach (['categories', 'items'] as $resource) {
             $this->assertSame(array_column(self::records($whole, $resource), null, 'id'), $pages[$resource], $resource);
         }
-        // One exact, single-value, company-scoped lookup per genuinely missing identity; none for real values.
-        $this->assertCount(6, $calls);
+        // One exact, single-value, company-scoped lookup per identity needing derivation (missing items and
+        // categories, plus the income/expense category whose present code is not a native key); none for valid values.
+        $this->assertCount(7, $calls);
         foreach ($calls as [$table, $column, $count]) {
             $this->assertSame(1, $count);
             $this->assertContains([$table, $column], [['categories', 'code'], ['items', 'sku']]);
         }
+    }
+
+    private static function incompatibleFixture(string $parentCode = 'bad code'): array {
+        $one = 'synthetic-alpha:1';
+        return self::extraction([
+            1 => ['categories' => [
+                self::row('categories', ['id' => '1', 'code' => 'bad code', 'name' => 'Space', 'type' => 'income']),
+                self::row('categories', ['id' => '2', 'code' => 'a.b!', 'name' => 'Punctuation', 'type' => 'expense']),
+                self::row('categories', ['id' => '3', 'code' => 'X', 'name' => 'Short', 'type' => 'income']),
+                self::row('categories', ['id' => '4', 'code' => 'VALID_4', 'name' => 'Valid', 'type' => 'income']),
+                self::row('categories', ['id' => '5', 'code' => 'AKC-NATIVE', 'name' => 'Native', 'type' => 'expense']),
+                // Archived (and deleted) rows still count as collision owners.
+                self::row('categories', ['id' => '6', 'code' => self::derived('categories', $one, '7'),
+                    'name' => 'Archived squatter', 'type' => 'income', 'enabled' => '0']),
+                self::row('categories', ['id' => '7', 'code' => 'bad code', 'name' => 'Collides', 'type' => 'income']),
+                self::row('categories', ['id' => '8', 'code' => 'bad code', 'name' => 'Other kind', 'type' => 'other']),
+                self::row('categories', ['id' => '9', 'code' => $parentCode, 'name' => 'Parent', 'type' => 'income']),
+                self::row('categories', ['id' => '10', 'code' => 'CHILD', 'name' => 'Child', 'type' => 'income', 'parent_id' => '9']),
+            ]],
+            // Another company holding company 1's derived value must not collide with it.
+            2 => ['categories' => [
+                self::row('categories', ['id' => '1', 'company_id' => '2', 'code' => self::derived('categories', $one, '1'),
+                    'name' => 'Foreign', 'type' => 'income']),
+                self::row('categories', ['id' => '2', 'company_id' => '2', 'code' => 'bad code', 'name' => 'Own', 'type' => 'income']),
+            ]],
+        ]);
+    }
+
+    public function testIncompatiblePresentCategoryCodeGetsSeparateDerivedKeyAndKeepsSourceValue(): void {
+        $result = (new AkauntingDatabaseBundleConverter())->convert(self::incompatibleFixture(), 'synthetic-alpha',
+            self::evidence());
+        $cat = array_column(self::records($result, 'categories'), null, 'id');
+        foreach (['1' => 'bad code', '2' => 'a.b!', '3' => 'X'] as $id => $original) {
+            $this->assertSame(self::derived('categories', 'synthetic-alpha:1', (string)$id), $cat[$id]['fields']['code'], (string)$id);
+            $this->assertSame($original, $cat[$id]['fields']['observed']['code'], (string)$id);
+            $this->assertSame('incompatible_native_key', $cat[$id]['fields']['evidence']['derived_identity']['source_value']);
+            $this->assertSame('code', $cat[$id]['fields']['evidence']['derived_identity']['field']);
+            $this->assertTrue($cat[$id]['fields']['evidence']['derived_identity']['collision_checked']);
+        }
+        // Valid and native-looking keys are unchanged and carry no provenance.
+        foreach (['4' => 'VALID_4', '5' => 'AKC-NATIVE'] as $id => $code) {
+            $this->assertSame($code, $cat[$id]['fields']['code']);
+            $this->assertArrayNotHasKey('derived_identity', $cat[$id]['fields']['evidence']);
+        }
+        // Collision with an archived source row: withheld, original untouched.
+        $this->assertArrayNotHasKey('layout', $cat['7']['fields']);
+        $this->assertSame(['derived_code_collision'], $cat['7']['fields']['qualification']['withheld']);
+        $this->assertSame('bad code', $cat['7']['fields']['observed']['code']);
+        // Unknown type is never classified as income/expense: it stays withheld with its code untouched.
+        $this->assertArrayNotHasKey('layout', $cat['8']['fields']);
+        $this->assertSame(['code_unqualified'], $cat['8']['fields']['qualification']['withheld']);
+        $this->assertSame('bad code', $cat['8']['fields']['observed']['code']);
+        // Cross-company isolation: company 2 holding company 1's derived value does not collide with company 1.
+        $other = array_column(self::records($result, 'categories', 'synthetic-alpha:2'), null, 'id');
+        $this->assertSame(self::derived('categories', 'synthetic-alpha:1', '1'), $other['1']['fields']['code']);
+        $this->assertSame(self::derived('categories', 'synthetic-alpha:2', '2'), $other['2']['fields']['code']);
+    }
+
+    public function testDerivedKeyForIncompatibleParentLeavesParentIdentityAndChildReferenceUnchanged(): void {
+        $with = fn(string $parentCode) => array_column(self::records((new AkauntingDatabaseBundleConverter())
+            ->convert(self::incompatibleFixture($parentCode), 'synthetic-alpha', self::evidence()), 'categories'), null, 'id');
+        $derived = $with('bad code');
+        $valid = $with('PARENT-9');
+        $this->assertSame('9', $derived['9']['id']);
+        $this->assertSame($valid['9']['id'], $derived['9']['id']);
+        $this->assertSame($valid['10']['references'], $derived['10']['references']);
+        $this->assertSame('9', $derived['10']['fields']['observed']['parent_id']);
+        $this->assertSame($valid['10']['fields']['code'], $derived['10']['fields']['code']);
+    }
+
+    public function testIncompatibleCategoryCodeDirectAndStreamedPagesAgree(): void {
+        $ev = self::evidence();
+        $x = self::incompatibleFixture();
+        $converter = new AkauntingDatabaseBundleConverter();
+        $whole = $converter->convert($x, 'synthetic-alpha', $ev);
+        $source = $x['companies'][1];
+        $lookup = static function (string $table, string $column, array $ids) use ($source): iterable {
+            $rows = array_values(array_filter($source[$table] ?? [], static fn(array $r): bool =>
+                in_array((string)$r[$column], $ids, true) && $r['company_id'] === '1'));
+            usort($rows, static fn(array $a, array $b): int => (int)$a['id'] <=> (int)$b['id']);
+            yield from $rows;
+        };
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => $x['storage']];
+        $evidence = $ev[0];
+        unset($evidence['company']);
+        $pages = [];
+        foreach (array_chunk($source['categories'], 3) as $part) {
+            foreach ($converter->convertPage(1, 'categories', $part, $lookup, 'synthetic-alpha:1', self::CUTOFF,
+                $report, $evidence) as $resource => $records) {
+                foreach ($records as $record) {
+                    $pages[$resource][$record['id']] = json_decode(json_encode($record, JSON_THROW_ON_ERROR),
+                        true, 32, JSON_THROW_ON_ERROR);
+                }
+            }
+        }
+        $this->assertSame(array_column(self::records($whole, 'categories'), null, 'id'), $pages['categories']);
     }
 
     public function testFailingCollisionLookupFailsThePageClosed(): void {
@@ -1306,5 +1924,227 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->expectException(DomainException::class);
         (new AkauntingDatabaseBundleConverter())->convertPage(1, 'categories', [$x['companies'][1]['categories'][0]],
             $lookup, 'synthetic-alpha:1', self::CUTOFF, $report, null);
+    }
+
+    private static function numbered(string $kind, string $number): array {
+        $x = self::positive($kind);
+        $x['companies'][1]['documents'][0]['document_number'] = $number;
+        return $x;
+    }
+
+    private static function derivedNumber(string $kind, string $label, string $id): string {
+        return 'AKD-' . strtoupper(substr(hash('sha256',
+            'librefinance-akaunting-derived-v1|' . $kind . 's|' . $label . '|' . $id), 0, 32));
+    }
+
+    public function testUnsupportedOriginalNumberGetsDerivedNativeNumberAndKeepsTheExactOriginal(): void {
+        foreach (['bill', 'invoice'] as $kind) {
+            foreach (['doc@1', 'a', ' x ', "INV\u{00A0}1", 'Nº 12', 'doc#1/2026'] as $original) {
+                $x = self::numbered($kind, $original);
+                $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+                $document = self::records($result, $kind . 's')[0];
+                $derived = self::derivedNumber($kind, 'synthetic-alpha:1', '1');
+                $why = $kind . ' ' . json_encode($original);
+                $this->assertSame('librefinance.neutral.' . $kind . '.v1', $document['fields']['layout'] ?? null, $why);
+                $this->assertSame($derived, $document['fields']['number'], $why);
+                $this->assertMatchesRegularExpression('~^[A-Z0-9_./: -]{2,80}$~D', $document['fields']['number']);
+                $this->assertSame($original, $document['fields']['source_number'], $why);
+                $this->assertSame($original, $document['fields']['observed']['document_number'], $why);
+                $this->assertSame(['field' => 'document_number', 'source_value' => 'present_unsupported',
+                    'method' => 'sha256_workspace_resource_row_id', 'workspace' => 'synthetic-alpha:1', 'row_id' => '1',
+                    'collision_checked' => true, 'native_field' => 'number', 'original_field' => 'source_number'],
+                    $document['fields']['evidence']['derived_identity'], $why);
+                $this->assertSame(2, $result['report']['qualified'][$kind . '_lines'], $why);
+                $this->assertSame(1, $result['report']['derivedIdentities'][$kind . 's'] ?? null, $why);
+                $other = $kind === 'bill' ? 'invoices' : 'bills';
+                $this->assertArrayNotHasKey($other, $result['report']['derivedIdentities'], $why);
+                // Status, paid amount and totals are unchanged by the identifier derivation.
+                $this->assertSame('3000', array_column($document['money'], 'minor', 'role')['total']);
+                $this->assertSame('1250', array_column($document['money'], 'minor', 'role')['paid']);
+                $this->assertSame('partial', $document['fields']['status']);
+                // Repeated extraction is byte-identical.
+                $again = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+                $this->assertSame($result['chunks'], $again['chunks'], $why);
+            }
+            // Another instance derives a different, equally stable number from the same row.
+            $beta = (new AkauntingDatabaseBundleConverter())->convert(self::numbered($kind, 'doc@1'), 'synthetic-beta',
+                self::evidence());
+            $this->assertSame(self::derivedNumber($kind, 'synthetic-beta:1', '1'),
+                self::records($beta, $kind . 's', 'synthetic-beta:1')[0]['fields']['number']);
+        }
+    }
+
+    public function testCorruptOriginalNumberIsRefusedWithoutDerivation(): void {
+        $result = (new AkauntingDatabaseBundleConverter())->convert(self::numbered('bill', "\xFF\xFEdoc"),
+            'synthetic-alpha', self::evidence());
+        $bill = self::records($result, 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertSame('number_unqualified', $bill['fields']['qualification']['withheld'][0]);
+        $this->assertArrayNotHasKey('document_number', $bill['fields']['observed']);
+        $this->assertStringStartsWith('omitted_length_', $bill['fields']['absent']['document_number']);
+        $this->assertArrayNotHasKey('bills', $result['report']['derivedIdentities'] ?? []);
+    }
+
+    public function testNativeCompatibleNumbersAreNeverRewrittenAndEqualOriginalIsNotRepeated(): void {
+        foreach (['bill', 'invoice'] as $kind) {
+            $same = self::records((new AkauntingDatabaseBundleConverter())->convert(self::positive($kind),
+                'synthetic-alpha', self::evidence()), $kind . 's')[0];
+            $this->assertSame('DOC-1', $same['fields']['number']);
+            $this->assertArrayNotHasKey('source_number', $same['fields']);
+            $this->assertArrayNotHasKey('derived_identity', $same['fields']['evidence']);
+            $folded = self::records((new AkauntingDatabaseBundleConverter())->convert(self::numbered($kind, ' doc-1 '),
+                'synthetic-alpha', self::evidence()), $kind . 's')[0];
+            $this->assertSame('DOC-1', $folded['fields']['number']);
+            $this->assertSame(' doc-1 ', $folded['fields']['source_number']);
+            $this->assertArrayNotHasKey('derived_identity', $folded['fields']['evidence']);
+        }
+    }
+
+    public function testNativeCompatibleNumberWhoseExactOriginalExceeds80BytesIsRefusedNotSilentlyDropped(): void {
+        foreach (['bill', 'invoice'] as $kind) {
+            $original = ' ' . str_repeat('a', 80);
+            $result = (new AkauntingDatabaseBundleConverter())->convert(self::numbered($kind, $original),
+                'synthetic-alpha', self::evidence());
+            $document = self::records($result, $kind . 's')[0];
+            $this->assertArrayNotHasKey('layout', $document['fields'], $kind);
+            $this->assertContains('number_original_unrepresentable', $document['fields']['qualification']['withheld'], $kind);
+            $this->assertSame($original, $document['fields']['observed']['document_number'], $kind);
+            // Negative control: the same number within 80 bytes still qualifies and keeps its exact original.
+            $ok = self::records((new AkauntingDatabaseBundleConverter())->convert(
+                self::numbered($kind, ' ' . str_repeat('a', 79)), 'synthetic-alpha', self::evidence()), $kind . 's')[0];
+            $this->assertSame(str_repeat('A', 79), $ok['fields']['number'], $kind);
+            $this->assertSame(' ' . str_repeat('a', 79), $ok['fields']['source_number'], $kind);
+        }
+    }
+
+    public function testDerivedNumberCollidingWithARealNativeNumberWithholdsInsteadOfOverriding(): void {
+        $derived = self::derivedNumber('bill', 'synthetic-alpha:1', '1');
+        $x = self::numbered('bill', 'doc@1');
+        // Any document of the company, any type or state, with outer spaces and lower case, is the same native number.
+        $x['companies'][1]['documents'][] = self::row('documents', ['id' => '2', 'type' => 'estimate',
+            'document_number' => '  ' . strtolower($derived) . ' ', 'deleted_at' => '2026-01-01 00:00:00']);
+        // Another source company holding the very value never collides.
+        $x['companies'][2]['documents'] = [self::row('documents', ['id' => '1', 'company_id' => '2',
+            'type' => 'bill', 'document_number' => $derived])];
+        $result = (new AkauntingDatabaseBundleConverter())->convert(self::extraction($x['companies']) + [], 'synthetic-alpha',
+            self::evidence());
+        $bill = self::records($result, 'bills')[0];
+        $this->assertArrayNotHasKey('layout', $bill['fields']);
+        $this->assertSame(['derived_number_collision'], $bill['fields']['qualification']['withheld']);
+        $this->assertSame('doc@1', $bill['fields']['observed']['document_number']);
+        $this->assertSame(1, $result['report']['derivedIdentityCollisions']['bills']);
+        $this->assertArrayNotHasKey('bills', $result['report']['derivedIdentities'] ?? []);
+        $this->assertSame('DOC-1', self::records(
+            (new AkauntingDatabaseBundleConverter())->convert(self::positive(), 'synthetic-alpha', self::evidence()),
+            'bills')[0]['fields']['number']);
+    }
+
+    public static function derivedNumberPageCases(): iterable {
+        foreach (['bill', 'invoice'] as $kind) {
+            foreach (['plain', 'collision', 'omitted', 'other_company'] as $case) {
+                yield $kind . ' ' . $case => [$kind, $case];
+            }
+        }
+    }
+
+    #[DataProvider('derivedNumberPageCases')]
+    public function testDerivedNumberDirectAndIndexedPagesAgreeWithBoundedNormalizedLookups(string $kind, string $case): void {
+        $x = self::numbered($kind, 'doc@1');
+        $derived = self::derivedNumber($kind, 'synthetic-alpha:1', '1');
+        if ($case === 'collision') {
+            $x['companies'][1]['documents'][] = self::row('documents', ['id' => '2', 'type' => 'estimate',
+                'document_number' => ' ' . strtolower($derived) . '  ']);
+        } elseif ($case === 'omitted') {
+            $x['companies'][1]['documents'][] = self::row('documents', ['id' => '2', 'type' => 'estimate',
+                'document_number' => "\0lfa-omitted:5000:" . str_repeat('a', 64)]);
+        }
+        $companies = $x['companies'];
+        if ($case === 'other_company') {
+            $companies[2]['documents'] = [self::row('documents', ['id' => '1', 'company_id' => '2', 'type' => 'bill',
+                'document_number' => $derived])];
+        }
+        $x = self::extraction($companies) + [];
+        $converter = new AkauntingDatabaseBundleConverter();
+        $whole = $converter->convert($x, 'synthetic-alpha', self::evidence());
+        $source = $x['companies'][1];
+        $calls = [];
+        $lookup = static function (string $table, string $column, array $ids) use ($source, &$calls): iterable {
+            $calls[] = [$table, $column, $ids];
+            $rows = array_values(array_filter($source[$table] ?? [], static function (array $r) use ($table, $column, $ids): bool {
+                if ($r['company_id'] !== '1') {
+                    return false;
+                }
+                if ($table === 'documents' && $column === 'document_number') {
+                    $v = (string)$r[$column];
+                    return str_starts_with($v, "\0lfa-omitted:") || in_array(strtoupper(trim($v, ' ')), $ids, true);
+                }
+                return in_array((string)$r[$column], $ids, true);
+            }));
+            usort($rows, static fn(array $a, array $b): int =>
+                [(int)$a[$column], (int)$a['id']] <=> [(int)$b[$column], (int)$b['id']]);
+            yield from $rows;
+        };
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0,
+            'numericStorage' => $x['storage']];
+        $evidence = self::evidence()[0];
+        unset($evidence['company']);
+        $pages = [];
+        foreach (DatabaseSchema::order() as $table) {
+            foreach (array_chunk($source[$table], 1) as $part) {
+                foreach ($converter->convertPage(1, $table, $part, $lookup, 'synthetic-alpha:1', self::CUTOFF,
+                    $report, $evidence) as $resource => $records) {
+                    foreach ($records as $record) {
+                        $pages[$resource][$record['id']] = json_decode(json_encode($record, JSON_THROW_ON_ERROR),
+                            true, 32, JSON_THROW_ON_ERROR);
+                    }
+                }
+            }
+        }
+        foreach ($converter->resources() as $resource) {
+            $this->assertSame(array_column(self::records($whole, $resource), null, 'id'), $pages[$resource] ?? [],
+                $resource);
+        }
+        $bill = self::records($whole, $kind . 's')[0];
+        if (in_array($case, ['collision', 'omitted'], true)) {
+            $this->assertSame(['derived_number_collision'], $bill['fields']['qualification']['withheld']);
+        } else {
+            $this->assertSame($derived, $bill['fields']['number']);
+            $this->assertSame('doc@1', $bill['fields']['source_number']);
+        }
+        $seen = array_values(array_filter($calls, static fn(array $c): bool => $c[0] === 'documents'));
+        $this->assertNotSame([], $seen);
+        $byNumber = 0;
+        foreach ($seen as [$table, $column, $ids]) {
+            // Both lookup forms are legitimate: the pre-existing primary-key lookup and the derived-number lookup.
+            $this->assertContains($column, ['id', 'document_number']);
+            $this->assertLessThanOrEqual(DatabaseSchema::PAGE, count($ids));
+            foreach ($ids as $id) {
+                if ($column === 'document_number') {
+                    $this->assertMatchesRegularExpression('/^AKD-[A-F0-9]{32}$/D', $id);
+                } else {
+                    $this->assertMatchesRegularExpression('/^[1-9][0-9]{0,19}$/D', $id);
+                }
+            }
+            $byNumber += $column === 'document_number' ? 1 : 0;
+        }
+        // Negative control: the derived-number proof must actually have queried by number.
+        $this->assertGreaterThan(0, $byNumber);
+    }
+
+    public function testFailingDocumentNumberLookupFailsThePageClosed(): void {
+        $x = self::numbered('bill', 'doc@1');
+        $lookup = static function (string $table, string $column, array $ids): iterable {
+            if ($table === 'documents' && $column === 'document_number') {
+                throw new DomainException('database_invalid_related_scope');
+            }
+            return [];
+        };
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0,
+            'numericStorage' => $x['storage']];
+        $evidence = self::evidence()[0];
+        unset($evidence['company']);
+        $this->expectException(DomainException::class);
+        (new AkauntingDatabaseBundleConverter())->convertPage(1, 'documents', [$x['companies'][1]['documents'][0]],
+            $lookup, 'synthetic-alpha:1', self::CUTOFF, $report, $evidence);
     }
 }

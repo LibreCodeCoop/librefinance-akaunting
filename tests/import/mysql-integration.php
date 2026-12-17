@@ -114,7 +114,9 @@ $config = ['host' => FIXTURE_HOST, 'port' => FIXTURE_PORT, 'database' => FIXTURE
 $root = null;
 $settings = null;
 $nativeExecuted = false;
+$projectionExecuted = false;
 $stagedExecuted = false;
+$partyExecuted = false;
 
 $records = static function (array $result, string $resource, string $workspace): array {
     $out = [];
@@ -1249,6 +1251,10 @@ try {
         $check('native review maps exactly the one proven bill and its three lines; the USD, foreign-contact and taxed bills stay withheld',
             ($billRow['verified'] ?? null) === 5 && ($billRow['mapped'] ?? null) === 1 && ($billRow['withheld'] ?? null) === 4
             && ($lineRow['verified'] ?? null) === 6 && ($lineRow['mapped'] ?? null) === 3 && ($lineRow['withheld'] ?? null) === 3);
+        if (($billRow['mapped'] ?? null) !== 1 || ($lineRow['mapped'] ?? null) !== 3) {
+            fwrite(STDOUT, 'SYNTHETIC_BILL_REVIEW ' . json_encode(['bills' => $billRow, 'lines' => $lineRow,
+                'diagnostics' => array_values(array_filter($review['diagnostics'] ?? [], static fn(array $d): bool => in_array($d['resource'] ?? '', ['bills', 'bill_lines'], true)))], JSON_THROW_ON_ERROR) . PHP_EOL);
+        }
         $mappingHash = (string)($review['mappingHash'] ?? '');
         $batchCount = count($review['batches'] ?? []);
         $check('review offers deterministic batches and a mapping hash', $mappingHash !== '' && $batchCount >= 1);
@@ -1463,13 +1469,17 @@ try {
                 $stagedCreated === $created && $stagedCreated >= 5 && $replayOk
                 && $reviewed['contacts'] === ['verified' => 2, 'mapped' => 1, 'withheld' => 1]
                 && $reviewed['bills'] === ['verified' => 5, 'mapped' => 1, 'withheld' => 4]);
+            if (($reviewed['bills']['mapped'] ?? null) !== 1) {
+                fwrite(STDOUT, 'SYNTHETIC_STAGED_REVIEW ' . json_encode($reviewed, JSON_THROW_ON_ERROR) . PHP_EOL);
+            }
             [$status, $docs] = $core('GET', $stageBase . '/invoices?kind=bill', null, $admin);
             $bills = $docs['invoices'] ?? [];
             $bill = $bills[0] ?? [];
             [$detailCode, $detail] = $core('GET', $stageBase . '/invoices/' . (int)($bill['id'] ?? 0), null, $admin);
             $check('actual MySQL staged bill preserves independently expected total, historical paid and remaining amount',
                 $status === 200 && count($bills) === 1 && ($bill['number'] ?? null) === 'NB 30'
-                && $detailCode === 200 && (int)($detail['invoice']['total_minor'] ?? -1) === 2350
+                && $detailCode === 200 && ($detail['sourceEvidence']['number'] ?? null) === ' Nb 30 '
+                && (int)($detail['invoice']['total_minor'] ?? -1) === 2350
                 && (int)($detail['invoice']['subtotal_minor'] ?? -1) === 2500
                 && (int)($detail['invoice']['withheld_minor'] ?? -1) === 150
                 && (int)($detail['invoice']['historical_paid_minor'] ?? -1) === 1250
@@ -1555,6 +1565,626 @@ try {
     $check('source unchanged by the native mapping workflow', $fingerprint() === $beforeHttp);
     $nativeExecuted = count($failed) === $failedBeforeNative;
 
+    // ---- Derived movements and transfer legs: producer -> core retained capture -> apply -> exact replay ----------
+    // Small synthetic company-1 additions (ids 801+) seeded after the earlier native fixtures are gone and removed
+    // again. The producer expectations are hard-coded from the seed, not read back from the code under test.
+    $failedBeforeProjection = count($failed);
+    $projectionExecuted = false;
+    $beforeProjection = $fingerprint();
+    $projRun = [];
+    $projSpaceId = 0;
+    $projInvoke = static function (int $space, string $action, array $options = []) use ($adminUser): array {
+        $args = [PHP_BINARY, dirname(__DIR__, 4) . '/occ', 'librefinance:akaunting:stage',
+            $action, $adminUser, (string)$space, '--no-interaction', '--no-ansi'];
+        foreach ($options as $key => $value) {
+            $args[] = $value === true ? $key : $key . '=' . $value;
+        }
+        $process = new \Symfony\Component\Process\Process($args, null, [
+            'LF_AKAUNTING_SOURCE_ROOT_PASSWORD' => false, 'LF_AKAUNTING_SOURCE_READER_PASSWORD' => false,
+            'LF_TEST_ADMIN_PASSWORD' => false, 'LF_TEST_USER_PASS' => false]);
+        $process->setTimeout(90);
+        $code = $process->run();
+        return [$code, json_decode($process->getOutput(), true, 32, JSON_THROW_ON_ERROR), $process->getOutput()];
+    };
+    $projHistory = static function (int $space, string $capture, string $resource) use ($adminUser): array {
+        $process = new \Symfony\Component\Process\Process([PHP_BINARY, dirname(__DIR__, 4) . '/occ',
+            'librefinance:migration:history', 'read', $adminUser, (string)$space, '--capture=' . $capture,
+            '--resource=' . $resource, '--limit=100', '--no-interaction', '--no-ansi'], null, [
+            'LF_AKAUNTING_SOURCE_ROOT_PASSWORD' => false, 'LF_AKAUNTING_SOURCE_READER_PASSWORD' => false,
+            'LF_TEST_ADMIN_PASSWORD' => false, 'LF_TEST_USER_PASS' => false]);
+        $process->setTimeout(90);
+        if ($process->run() !== 0) throw new RuntimeException('core_history_read_failed');
+        $page = json_decode($process->getOutput(), true, 32, JSON_THROW_ON_ERROR);
+        if ($page['nextAfter'] !== null || $page['applyAuthorized'] !== false) {
+            throw new RuntimeException('invalid_core_history_page');
+        }
+        return array_column(array_column($page['records'], 'record'), null, 'id');
+    };
+    try {
+        $projectionStamp = ['created_at' => '2026-01-01 00:00:00', 'updated_at' => '2026-01-02 00:00:00'];
+        foreach ([['801', 'bank', 'Synthetic Projection Bank', '50.00'], ['802', 'cash', 'Synthetic Projection Till', '0'],
+            ['803', 'bank', 'Synthetic Partial Bank', '1.00'], ['804', 'cash', 'Synthetic Partial Till', '0']]
+            as [$accountId, $kind, $name, $opening]) {
+            $seed('accounts', ['id' => $accountId, 'company_id' => '1', 'type' => $kind, 'name' => $name,
+                'currency_code' => 'BRL', 'opening_balance' => $opening, 'enabled' => '1'] + $projectionStamp);
+        }
+        $projectionTx = static fn(string $id, string $type, string $account, string $amount, ?string $text): array => [
+            'id' => $id, 'company_id' => '1', 'type' => $type, 'number' => 'PRJ-' . $id,
+            'paid_at' => '2026-03-02 00:00:00', 'amount' => $amount, 'currency_code' => 'BRL', 'currency_rate' => '1',
+            'account_id' => $account, 'description' => $text, 'parent_id' => '0', 'reconciled' => '0'] + $projectionStamp;
+        foreach ([
+            // 801: ordinary movement. 802/803: one complete unique transfer of 10.00 (803 has no source description).
+            ['801', 'income', '801', '20.00', 'Synthetic ordinary receipt'],
+            ['802', 'expense-transfer', '801', '10.00', 'Synthetic transfer out'],
+            ['803', 'income-transfer', '802', '10.00', null],
+            // 804/805: amounts disagree (partial). 806/807 and 808/807: leg 807 is claimed twice (ambiguous).
+            ['804', 'expense-transfer', '803', '5.00', 'Synthetic partial out'],
+            ['805', 'income-transfer', '804', '5.01', 'Synthetic partial in'],
+            ['806', 'expense-transfer', '803', '3.00', 'Synthetic ambiguous out one'],
+            ['807', 'income-transfer', '804', '3.00', 'Synthetic ambiguous in'],
+            ['808', 'expense-transfer', '803', '3.00', 'Synthetic ambiguous out two'],
+        ] as [$txId, $txType, $txAccount, $txAmount, $txText]) {
+            $seed('transactions', $projectionTx($txId, $txType, $txAccount, $txAmount, $txText));
+        }
+        foreach ([['801', '802', '803'], ['802', '804', '805'], ['803', '806', '807'], ['804', '808', '807']]
+            as [$trId, $trOut, $trIn]) {
+            $seed('transfers', ['id' => $trId, 'company_id' => '1', 'expense_transaction_id' => $trOut,
+                'income_transaction_id' => $trIn] + $projectionStamp);
+        }
+        $projFingerprint = $fingerprint();
+        $produced = $legStream();
+        $legs = $produced['transfer_legs'] ?? [];
+        $movements = $produced['movements'] ?? [];
+        $check('producer projects exactly the complete unique transfer as two legs, and nothing for partial or ambiguous ones',
+            isset($legs['802'], $legs['803'])
+            && array_intersect(array_keys($legs), ['801', '804', '805', '806', '807', '808']) === []
+            && ($legs['802']['fields']['layout'] ?? null) === 'librefinance.neutral.transfer_leg.v1'
+            && ($legs['802']['fields']['origin_id'] ?? null) === $legs['802']['id']
+            && ($legs['803']['fields']['origin_id'] ?? null) === $legs['803']['id']
+            && ($legs['802']['fields']['direction'] ?? null) === 'out' && ($legs['803']['fields']['direction'] ?? null) === 'in'
+            && ($legs['802']['fields']['date'] ?? null) === '2026-03-02'
+            && ($legs['802']['fields']['description'] ?? null) === 'Synthetic transfer out'
+            && ($legs['803']['fields']['description'] ?? null) === 'Transfer AKA-TR-801'
+            && ($legs['803']['fields']['evidence']['description_source'] ?? null) === 'derived_from_transfer_id'
+            && ($legs['802']['money'][0]['minor'] ?? null) === '1000' && ($legs['803']['money'][0]['minor'] ?? null) === '1000'
+            && ($legs['802']['references'][1]['resource'] ?? null) === 'transfer_legs'
+            && ($legs['802']['references'][1]['id'] ?? null) === '803'
+            && ($legs['803']['references'][1]['id'] ?? null) === '802'
+            && ($legs['802']['references'][0]['id'] ?? null) === '801' && ($legs['803']['references'][0]['id'] ?? null) === '802');
+        $check('the ordinary movement is separate: no transfer leg is also an ordinary movement',
+            isset($movements['801']) && ($movements['801']['fields']['origin_id'] ?? null) === $movements['801']['id']
+            && ($movements['801']['fields']['direction'] ?? null) === 'in'
+            && array_intersect(array_keys($movements), ['802', '803', '804', '805', '806', '807', '808']) === []
+            && count(array_intersect_key($movements, $legs)) === 0);
+        [$status, $projSpace] = $core('POST', '/spaces', ['name' => 'Synthetic projection import',
+            'kind' => 'organization', 'currency' => 'BRL'], $admin);
+        if ($status !== 201 || !isset($projSpace['id'])) throw new RuntimeException('synthetic_projection_destination_failed');
+        $projSpaceId = (int)$projSpace['id'];
+        $projBase = '/spaces/' . $projSpaceId;
+        [$code, $reply, $raw] = $projInvoke($projSpaceId, 'capture', ['--company' => '1', '--revision' => $nativeRevision]);
+        $projRun = $reply['captures'][1] ?? [];
+        if ($code !== 0 || ($projRun['state'] ?? null) !== 'verifying' || !isset($projRun['id'])) {
+            $failed[] = 'projection capture failed: ' . ($reply['error'] ?? 'invalid_state');
+            throw new RuntimeException('projection_capture_failed');
+        }
+        $projCap = ['--capture' => $projRun['id']];
+        $rawTransactions = (int)$root->query('SELECT COUNT(*) FROM `' . FIXTURE_PREFIX . 'transactions` WHERE `company_id`=1')->fetchColumn();
+        $derivedResources = ['movements', 'transfer_legs', 'historical_payments'];
+        // Additive historical document payments of any pre-existing synthetic paid document, distinct from settlements.
+        $projHistorical = (int)($projRun['counts']['historical_payments'] ?? 0);
+        $stagedRaw = array_sum(array_diff_key($projRun['counts'] ?? [], array_flip($derivedResources)));
+        $check('staged counts keep raw source rows and derived rows distinct and reconcile to the row total',
+            !$leaks($raw) && ($projRun['counts']['settlements'] ?? null) === $rawTransactions
+            && ($projRun['counts']['transfer_legs'] ?? null) === count($legs)
+            && ($projRun['counts']['movements'] ?? null) === count($movements)
+            && $projRun['rowCount'] === $stagedRaw + count($legs) + count($movements) + $projHistorical
+            && $reply['applyAuthorized'] === false);
+        for ($step = 0; $projRun['state'] === 'verifying'; ++$step) {
+            [$code, $next] = $projInvoke($projSpaceId, 'verify', $projCap);
+            if ($code !== 0 || $step > $projRun['rowCount'] || ($next['verifiedThrough'] ?? -1) <= $projRun['verifiedThrough']) {
+                throw new RuntimeException('projection_verification_failed');
+            }
+            $projRun = $next;
+        }
+        [$code, $projEvidence] = $projInvoke($projSpaceId, 'evidence', $projCap);
+        $check('projection capture verifies across pages (including reciprocal leg references) and seals',
+            $projRun['state'] === 'sealed' && $code === 0 && $projEvidence['applyAuthorized'] === false);
+        [$code, $reply] = $projInvoke($projSpaceId, 'bind', $projCap + ['--evidence' => $projEvidence['evidenceDigest'], '--confirmed' => true]);
+        if ($code !== 0) throw new RuntimeException('projection_binding_failed');
+        [$code, $retained] = $projInvoke($projSpaceId, 'retain', $projCap + ['--chain' => $projRun['chainSha256'], '--confirmed' => true]);
+        if ($code !== 0 || ($retained['state'] ?? null) !== 'retained') throw new RuntimeException('projection_retention_failed');
+        $projRun = $retained;
+        $retainedLegs = $projHistory($projSpaceId, $projRun['id'], 'transfer_legs');
+        $retainedMovements = $projHistory($projSpaceId, $projRun['id'], 'movements');
+        $check('retained capture holds both legs with their reciprocal references and the movement, unchanged from the producer',
+            array_keys($retainedLegs) === array_keys($legs) && array_keys($retainedMovements) === array_keys($movements)
+            && ($retainedLegs['802']['fields']['direction'] ?? null) === 'out'
+            && ($retainedLegs['803']['fields']['direction'] ?? null) === 'in'
+            && ($retainedLegs['802']['references'][1]['id'] ?? null) === '803'
+            && ($retainedLegs['803']['references'][1]['id'] ?? null) === '802'
+            && ($retainedLegs['802']['money'][0]['minor'] ?? null) === '1000');
+        $projCreated = [];
+        $projReplayOk = true;
+        $projReviewed = [];
+        foreach (['accounts', 'movements', 'transfer_legs'] as $resource) {
+            $after = 0;
+            $projReviewed[$resource] = ['verified' => 0, 'mapped' => 0, 'withheld' => 0];
+            $projCreated[$resource] = 0;
+            do {
+                if ($resource === 'accounts') {
+                    $pageOptions = $projCap + ['--resource' => $resource, '--after' => (string)$after];
+                    [$code, $page] = $projInvoke($projSpaceId, 'review', $pageOptions);
+                    if ($code !== 0) {
+                        $failed[] = 'projection review ' . $resource . ': ' . ($page['error'] ?? 'unknown');
+                        throw new RuntimeException('projection_review_failed');
+                    }
+                    foreach (array_keys($projReviewed[$resource]) as $key) $projReviewed[$resource][$key] += $page[$key];
+                    foreach ($page['diagnostics'] ?? [] as $d) {
+                        if (isset($d['detail'])) fwrite(STDOUT, 'PROJECTION_DIAGNOSTIC ' . $resource . ' ' . $d['detail'] . PHP_EOL);
+                    }
+                    if ($page['mapped'] > 0) {
+                        $mapOptions = $pageOptions + ['--mapping' => $page['mappingHash']];
+                        [$code, $plan] = $projInvoke($projSpaceId, 'plan', $mapOptions);
+                        if ($code !== 0 || ($plan['plan']['ready'] ?? false) !== true) {
+                            $failed[] = 'projection plan blocked for ' . $resource;
+                            throw new RuntimeException('projection_plan_failed');
+                        }
+                        $applyOptions = $mapOptions + ['--plan' => $plan['plan']['planHash'], '--confirmed' => true];
+                        [$code, $result] = $projInvoke($projSpaceId, 'apply', $applyOptions);
+                        if ($code !== 0 || ($result['complete'] ?? false) !== true) {
+                            $failed[] = 'projection apply ' . $resource . ': ' . ($result['error'] ?? 'incomplete');
+                            throw new RuntimeException('projection_apply_failed');
+                        }
+                        $projCreated[$resource] += $result['created'];
+                        [$code, $repeat] = $projInvoke($projSpaceId, 'apply', $applyOptions);
+                        $projReplayOk = $projReplayOk && $code === 0 && $repeat['created'] === 0 && $repeat['complete'] === true;
+                    }
+                } else {
+                    $fxBase = $projBase . '/staged-captures/' . rawurlencode($projRun['id']);
+                    $query = ['resource' => $resource, 'after' => $after];
+                    [$status, $page] = $core('GET', $fxBase . '/effects-review?' . http_build_query($query), null, $admin);
+                    if ($status !== 200) {
+                        $failed[] = 'projection effects review ' . $resource . ': ' . ($page['error'] ?? 'unknown');
+                        throw new RuntimeException('projection_effects_review_failed');
+                    }
+                    foreach (array_keys($projReviewed[$resource]) as $key) $projReviewed[$resource][$key] += $page[$key];
+                    foreach ($page['diagnostics'] ?? [] as $d) {
+                        if (isset($d['detail'])) fwrite(STDOUT, 'PROJECTION_DIAGNOSTIC ' . $resource . ' ' . $d['detail'] . PHP_EOL);
+                    }
+                    if ($page['mapped'] > 0) {
+                        $input = $query + ['mappingHash' => $page['mappingHash']];
+                        [$status, $plan] = $core('POST', $fxBase . '/effects-plan', $input, $admin);
+                        if ($status !== 200 || ($plan['plan']['ready'] ?? false) !== true) {
+                            $failed[] = 'projection effects plan ' . $resource . ': ' . ($plan['error'] ?? 'not_ready');
+                            throw new RuntimeException('projection_effects_plan_failed');
+                        }
+                        $confirmed = $input + ['effectsHash' => $plan['plan']['effectsHash'], 'confirmed' => true];
+                        [$status, $result] = $core('POST', $fxBase . '/effects-apply', $confirmed, $admin);
+                        $kind = $resource === 'movements' ? 'movements' : 'transfers';
+                        if ($status !== 200 || ($result['complete'] ?? false) !== true) {
+                            $failed[] = 'projection effects apply ' . $resource . ': ' . ($result['error'] ?? 'incomplete');
+                            throw new RuntimeException('projection_effects_apply_failed');
+                        }
+                        $projCreated[$resource] += $result['result'][$kind]['created'];
+                        [$status, $repeat] = $core('POST', $fxBase . '/effects-apply', $confirmed, $admin);
+                        $projReplayOk = $projReplayOk && $status === 200 && $repeat['result'][$kind]['created'] === 0
+                            && $repeat['complete'] === true;
+                    }
+                }
+                if ($page['nextAfter'] !== null && $page['nextAfter'] <= $after) throw new RuntimeException('projection_cursor_failed');
+                $after = $page['nextAfter'];
+            } while ($after !== null);
+        }
+        $check('every projected movement and both transfer legs reach the native plan; exact replay writes nothing more; synthetic counters='
+            . json_encode(['replayOk' => $projReplayOk, 'reviewed' => $projReviewed,
+                'created' => $projCreated, 'expectedMovements' => count($movements), 'expectedLegs' => count($legs)], JSON_THROW_ON_ERROR),
+            $projReplayOk
+            && $projReviewed['movements']['mapped'] === count($movements) && $projReviewed['movements']['withheld'] === 0
+            && $projReviewed['transfer_legs'] === ['verified' => count($legs), 'mapped' => count($legs), 'withheld' => 0]
+            && $projCreated['movements'] === count($movements) && $projCreated['transfer_legs'] * 2 === count($legs));
+        [$status, $projSnapshots] = $core('GET', $projBase . '/source-accounts?sourceCompanyId=' . rawurlencode($sourceWs)
+            . '&sourceSystem=akaunting', null, $admin);
+        $projAccounts = array_column($projSnapshots['accounts'] ?? [], null, 'sourceId');
+        $check('qualified accounts map once with each verified transfer leg counted once; partial and ambiguous accounts stay withheld',
+            $status === 200 && ($projAccounts['801']['openingBalanceMinor'] ?? null) === 5000
+            && ($projAccounts['801']['sourceCurrentBalanceMinor'] ?? null) === 6000
+            && ($projAccounts['802']['openingBalanceMinor'] ?? null) === 0
+            && ($projAccounts['802']['sourceCurrentBalanceMinor'] ?? null) === 1000
+            && ($projAccounts['801']['ledgerBalanceMinor'] ?? null) === 0 && ($projAccounts['802']['ledgerBalanceMinor'] ?? null) === 0
+            && !isset($projAccounts['803']) && !isset($projAccounts['804']));
+        [$status, $projJournals] = $core('GET', $projBase . '/journals', null, $admin);
+        $check('projection application creates no duplicate movement through any ledger entry and leaves the source unchanged',
+            $status === 200 && ($projJournals['journals'] ?? null) === [] && $fingerprint() === $projFingerprint);
+        $projectionExecuted = count($failed) === $failedBeforeProjection;
+    } finally {
+        if (($projRun['state'] ?? null) !== 'retained' && isset($projRun['id'], $projSpaceId) && $projSpaceId > 0) {
+            for ($step = 0; $step <= ($projRun['rowCount'] ?? 0) + 10; ++$step) {
+                [$code, $discard] = $projInvoke($projSpaceId, 'discard', ['--capture' => $projRun['id'], '--confirmed' => true]);
+                if ($code !== 0 || ($discard['state'] ?? null) === 'discarded') break;
+            }
+        }
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'transfers` WHERE `id` BETWEEN 801 AND 804');
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'transactions` WHERE `id` BETWEEN 801 AND 808');
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'accounts` WHERE `id` BETWEEN 801 AND 804');
+    }
+    $check('source restored after the projection fixture', $fingerprint() === $beforeProjection);
+
+    // ---- Historical party projection: archived vendor + payee purchases, producer -> core capture/map/apply/replay ----
+    // Synthetic company-1 rows (ids 901-905, category 90) seeded and removed again. Expectations are hard-coded from the seed.
+    $failedBeforeParty = count($failed);
+    $partyExecuted = false;
+    $paymentProjectionExecuted = false;
+    $beforeParty = $fingerprint();
+    $partyRun = [];
+    $partySpaceId = 0;
+    try {
+        $seed('categories', ['id' => '90', 'company_id' => '1', 'code' => 'PARTY-90', 'name' => 'Synthetic party expense',
+            'type' => 'expense', 'color' => '#000000', 'enabled' => '1'] + $projectionStamp);
+        $seed('categories', ['id' => '91', 'company_id' => '1', 'code' => 'PARTY-91', 'name' => 'Synthetic party income',
+            'type' => 'income', 'color' => '#000000', 'enabled' => '1'] + $projectionStamp);
+        // Same-company BRL bank account 901 pays every proven group; 902 is a USD account (incompatible with BRL documents).
+        foreach ([['901', 'Synthetic Party Bank', 'BRL', '1000.00'], ['902', 'Synthetic Party USD Bank', 'USD', '0']]
+            as [$aId, $aName, $aCurrency, $aOpening]) {
+            $seed('accounts', ['id' => $aId, 'company_id' => '1', 'type' => 'bank', 'name' => $aName,
+                'currency_code' => $aCurrency, 'opening_balance' => $aOpening, 'enabled' => '1'] + $projectionStamp);
+        }
+        // 901 archived vendor; 902 active employee (payee); 904 unknown role; 905 deleted vendor; 906 real customer.
+        foreach ([['901', 'vendor', 'Archived Synthetic Vendor', '0', null], ['902', 'employee', 'Synthetic Payee Employee', '1', null],
+            ['904', 'supplier', 'Unknown Role Contact', '1', null],
+            ['905', 'vendor', 'Deleted Synthetic Vendor', '1', '2026-02-01 00:00:00'],
+            ['906', 'customer', 'Synthetic Real Customer', '1', null]] as [$cId, $cType, $cName, $cEnabled, $cDeleted]) {
+            $seed('contacts', ['id' => $cId, 'company_id' => '1', 'type' => $cType, 'name' => $cName, 'currency_code' => 'BRL',
+                'enabled' => $cEnabled, 'deleted_at' => $cDeleted] + $projectionStamp);
+        }
+        // [document id, type, number, contact id, amount, category]; 903 is a SALE to the payee and must be denied;
+        // 906 is a sale to a real customer.
+        foreach ([['901', 'bill', 'PB-901', '901', '10.00', '90'], ['902', 'bill', 'PB-902', '902', '25.50', '90'],
+            ['903', 'invoice', 'PI-903', '902', '7.00', '90'], ['904', 'bill', 'PB-904', '904', '3.00', '90'],
+            ['905', 'bill', 'PB-905', '905', '4.00', '90'], ['906', 'invoice', 'PI-906', '906', '9.00', '91']]
+            as [$dId, $dType, $dNumber, $dContact, $dAmount, $dCategory]) {
+            $seed('documents', ['id' => $dId, 'company_id' => '1', 'type' => $dType, 'document_number' => $dNumber,
+                'status' => 'partial', 'issued_at' => '2026-03-01 00:00:00', 'due_at' => '2026-03-31 00:00:00',
+                'amount' => $dAmount, 'currency_code' => 'BRL', 'currency_rate' => '1', 'contact_id' => $dContact,
+                'category_id' => $dCategory, 'parent_id' => '0'] + $projectionStamp);
+            $seed('document_items', ['id' => $dId, 'company_id' => '1', 'type' => $dType, 'document_id' => $dId,
+                'name' => 'Party line ' . $dId, 'quantity' => '1.0000', 'price' => $dAmount, 'total' => $dAmount, 'tax' => '0',
+                'discount_type' => 'normal', 'discount_rate' => '0'] + $projectionStamp);
+            foreach ([['1', 'sub_total'], ['2', 'total']] as [$tSuffix, $tCode]) {
+                $seed('document_totals', ['id' => $dId . $tSuffix, 'company_id' => '1', 'type' => $dType, 'document_id' => $dId,
+                    'code' => $tCode, 'name' => 'Synthetic ' . $tCode, 'amount' => $dAmount, 'sort_order' => '1'] + $projectionStamp);
+            }
+        }
+        // Proven payment groups on same-company BRL bank account 901: two purchases (400/550 minor) and one sale (300).
+        foreach ([['901', 'expense', '4.00', '2026-03-05', '90'], ['902', 'expense', '5.50', '2026-03-06', '90'],
+            ['906', 'income', '3.00', '2026-03-07', '91']] as [$pId, $pType, $pAmount, $pDate, $pCategory]) {
+            $seed('transactions', ['id' => $pId, 'company_id' => '1', 'type' => $pType, 'number' => 'PT-' . $pId,
+                'paid_at' => $pDate . ' 00:00:00', 'amount' => $pAmount, 'currency_code' => 'BRL', 'currency_rate' => '1',
+                'account_id' => '901', 'document_id' => $pId, 'category_id' => $pCategory,
+                'payment_method' => 'offline-payments.cash.1', 'parent_id' => '0', 'reconciled' => '0'] + $projectionStamp);
+        }
+        $partyFingerprint = $fingerprint();
+        $party = $legStream();
+        $partyContacts = $party['contacts'] ?? [];
+        $partyBills = $party['bills'] ?? [];
+        $partyInvoices = $party['invoices'] ?? [];
+        $supplierOf = static function (array $doc, string $contact): bool {
+            foreach ($doc['references'] ?? [] as $ref) {
+                if (($ref['resource'] ?? null) === 'contacts' && ($ref['id'] ?? null) === $contact
+                    && ($ref['role'] ?? null) === 'supplier') {
+                    return true;
+                }
+            }
+            return false;
+        };
+        $partyMoney = static fn(array $doc): array => array_column($doc['money'] ?? [], 'minor', 'role');
+        $partyPayments = $party['historical_payments'] ?? [];
+        $check('producer emits exactly the three proven historical payments with exact origin, direction, date, amount and references',
+            array_map('strval', array_keys($partyPayments)) === ['901', '902', '906']
+            && ($partyPayments['901']['fields']['origin_id'] ?? null) === '901' && ($partyPayments['902']['fields']['origin_id'] ?? null) === '902'
+            && ($partyPayments['906']['fields']['origin_id'] ?? null) === '906'
+            && ($partyPayments['901']['fields']['direction'] ?? null) === 'out' && ($partyPayments['906']['fields']['direction'] ?? null) === 'in'
+            && ($partyPayments['902']['money'][0]['minor'] ?? null) === '550' && ($partyPayments['906']['money'][0]['minor'] ?? null) === '300'
+            && ($partyPayments['901']['kind'] ?? null) === 'settlement' && ($partyPayments['901']['state'] ?? null) === 'active'
+            && ($partyPayments['906']['references'][1]['resource'] ?? null) === 'invoices'
+            && ($partyPayments['906']['references'][1]['role'] ?? null) === 'invoice'
+            && ($partyPayments['906']['references'][0]['id'] ?? null) === '901'
+            && ($partyInvoices['906']['fields']['layout'] ?? null) !== null
+            && ($partyMoney($partyInvoices['906'])['paid'] ?? null) === '300' && ($partyMoney($partyInvoices['906'])['total'] ?? null) === '900'
+            && ($partyContacts['906']['fields']['contact_kind'] ?? null) === 'customer');
+        $check('producer maps the archived vendor and the employee payee as purchase-only contacts with exact source identity',
+            ($partyContacts['901']['id'] ?? null) === '901' && ($partyContacts['901']['state'] ?? null) === 'archived'
+            && ($partyContacts['901']['fields']['layout'] ?? null) !== null
+            && ($partyContacts['901']['fields']['contact_kind'] ?? null) === 'vendor'
+            && ($partyContacts['902']['id'] ?? null) === '902' && ($partyContacts['902']['state'] ?? null) === 'active'
+            && ($partyContacts['902']['fields']['layout'] ?? null) !== null
+            && ($partyContacts['902']['fields']['contact_kind'] ?? null) === 'payee'
+            && ($partyContacts['902']['fields']['observed']['type'] ?? null) === 'employee');
+        $check('producer withholds the unknown-role and deleted contacts',
+            !isset($partyContacts['904']['fields']['layout'])
+            && in_array('contact_kind_unsupported', $partyContacts['904']['fields']['qualification']['withheld'] ?? [], true)
+            && ($partyContacts['905']['state'] ?? null) === 'deleted' && !isset($partyContacts['905']['fields']['layout']));
+        $check('producer qualifies the archived-vendor and payee purchases with exact totals and the supplier reference',
+            ($partyBills['901']['fields']['layout'] ?? null) === 'librefinance.neutral.bill.v1' && $supplierOf($partyBills['901'], '901')
+            && ($partyMoney($partyBills['901'])['total'] ?? null) === '1000' && ($partyMoney($partyBills['901'])['subtotal'] ?? null) === '1000'
+            && ($partyMoney($partyBills['901'])['paid'] ?? null) === '400'
+            && ($partyBills['902']['fields']['layout'] ?? null) === 'librefinance.neutral.bill.v1' && $supplierOf($partyBills['902'], '902')
+            && ($partyMoney($partyBills['902'])['total'] ?? null) === '2550' && ($partyMoney($partyBills['902'])['subtotal'] ?? null) === '2550'
+            && ($partyMoney($partyBills['902'])['paid'] ?? null) === '550');
+        $check('producer denies the payee sale and the purchases of an unknown-role or deleted contact',
+            !isset($partyInvoices['903']['fields']['layout'])
+            && in_array('customer_unproven', $partyInvoices['903']['fields']['qualification']['withheld'] ?? [], true)
+            && !isset($partyBills['904']['fields']['layout'])
+            && in_array('supplier_unproven', $partyBills['904']['fields']['qualification']['withheld'] ?? [], true)
+            && !isset($partyBills['905']['fields']['layout'])
+            && in_array('supplier_unproven', $partyBills['905']['fields']['qualification']['withheld'] ?? [], true));
+
+        [$status, $partySpace] = $core('POST', '/spaces', ['name' => 'Synthetic party projection import',
+            'kind' => 'organization', 'currency' => 'BRL'], $admin);
+        if ($status !== 201 || !isset($partySpace['id'])) throw new RuntimeException('synthetic_party_destination_failed');
+        $partySpaceId = (int)$partySpace['id'];
+        $partyBase = '/spaces/' . $partySpaceId;
+        [$code, $reply, $raw] = $projInvoke($partySpaceId, 'capture', ['--company' => '1', '--revision' => $nativeRevision]);
+        $partyRun = $reply['captures'][1] ?? [];
+        if ($code !== 0 || ($partyRun['state'] ?? null) !== 'verifying' || !isset($partyRun['id'])) {
+            $failed[] = 'party capture failed: ' . ($reply['error'] ?? 'invalid_state');
+            throw new RuntimeException('party_capture_failed');
+        }
+        $partyCap = ['--capture' => $partyRun['id']];
+        $partyRawTransactions = (int)$root->query('SELECT COUNT(*) FROM `' . FIXTURE_PREFIX . 'transactions` WHERE `company_id`=1')->fetchColumn();
+        $partyStagedRaw = array_sum(array_diff_key($partyRun['counts'] ?? [], array_flip(['movements', 'transfer_legs', 'historical_payments'])));
+        $check('party capture counts raw settlements and the three additive historical payments separately',
+            ($partyRun['counts']['settlements'] ?? null) === $partyRawTransactions
+            && ($partyRun['counts']['historical_payments'] ?? null) === 3 && count($partyPayments) === 3
+            && $partyRun['rowCount'] === $partyStagedRaw + 3 + (int)($partyRun['counts']['movements'] ?? 0)
+                + (int)($partyRun['counts']['transfer_legs'] ?? 0));
+        for ($step = 0; $partyRun['state'] === 'verifying'; ++$step) {
+            [$code, $next] = $projInvoke($partySpaceId, 'verify', $partyCap);
+            if ($code !== 0 || $step > $partyRun['rowCount'] || ($next['verifiedThrough'] ?? -1) <= $partyRun['verifiedThrough']) {
+                throw new RuntimeException('party_verification_failed');
+            }
+            $partyRun = $next;
+        }
+        [$code, $partyEvidence] = $projInvoke($partySpaceId, 'evidence', $partyCap);
+        $check('party capture verifies and seals without apply authority',
+            !$leaks($raw) && $partyRun['state'] === 'sealed' && $code === 0 && $partyEvidence['applyAuthorized'] === false);
+        [$code] = $projInvoke($partySpaceId, 'bind', $partyCap + ['--evidence' => $partyEvidence['evidenceDigest'], '--confirmed' => true]);
+        if ($code !== 0) throw new RuntimeException('party_binding_failed');
+        [$code, $retained] = $projInvoke($partySpaceId, 'retain', $partyCap + ['--chain' => $partyRun['chainSha256'], '--confirmed' => true]);
+        if ($code !== 0 || ($retained['state'] ?? null) !== 'retained') throw new RuntimeException('party_retention_failed');
+        $partyRun = $retained;
+        $retainedContacts = $projHistory($partySpaceId, $partyRun['id'], 'contacts');
+        $check('retained capture keeps the archived vendor and the payee unchanged from the producer',
+            ($retainedContacts['901']['state'] ?? null) === 'archived' && ($retainedContacts['901']['fields']['contact_kind'] ?? null) === 'vendor'
+            && ($retainedContacts['902']['fields']['contact_kind'] ?? null) === 'payee'
+            && ($retainedContacts['905']['state'] ?? null) === 'deleted');
+        $retainedPayments = $projHistory($partySpaceId, $partyRun['id'], 'historical_payments');
+        $retainedRef = static fn(array $rec, string $resource): ?string => array_column(
+            array_filter($rec['references'] ?? [], static fn(array $r): bool => ($r['resource'] ?? null) === $resource), 'id')[0] ?? null;
+        $check('retained capture holds exactly the three proven historical payments unchanged from the producer: ids, directions, dates, amounts, references',
+            array_map('strval', array_keys($retainedPayments)) === ['901', '902', '906']
+            && ($retainedPayments['901']['fields']['direction'] ?? null) === 'out' && ($retainedPayments['902']['fields']['direction'] ?? null) === 'out'
+            && ($retainedPayments['906']['fields']['direction'] ?? null) === 'in'
+            && ($retainedPayments['901']['fields']['date'] ?? null) === '2026-03-05' && ($retainedPayments['902']['fields']['date'] ?? null) === '2026-03-06'
+            && ($retainedPayments['906']['fields']['date'] ?? null) === '2026-03-07'
+            && array_column(array_map(static fn(array $p): array => $p['money'][0], $retainedPayments), 'minor') === ['400', '550', '300']
+            && ($retainedPayments['901']['fields']['layout'] ?? null) === 'librefinance.neutral.historical_payment.v1'
+            && $retainedRef($retainedPayments['901'], 'accounts') === '901' && $retainedRef($retainedPayments['901'], 'bills') === '901'
+            && $retainedRef($retainedPayments['902'], 'bills') === '902' && $retainedRef($retainedPayments['906'], 'invoices') === '906'
+            && $retainedRef($retainedPayments['906'], 'accounts') === '901');
+
+        $partyCreated = [];
+        $partyReviewed = [];
+        $partyReplayOk = true;
+        $historyRecorded = ['bills' => 0, 'invoices' => 0];
+        $historyTotals = ['bills' => 0, 'invoices' => 0];
+        $historyGroups = ['bills' => 0, 'invoices' => 0];
+        $historyReplayOk = true;
+        // Historical payments are a retained dependency of each commercial document;
+        // StagedImportService::apply records them alongside the confirmed bill/invoice.
+        // They are deliberately not an independent review/plan/apply resource.
+        foreach (['contacts', 'categories', 'accounts', 'bills', 'invoices'] as $resource) {
+            $after = 0;
+            $partyReviewed[$resource] = ['verified' => 0, 'mapped' => 0, 'withheld' => 0];
+            $partyCreated[$resource] = 0;
+            do {
+                $pageOptions = $partyCap + ['--resource' => $resource, '--after' => (string)$after];
+                [$code, $page] = $projInvoke($partySpaceId, 'review', $pageOptions);
+                if ($code !== 0) {
+                    $failed[] = 'party review ' . $resource . ': ' . ($page['error'] ?? 'unknown');
+                    throw new RuntimeException('party_review_failed');
+                }
+                foreach (array_keys($partyReviewed[$resource]) as $key) $partyReviewed[$resource][$key] += $page[$key];
+                foreach ($page['diagnostics'] ?? [] as $d) {
+                    if (isset($d['detail'])) fwrite(STDOUT, 'PARTY_DIAGNOSTIC ' . $resource . ' ' . $d['detail'] . PHP_EOL);
+                }
+                if ($page['mapped'] > 0) {
+                    $mapOptions = $pageOptions + ['--mapping' => $page['mappingHash']];
+                    [$code, $plan] = $projInvoke($partySpaceId, 'plan', $mapOptions);
+                    if ($code !== 0 || ($plan['plan']['ready'] ?? false) !== true) {
+                        $failed[] = 'party plan blocked for ' . $resource;
+                        throw new RuntimeException('party_plan_failed');
+                    }
+                    $applyOptions = $mapOptions + ['--plan' => $plan['plan']['planHash'], '--confirmed' => true];
+                    [$code, $result] = $projInvoke($partySpaceId, 'apply', $applyOptions);
+                    if ($code !== 0 || ($result['complete'] ?? false) !== true) {
+                        $failed[] = 'party apply ' . $resource . ': ' . ($result['error'] ?? 'incomplete');
+                        throw new RuntimeException('party_apply_failed');
+                    }
+                    $partyCreated[$resource] += $result['created'];
+                    [$code, $repeat] = $projInvoke($partySpaceId, 'apply', $applyOptions);
+                    $partyReplayOk = $partyReplayOk && $code === 0 && $repeat['created'] === 0 && $repeat['complete'] === true;
+                    if (isset($result['historicalPayments'])) {
+                        $h = $result['historicalPayments'];
+                        $rh = $repeat['historicalPayments'] ?? [];
+                        $check('confirmed document apply records its historical group exactly once',
+                            isset($historyRecorded[$resource]) && ($h['state'] ?? null) === 'recorded'
+                            && ($h['recorded'] ?? null) === 1 && ($h['replayed'] ?? null) === false
+                            && in_array($h['totalMinor'] ?? null, [400, 550, 300], true));
+                        $historyRecorded[$resource] += (int)($h['recorded'] ?? 0);
+                        $historyTotals[$resource] += (int)($h['totalMinor'] ?? 0);
+                        ++$historyGroups[$resource];
+                        $historyReplayOk = $historyReplayOk && ($rh['state'] ?? null) === 'recorded'
+                            && ($rh['recorded'] ?? null) === 0 && ($rh['replayed'] ?? null) === true
+                            && ($rh['totalMinor'] ?? null) === ($h['totalMinor'] ?? null);
+                    } else {
+                        $historyReplayOk = $historyReplayOk && !isset($repeat['historicalPayments']);
+                    }
+                }
+                if ($page['nextAfter'] !== null && $page['nextAfter'] <= $after) throw new RuntimeException('party_cursor_failed');
+                $after = $page['nextAfter'];
+            } while ($after !== null);
+        }
+        $check('native review maps exactly the archived vendor, the payee and their two purchases; sale, unknown and deleted are withheld; replay writes nothing; counters='
+            . json_encode(['replayOk' => $partyReplayOk, 'reviewed' => $partyReviewed, 'created' => $partyCreated], JSON_THROW_ON_ERROR),
+            $partyReplayOk
+            && $partyReviewed['contacts'] === ['verified' => 6, 'mapped' => 3, 'withheld' => 3]
+            && $partyReviewed['bills'] === ['verified' => 6, 'mapped' => 2, 'withheld' => 4]
+            && $partyReviewed['invoices'] === ['verified' => 3, 'mapped' => 1, 'withheld' => 2]
+            && $partyReviewed['accounts']['mapped'] >= 1 && $partyCreated['accounts'] === $partyReviewed['accounts']['mapped']
+            && $partyCreated['contacts'] === 3 && $partyCreated['bills'] === 2 && $partyCreated['invoices'] === 1);
+        $check('three retained payment groups are applied with their documents and replayed without additional rows; counters='
+            . json_encode(['groups' => $historyGroups, 'recorded' => $historyRecorded, 'totals' => $historyTotals, 'replay' => $historyReplayOk], JSON_THROW_ON_ERROR),
+            $historyGroups === ['bills' => 2, 'invoices' => 1]
+            && $historyRecorded === ['bills' => 2, 'invoices' => 1]
+            && $historyTotals === ['bills' => 950, 'invoices' => 300] && $historyReplayOk);
+        [$status, $partyDest] = $core('GET', $partyBase . '/contacts', null, $admin);
+        $destContacts = array_column($partyDest['contacts'] ?? [], null, 'name');
+        $check('destination holds the archived vendor as inactive and the payee as an active payee, exactly once; denied contacts are absent',
+            $status === 200
+            && count(array_filter($partyDest['contacts'] ?? [], static fn(array $r): bool => ($r['name'] ?? '') === 'Archived Synthetic Vendor')) === 1
+            && count(array_filter($partyDest['contacts'] ?? [], static fn(array $r): bool => ($r['name'] ?? '') === 'Synthetic Payee Employee')) === 1
+            && ($destContacts['Archived Synthetic Vendor']['kind'] ?? null) === 'vendor'
+            && ($destContacts['Archived Synthetic Vendor']['active'] ?? null) === false
+            && ($destContacts['Synthetic Payee Employee']['kind'] ?? null) === 'payee'
+            && ($destContacts['Synthetic Payee Employee']['active'] ?? null) === true
+            && !isset($destContacts['Unknown Role Contact']) && !isset($destContacts['Deleted Synthetic Vendor']));
+        [$status, $partyDocs] = $core('GET', $partyBase . '/invoices?kind=bill', null, $admin);
+        $partyBillsByNumber = array_column($partyDocs['invoices'] ?? [], null, 'number');
+        $partyDetail = static function (string $number) use ($core, $partyBase, $admin, $partyBillsByNumber): array {
+            [$detailStatus, $detail] = $core('GET', $partyBase . '/invoices/' . (int)($partyBillsByNumber[$number]['id'] ?? 0), null, $admin);
+            return $detailStatus === 200 ? $detail : [];
+        };
+        $archivedDetail = $partyDetail('PB-901');
+        $payeeDetail = $partyDetail('PB-902');
+        $archivedBill = $archivedDetail['invoice'] ?? [];
+        $payeeBill = $payeeDetail['invoice'] ?? [];
+        $check('destination purchases keep exact totals, historical paid and remaining amounts; no sale, unknown or deleted-party document exists',
+            $status === 200 && count($partyDocs['invoices'] ?? []) === 2
+            && (int)($archivedBill['total_minor'] ?? -1) === 1000 && (int)($archivedBill['subtotal_minor'] ?? -1) === 1000
+            && (int)($archivedBill['historical_paid_minor'] ?? -1) === 400 && (int)($archivedBill['remaining_minor'] ?? -1) === 600
+            && (int)($payeeBill['total_minor'] ?? -1) === 2550 && (int)($payeeBill['subtotal_minor'] ?? -1) === 2550
+            && (int)($payeeBill['historical_paid_minor'] ?? -1) === 550 && (int)($payeeBill['remaining_minor'] ?? -1) === 2000
+            && !isset($partyBillsByNumber['PB-904']) && !isset($partyBillsByNumber['PB-905']) && !isset($partyBillsByNumber['PI-903']));
+        [$status, $partySales] = $core('GET', $partyBase . '/invoices?kind=invoice', null, $admin);
+        $partySalesByNumber = array_column($partySales['invoices'] ?? [], null, 'number');
+        $customerInvoice = [];
+        $customerDetail = [];
+        if (isset($partySalesByNumber['PI-906']['id'])) {
+            [$detailStatus, $customerDetail] = $core('GET', $partyBase . '/invoices/' . (int)$partySalesByNumber['PI-906']['id'], null, $admin);
+            $customerInvoice = $detailStatus === 200 ? ($customerDetail['invoice'] ?? []) : [];
+        }
+        $check('the payee never receives a sale in the destination; the real customer sale keeps its exact total, paid and remaining', $status === 200
+            && !str_contains(json_encode($partySales, JSON_THROW_ON_ERROR), 'PI-903')
+            && (int)($customerInvoice['total_minor'] ?? -1) === 900 && (int)($customerInvoice['historical_paid_minor'] ?? -1) === 300
+            && (int)($customerInvoice['remaining_minor'] ?? -1) === 600);
+        [$status, $partyJournals] = $core('GET', $partyBase . '/journals', null, $admin);
+        $check('party projection posts no journal entry and leaves the source unchanged',
+            $status === 200 && ($partyJournals['journals'] ?? null) === [] && $fingerprint() === $partyFingerprint);
+        // GET invoice detail carries a top-level historicalPayments object, not a field of invoice.
+        [$accountStatus, $partyAccounts] = $core('GET', $partyBase . '/source-accounts?sourceCompanyId='
+            . rawurlencode($sourceWs) . '&sourceSystem=akaunting', null, $admin);
+        $mappedAccounts = array_column($partyAccounts['accounts'] ?? [], null, 'sourceId');
+        $targetBank = $mappedAccounts['901']['targetAccountId'] ?? null;
+        $check('historical payments refer to the proven native BRL account', $accountStatus === 200
+            && is_int($targetBank) && $targetBank > 0 && ($mappedAccounts['901']['currency'] ?? null) === 'BRL'
+            && !isset($mappedAccounts['902']));
+        $details = [$archivedDetail, $payeeDetail, $customerDetail];
+        $expected = [
+            ['901', '2026-03-05', 'out', 400, 'BRL', 2, $targetBank],
+            ['902', '2026-03-06', 'out', 550, 'BRL', 2, $targetBank],
+            ['906', '2026-03-07', 'in', 300, 'BRL', 2, $targetBank],
+        ];
+        $detailPayments = [];
+        foreach ($details as $i => $detail) {
+            $h = $detail['historicalPayments'] ?? [];
+            $rows = array_map(static fn(array $p): array => [$p['sourceId'], $p['bookingDate'],
+                $p['direction'], $p['amountMinor'], $p['currency'], $p['scale'], $p['accountId']], $h['payments'] ?? []);
+            $detailPayments[] = $h;
+            $check('historical payment detail ' . $expected[$i][0] . ' is exact source evidence, not a live payment',
+                ($h['source'] ?? null) === 'historical' && ($h['live'] ?? null) === false
+                && ($h['totalMinor'] ?? null) === $expected[$i][3] && $rows === [$expected[$i]]
+                && ($detail['allocations'] ?? null) === [] && (int)($detail['invoice']['paid_minor'] ?? -1) === 0);
+        }
+        // Actual apply replay is checked above for every document. Re-reading the payee confirms persisted values.
+        [$replayStatus, $replayDetail] = $core('GET', $partyBase . '/invoices/' . (int)($partyBillsByNumber['PB-902']['id'] ?? 0), null, $admin);
+        $check('historical payment replay is identical and leaves paid and remaining unchanged',
+            $replayStatus === 200 && ($replayDetail['historicalPayments'] ?? null) === $detailPayments[1]
+            && (int)($replayDetail['invoice']['historical_paid_minor'] ?? -1) === 550
+            && (int)($replayDetail['invoice']['remaining_minor'] ?? -1) === 2000);
+
+        // ---- Unproven groups are withheld, never partial (producer level, same snapshot; seeded after the capture) -------
+        $negDocs = [['907', '901'], ['908', '902'], ['909', '901'], ['910', '901']];
+        try {
+            foreach ($negDocs as [$nId]) {
+                $seed('documents', ['id' => $nId, 'company_id' => '1', 'type' => 'bill', 'document_number' => 'PB-' . $nId,
+                    'status' => 'partial', 'issued_at' => '2026-03-01 00:00:00', 'due_at' => '2026-03-31 00:00:00',
+                    'amount' => '10.00', 'currency_code' => 'BRL', 'currency_rate' => '1', 'contact_id' => '902',
+                    'category_id' => '90', 'parent_id' => '0'] + $projectionStamp);
+                $seed('document_items', ['id' => $nId, 'company_id' => '1', 'type' => 'bill', 'document_id' => $nId,
+                    'name' => 'Party line ' . $nId, 'quantity' => '1.0000', 'price' => '10.00', 'total' => '10.00', 'tax' => '0',
+                    'discount_type' => 'normal', 'discount_rate' => '0'] + $projectionStamp);
+                foreach ([['1', 'sub_total'], ['2', 'total']] as [$tSuffix, $tCode]) {
+                    $seed('document_totals', ['id' => $nId . $tSuffix, 'company_id' => '1', 'type' => 'bill', 'document_id' => $nId,
+                        'code' => $tCode, 'name' => 'Synthetic ' . $tCode, 'amount' => '10.00', 'sort_order' => '1'] + $projectionStamp);
+                }
+            }
+            // 907: account does not exist; 908: USD account; 909: split row; 910: claimed by a transfer (income leg 913).
+            foreach ([['907', '999', 'expense', ['split_id' => null]], ['908', '902', 'expense', ['split_id' => null]],
+                ['909', '901', 'expense', ['split_id' => '1']], ['910', '901', 'expense', ['split_id' => null]],
+                ['913', '901', 'income', ['split_id' => null, 'document_id' => null]]]
+                as [$nTxId, $nAccount, $nType, $nExtra]) {
+                $seed('transactions', $nExtra + ['id' => $nTxId, 'company_id' => '1', 'type' => $nType, 'number' => 'PT-' . $nTxId,
+                    'paid_at' => '2026-03-08 00:00:00', 'amount' => '2.00', 'currency_code' => 'BRL', 'currency_rate' => '1',
+                    'account_id' => $nAccount, 'document_id' => $nTxId, 'category_id' => '90',
+                    'parent_id' => '0', 'reconciled' => '0'] + $projectionStamp);
+            }
+            $seed('transfers', ['id' => '905', 'company_id' => '1', 'expense_transaction_id' => '910',
+                'income_transaction_id' => '913'] + $projectionStamp);
+            $negative = $legStream();
+            $negPayments = $negative['historical_payments'] ?? [];
+            $check('missing or incompatible account, split and transfer-claimed groups emit no historical payment and the proven ones stay exact',
+                array_map('strval', array_keys($negPayments)) === ['901', '902', '906']
+                && array_intersect(array_map('strval', array_keys($negPayments)), ['907', '908', '909', '910', '913']) === []
+                && ($negative['settlements']['907']['id'] ?? null) === '907' && ($negative['settlements']['908']['id'] ?? null) === '908'
+                && ($negative['settlements']['909']['id'] ?? null) === '909');
+        } finally {
+            $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'transfers` WHERE `id`=905');
+            $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'transactions` WHERE `id` IN (907,908,909,910,913)');
+            $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'document_totals` WHERE `id` BETWEEN 9071 AND 9102');
+            $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'document_items` WHERE `id` BETWEEN 907 AND 910');
+            $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'documents` WHERE `id` BETWEEN 907 AND 910');
+        }
+        $partyExecuted = count($failed) === $failedBeforeParty;
+        // Printed only after the producer, capture, map, apply, detail and replay assertions above ran and passed.
+        $paymentProjectionExecuted = $partyExecuted;
+    } finally {
+        if (($partyRun['state'] ?? null) !== 'retained' && isset($partyRun['id']) && $partySpaceId > 0) {
+            for ($step = 0; $step <= ($partyRun['rowCount'] ?? 0) + 10; ++$step) {
+                [$code, $discard] = $projInvoke($partySpaceId, 'discard', ['--capture' => $partyRun['id'], '--confirmed' => true]);
+                if ($code !== 0 || ($discard['state'] ?? null) === 'discarded') break;
+            }
+        }
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'transfers` WHERE `id`=905');
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'transactions` WHERE `id` IN (901,902,906,907,908,909,910,913)');
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'document_totals` WHERE `id` BETWEEN 9011 AND 9102');
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'document_items` WHERE `id` BETWEEN 901 AND 910');
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'documents` WHERE `id` BETWEEN 901 AND 910');
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'contacts` WHERE `id` BETWEEN 901 AND 906');
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'accounts` WHERE `id` IN (901,902)');
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'categories` WHERE `id` IN (90,91)');
+    }
+    $check('source restored after the historical party fixture', $fingerprint() === $beforeParty);
+
     // ---- Derived code/SKU: genuinely missing values only, collision-safe, whole/staged parity ---------------------
     $preDerived = $fingerprint();
     $derivedValue = static fn(string $resource, string $label, string $id): string
@@ -1621,9 +2251,10 @@ try {
             && ($wholeCat['71']['fields']['code'] ?? null) === $derivedValue('categories', 'akaunting-test:1', '71')
             && ($wholeCat['71']['fields']['observed']['code'] ?? null) === ''
             && ($wholeCat['71']['fields']['evidence']['derived_identity']['source_value'] ?? null) === 'empty');
-        $check('derived code: real and malformed codes are never rewritten',
+        $check('derived code: valid native keys stay and incompatible keys get a separate identity without rewriting raw text',
             ($wholeCat['73']['fields']['code'] ?? null) === 'REAL-70' && !isset($wholeCat['73']['fields']['evidence']['derived_identity'])
-            && !isset($wholeCat['72']['fields']['layout']) && !isset($wholeCat['72']['fields']['evidence']['derived_identity'])
+            && ($wholeCat['72']['fields']['code'] ?? null) === $derivedValue('categories', 'akaunting-test:1', '72')
+            && ($wholeCat['72']['fields']['evidence']['derived_identity']['source_value'] ?? null) === 'incompatible_native_key'
             && ($wholeCat['72']['fields']['observed']['code'] ?? null) === 'bad code'
             && ($wholeCat['74']['fields']['code'] ?? null) === $derivedValue('categories', 'akaunting-test:1', '75'));
         $check('derived code: a colliding source code quarantines the missing-code row, another company does not collide',
@@ -1640,11 +2271,59 @@ try {
         $check('derived identity: streaming equals whole conversion for categories and items',
             $pick($wholeCat) === $pick($streamed['categories'] ?? []) && $pick($wholeItem) === $pick($streamed['items'] ?? [])
             && count($pick($wholeCat)) === 7 && count($pick($wholeItem)) === 6);
-        $check('a literal NUL stays observed and is never derived as an absent code',
+        $check('a literal NUL remains exact raw evidence and gets an explicitly incompatible, not absent, native key',
             ($wholeCat['77']['fields']['observed']['code'] ?? null) === "\0source-code"
-            && !isset($wholeCat['77']['fields']['layout'])
-            && !isset($wholeCat['77']['fields']['evidence']['derived_identity']));
+            && ($wholeCat['77']['fields']['code'] ?? null) === $derivedValue('categories', 'akaunting-test:1', '77')
+            && ($wholeCat['77']['fields']['evidence']['derived_identity']['source_value'] ?? null) === 'incompatible_native_key');
+
+        // Derived bill/invoice numbers: the installed documents lookup (relatedNumber) must prove collisions in
+        // the real server, with a streamed result byte-equal to the whole conversion.
+        $docDerived = static fn(string $kind, string $id): string => 'AKD-' . strtoupper(substr(hash('sha256',
+            'librefinance-akaunting-derived-v1|' . $kind . '|akaunting-test:1|' . $id), 0, 32));
+        $docStamp = ['created_at' => '2026-01-01 00:00:00', 'updated_at' => '2026-01-02 00:00:00'];
+        $docBase = ['company_id' => '1', 'type' => 'bill', 'status' => 'open', 'issued_at' => '2026-03-01 00:00:00',
+            'due_at' => '2026-03-31 00:00:00', 'currency_code' => 'USD', 'currency_rate' => '1', 'contact_id' => '1',
+            'category_id' => '1', 'parent_id' => '0', 'amount' => '5.00'] + $docStamp;
+        // 80: unsupported original, its derived number is squatted by an estimate (padded, lower case) -> collision.
+        $insertRow('documents', ['id' => '80', 'document_number' => 'doc@80'] + $docBase);
+        $insertRow('documents', ['id' => '81', 'type' => 'estimate',
+            'document_number' => ' ' . strtolower($docDerived('bills', '80')) . ' '] + $docBase);
+        // 82: unsupported original; another source company holding its derived number is not a collision.
+        $insertRow('documents', ['id' => '82', 'type' => 'invoice', 'document_number' => 'inv@82'] + $docBase);
+        $insertRow('documents', ['id' => '83', 'company_id' => '2', 'type' => 'invoice',
+            'document_number' => $docDerived('invoices', '82')] + $docBase);
+        // 84: native-compatible after trimming, but the exact 81-byte original cannot be carried: refused, not dropped.
+        $insertRow('documents', ['id' => '84', 'document_number' => ' ' . str_repeat('A', 80)] + $docBase);
+        $docExtraction = $extract($reader, [1]);
+        $docWhole = $derivedConverter->convert($docExtraction, 'akaunting-test', [$derivedEvidence]);
+        $docStreamed = [];
+        $derivedConverter->stream(new AkauntingDatabaseExtractor($reader, FIXTURE_PREFIX), [1], 'akaunting-test',
+            [$derivedEvidence], static function (): void {},
+            static function (int $company, string $resource, array $rows) use (&$docStreamed): void {
+                foreach ($rows as $row) {
+                    $docStreamed[$resource][$row['id']] = json_decode(json_encode($row, JSON_THROW_ON_ERROR), true);
+                }
+            });
+        $wholeBills = array_column($records($docWhole, 'bills', $workspace), null, 'id');
+        $wholeInvoices = array_column($records($docWhole, 'invoices', $workspace), null, 'id');
+        $pickDocs = static function (array $byId): array {
+            $kept = array_filter($byId, static fn($id): bool => (int)$id >= 80, ARRAY_FILTER_USE_KEY);
+            ksort($kept, SORT_NUMERIC);
+            return $kept;
+        };
+        $check('derived number: a native number squatting the derived value withholds the row in the real server',
+            in_array('derived_number_collision', $wholeBills['80']['fields']['qualification']['withheld'] ?? [], true)
+            && ($wholeBills['80']['fields']['observed']['document_number'] ?? null) === 'doc@80');
+        $check('derived number: another company holding the value is not a collision',
+            !in_array('derived_number_collision', $wholeInvoices['82']['fields']['qualification']['withheld'] ?? [], true));
+        $check('derived number: an unrepresentable >80-byte original is refused with an explicit reason',
+            in_array('number_original_unrepresentable', $wholeBills['84']['fields']['qualification']['withheld'] ?? [], true));
+        $check('derived number: streaming equals whole conversion for bills and invoices',
+            $pickDocs($wholeBills) === $pickDocs($docStreamed['bills'] ?? [])
+            && $pickDocs($wholeInvoices) === $pickDocs($docStreamed['invoices'] ?? [])
+            && count($pickDocs($wholeBills)) === 2 && count($pickDocs($wholeInvoices)) === 1);
     } finally {
+        $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'documents` WHERE `id` BETWEEN 80 AND 84');
         $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'categories` WHERE `id` BETWEEN 70 AND 77');
         $root->exec('DELETE FROM `' . FIXTURE_PREFIX . 'items` WHERE `id` BETWEEN 70 AND 75');
     }
@@ -1676,5 +2355,17 @@ if ($stagedExecuted) {
 if ($nativeExecuted) {
     // Printed only after the installed review, plan, apply and replay assertions above all passed.
     echo "LF_AKAUNTING_NATIVE_MAPPING_PASS\n";
+}
+if ($projectionExecuted) {
+    // Printed only after the producer-to-core retained capture, apply and exact replay assertions all passed.
+    echo "LF_AKAUNTING_TRANSFER_PROJECTION_PASS\n";
+}
+if ($partyExecuted) {
+    // Printed only after the archived-vendor and payee purchase producer, capture, apply and replay assertions all passed.
+    echo "LF_AKAUNTING_HISTORICAL_PARTY_PROJECTION_PASS\n";
+}
+if ($paymentProjectionExecuted) {
+    // Printed only after the producer -> capture -> map -> apply -> detail -> replay assertions all passed.
+    echo "LF_AKAUNTING_HISTORICAL_PAYMENT_PROJECTION_PASS\n";
 }
 echo "ALL CHECKS PASSED: $passed\n";
