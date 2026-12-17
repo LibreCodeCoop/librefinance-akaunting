@@ -60,6 +60,8 @@ final class AkauntingDatabaseBundleConverter {
     private const DELETED_WITH_DOCUMENT_SECONDS = 60;
     private const HISTORICAL_PAYMENT_LAYOUT = 'librefinance.neutral.historical_payment.v1';
     private const MOVEMENT_LAYOUT = 'librefinance.neutral.movement.v1';
+    /** Ledger account codes the imported root categories point at (cash-basis counter accounts). */
+    public const CATEGORY_ACCOUNT_CODES = ['income' => 'AKA-RECEITAS', 'expense' => 'AKA-DESPESAS'];
     private const TRANSFER_LEG_LAYOUT = 'librefinance.neutral.transfer_leg.v1';
     private const FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS;
     private const CHUNK_BYTES = 1000000;
@@ -519,7 +521,8 @@ final class AkauntingDatabaseBundleConverter {
             $built[$resource][] = $this->record($label, $table, $resource, $row, $context, $cutoff, $report);
             if ($derive && $table === 'transactions' && $evidence !== null) {
                 // Additive, capture-only projection of the same already-annotated source row.
-                $movement = $this->movement($label, $row, $tables['accounts'] ?? [], $evidence, $cutoff, $report);
+                $movement = $this->movement($label, $row, $tables['accounts'] ?? [], $tables['categories'] ?? [],
+                    $evidence, $cutoff, $report);
                 if ($movement !== null) {
                     $built['movements'][] = $movement;
                 }
@@ -599,6 +602,15 @@ final class AkauntingDatabaseBundleConverter {
         }
         $fetch('accounts', $accountIds);
         $accounts = $tables['accounts'] ?? [];
+        $categoryIds = [];
+        foreach ($groups as $rows) {
+            foreach ($rows as $tx) {
+                $categoryIds[] = (string)($tx['category_id'] ?? '');
+            }
+        }
+        $fetch('categories', $categoryIds);
+        $categories = $tables['categories'] ?? [];
+        $uncategorized = [];
         $out = [];
         $why = static function (string $reason) use (&$report): void {
             $report['derivedWithheld']['historical_payments'][$reason]
@@ -611,6 +623,7 @@ final class AkauntingDatabaseBundleConverter {
                 continue;
             }
             $built = [];
+            $uncategorized = [];
             $sum = 0;
             $reason = null;
             $digest = hash_init('sha256');
@@ -679,6 +692,8 @@ final class AkauntingDatabaseBundleConverter {
                             'role' => 'account', 'type' => 'reference'],
                         ['workspaceId' => $label, 'resource' => $resource, 'id' => (string)$id,
                             'role' => $role, 'type' => 'reference'],
+                        ...$this->cashCategoryReference($label, $tx, $categories, 'historical_payments',
+                            $uncategorized),
                     ],
                     'artifacts' => [],
                     'fields' => (object)($canonical + [
@@ -703,6 +718,10 @@ final class AkauntingDatabaseBundleConverter {
             foreach ($built as $payment) {
                 $out[] = $payment;
             }
+            foreach ($uncategorized['derivedUncategorized']['historical_payments'] ?? [] as $why => $n) {
+                $report['derivedUncategorized']['historical_payments'][$why]
+                    = ($report['derivedUncategorized']['historical_payments'][$why] ?? 0) + $n;
+            }
         }
         usort($out, static fn(array $a, array $b): int => self::compareId($a['id'], $b['id']));
         return $out;
@@ -719,7 +738,8 @@ final class AkauntingDatabaseBundleConverter {
      * @param array<string,array<string,?string>> $accounts company-scoped account rows fetched for the page
      * @return ?array<string,mixed>
      */
-    private function movement(string $label, array $row, array $accounts, array $ev, string $cutoff, array &$report): ?array {
+    private function movement(string $label, array $row, array $accounts, array $categories, array $ev, string $cutoff,
+        array &$report): ?array {
         $reason = static function (string $why) use (&$report): ?array {
             $report['derivedWithheld']['movements'][$why] = ($report['derivedWithheld']['movements'][$why] ?? 0) + 1;
             return null;
@@ -768,7 +788,8 @@ final class AkauntingDatabaseBundleConverter {
             'direction' => $row['type'] === 'income' ? 'in' : 'out', 'description' => $description];
         $money = [['role' => 'amount', 'minor' => $minor, 'currency' => $ev['currency'], 'scale' => $ev['precision']]];
         $references = [['workspaceId' => $label, 'resource' => 'accounts', 'id' => $accountId,
-            'role' => 'account', 'type' => 'reference']];
+            'role' => 'account', 'type' => 'reference'],
+            ...$this->cashCategoryReference($label, $row, $categories, 'movements', $report)];
         unset($row[self::LEG_KEY], $row[self::PROOF_KEY], $row[self::PAIR_KEY]);
         ksort($row, SORT_STRING);
         return ['id' => $id,
@@ -780,6 +801,34 @@ final class AkauntingDatabaseBundleConverter {
                     'method' => 'ordinary_income_expense_row', 'source_attested' => false,
                     'settlement_id' => $id, 'description_source' => $descriptionSource,
                     'precision' => $ev['precision']]])];
+    }
+
+    /**
+     * Cash-basis category of one income/expense transaction: the transaction's own Akaunting category, referenced
+     * only when it is a live income/expense category of the same company (what the category qualifier can emit as
+     * live). Anything else carries no reference and is counted by reason under report.derivedUncategorized.<kind>;
+     * the derived row itself is never withheld for its category (the core reports it as not posted).
+     *
+     * @param array<string,array<string,?string>> $categories company-scoped category rows fetched for the page
+     * @return list<array<string,string>>
+     */
+    private function cashCategoryReference(string $label, array $tx, array $categories, string $kind,
+        array &$report): array {
+        $id = (string)($tx['category_id'] ?? '');
+        $category = preg_match('/^[1-9][0-9]{0,19}$/D', $id) === 1 ? ($categories[$id] ?? null) : null;
+        $why = match (true) {
+            $category === null => 'category_missing',
+            ($category['company_id'] ?? null) !== ($tx['company_id'] ?? null) => 'category_unproven',
+            ($category['deleted_at'] ?? null) !== null => 'category_deleted',
+            !in_array($category['type'] ?? null, ['income', 'expense'], true) => 'category_type_unsupported',
+            default => null,
+        };
+        if ($why !== null) {
+            $report['derivedUncategorized'][$kind][$why] = ($report['derivedUncategorized'][$kind][$why] ?? 0) + 1;
+            return [];
+        }
+        return [['workspaceId' => $label, 'resource' => 'categories', 'id' => $id, 'role' => 'category',
+            'type' => 'reference']];
     }
 
     /**
@@ -1722,7 +1771,13 @@ final class AkauntingDatabaseBundleConverter {
                 && isset($context['deletedCategories'][(string)$parent])) {
                 return [null, ['parent_category_deleted']];
             }
-            return [['layout' => $layout['id'], 'code' => $code, 'name' => $name, 'category_kind' => $type], []];
+            $canonical = ['layout' => $layout['id'], 'code' => $code, 'name' => $name, 'category_kind' => $type];
+            if (!$wantsParent) {
+                // Cash-basis ledger posting (owner decision): every imported root category points at ONE revenue
+                // or ONE expense ledger account, created by the operator before the import; children inherit it.
+                $canonical['account_code'] = self::CATEGORY_ACCOUNT_CODES[$type];
+            }
+            return [$canonical, []];
         }
         // The source type is never inferred beyond this explicit map; the original value stays in fields.observed.
         // `employee` becomes the neutral `payee` kind (purchase-only; needs the core contact_kind=payee layout).
