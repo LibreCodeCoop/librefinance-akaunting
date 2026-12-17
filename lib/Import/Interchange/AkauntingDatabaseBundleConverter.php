@@ -50,6 +50,8 @@ final class AkauntingDatabaseBundleConverter {
         'currencies', 'media'];
     /** Additive projections emitted only by stream()/convertPage(derive: true); never counted as source rows. */
     private const DERIVED = ['movements', 'transfer_legs', 'historical_payments'];
+    /** Master resources whose rows soft-deleted at the source are imported as archived history. */
+    private const ARCHIVED_WHEN_DELETED = ['contacts', 'categories', 'items'];
     private const HISTORICAL_PAYMENT_LAYOUT = 'librefinance.neutral.historical_payment.v1';
     private const MOVEMENT_LAYOUT = 'librefinance.neutral.movement.v1';
     private const TRANSFER_LEG_LAYOUT = 'librefinance.neutral.transfer_leg.v1';
@@ -1342,6 +1344,12 @@ final class AkauntingDatabaseBundleConverter {
             $this->fail('database_invalid_state');
         }
         $state = ($row['deleted_at'] ?? null) !== null ? 'deleted' : ($enabled === '0' ? 'archived' : 'active');
+        // Master records soft-deleted at the source are imported as archived (inactive) history, never as live
+        // data; the deletion stays explicit in fields.evidence.source_lifecycle and fields.observed.deleted_at.
+        $sourceDeleted = $state === 'deleted' && in_array($resource, self::ARCHIVED_WHEN_DELETED, true);
+        if ($sourceDeleted) {
+            $state = 'archived';
+        }
         $createdAt = $this->instant($row['created_at'] ?? null, $cutoff);
         $updatedAt = $this->instant($row['updated_at'] ?? null, $cutoff);
         if ($createdAt !== null && $updatedAt !== null && $updatedAt < $createdAt) {
@@ -1428,6 +1436,10 @@ final class AkauntingDatabaseBundleConverter {
                     $fields['evidence']->derived_identity->original_field = 'source_number';
                 }
             }
+            if ($sourceDeleted) {
+                $fields['evidence']->source_lifecycle = (object)['state' => 'deleted',
+                    'deleted_at' => $this->instant($row['deleted_at'] ?? null, $cutoff)];
+            }
             $fields = $canonical + $fields;
         } elseif ($withheld !== []) {
             $fields['qualification'] = (object)['layout' => null, 'withheld' => $withheld];
@@ -1470,10 +1482,15 @@ final class AkauntingDatabaseBundleConverter {
      * @return array{alias:array<string,string>,kind:array<string,string>}
      */
     private function contactRoles(iterable $contacts, array $invoiceParties): array {
+        $deleted = [];
         $rows = [];
         $byName = [];
         foreach ($contacts as $c) {
-            if (($c['deleted_at'] ?? null) !== null || !is_string($c['name'] ?? null)) continue;
+            if (!is_string($c['name'] ?? null)) continue;
+            if (($c['deleted_at'] ?? null) !== null) {
+                $deleted[(string)($c['id'] ?? '')] = $c;
+                continue;
+            }
             $id = (string)($c['id'] ?? '');
             $rows[$id] = $c;
             $byName[self::personName($c['name'])][] = $id;
@@ -1492,6 +1509,19 @@ final class AkauntingDatabaseBundleConverter {
                 $kind[(string)$same[0]] = 'both';
             } elseif (isset($invoiceParties[$id])) {
                 $kind[$id] = 'both';
+            }
+        }
+        // A contact deleted at the source that has exactly one live, qualified same-name contact of the same
+        // type is the same person: its (archived) documents name that contact, no duplicate is created, and
+        // the live contact is unchanged. Otherwise it is imported as its own archived contact.
+        foreach ($deleted as $id => $c) {
+            $id = (string)$id;
+            $same = array_values(array_filter($byName[self::personName($c['name'])] ?? [],
+                fn(string $other): bool => ($rows[$other]['type'] ?? null) === ($c['type'] ?? null)
+                    && !isset($alias[$other])
+                    && $this->qualify('contacts', $rows[$other], [], self::contactLifecycle($rows[$other]))[0] !== null));
+            if (count($same) === 1) {
+                $alias[$id] = (string)$same[0];
             }
         }
         return ['alias' => $alias, 'kind' => $kind];
@@ -1531,10 +1561,13 @@ final class AkauntingDatabaseBundleConverter {
         return mb_strtolower(trim(preg_replace('/\s+/u', ' ', $name) ?? $name));
     }
 
-    /** Explicit source lifecycle proof of a contact: deleted, active, archived or unknown (never inferred). */
+    /**
+     * Explicit source lifecycle proof of a contact as imported: active, archived (disabled, or deleted at the
+     * source and imported as archived history) or unknown (never inferred).
+     */
     private static function contactLifecycle(array $row): string {
         if (($row['deleted_at'] ?? null) !== null) {
-            return 'deleted';
+            return 'archived';
         }
         return match ($row['enabled'] ?? null) {
             '1' => 'active',
@@ -2370,7 +2403,7 @@ final class AkauntingDatabaseBundleConverter {
             return [null, ['state_not_qualified']];
         }
         $skuDerived = false;
-        if ($derived !== null && ($sku === null || $sku === '')) {
+        if ($derived !== null && ($sku === null || $sku === '' || ($row['deleted_at'] ?? null) !== null)) {
             if ($derived['collision']) {
                 return [null, ['derived_sku_collision']];
             }
@@ -2427,7 +2460,8 @@ final class AkauntingDatabaseBundleConverter {
         $collide = $context['collide'] ?? null;
         $collision = !is_callable($collide) || $collide($resource, $value, (string)$row['id']) !== false;
         return ['column' => $column, 'value' => $value,
-            'source' => $raw === null ? 'null' : ($raw === '' ? 'empty' : 'incompatible_native_key'),
+            'source' => $raw === null ? 'null' : ($raw === '' ? 'empty'
+                : (($row['deleted_at'] ?? null) !== null ? 'source_deleted' : 'incompatible_native_key')),
             'collision' => $collision];
     }
 
@@ -2442,7 +2476,9 @@ final class AkauntingDatabaseBundleConverter {
             return false;
         }
         $raw = $row[$resource === 'items' ? 'sku' : 'code'] ?? null;
-        if ($raw === null || $raw === '') {
+        if ($raw === null || $raw === '' || ($row['deleted_at'] ?? null) !== null) {
+            // A record deleted at the source is archived history: it always gets a derived key, so it can never
+            // take (or share) a code/SKU that a live record uses; the original stays in fields.observed.
             return true;
         }
         return $resource === 'categories' && in_array($row['type'] ?? null, ['income', 'expense'], true)
