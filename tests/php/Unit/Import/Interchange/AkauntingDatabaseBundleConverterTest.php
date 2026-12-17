@@ -742,13 +742,6 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
                 $x['companies'][1]['accounts'][0]['type'] = 'credit_card';
                 return $x;
             },
-            'payment_deleted' => static function (array $x): array {
-                $x['companies'][1]['transactions'][] = self::row('transactions', ['id' => '2', 'type' => 'expense',
-                    'amount' => '1.0000', 'currency_code' => 'USD', 'currency_rate' => '1', 'account_id' => '1',
-                    'document_id' => '1', 'paid_at' => '2026-03-06 00:00:00', 'parent_id' => '0',
-                    'deleted_at' => '2026-03-07 00:00:00']);
-                return $x;
-            },
             'currency_unproven' => static function (array $x): array {
                 $x['companies'][1]['transactions'][0]['currency_rate'] = '2';
                 return $x;
@@ -760,6 +753,15 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             $expected = str_starts_with($reason, 'account_unproven') ? 'account_unproven' : $reason;
             $this->assertSame([$expected => 1], $report['derivedWithheld']['historical_payments'], $reason);
         }
+        // A soft-deleted payment is outside the paid proof: it is skipped and the proven payment stays.
+        $deleted = self::historicalFixture();
+        $deleted['companies'][1]['transactions'][] = self::row('transactions', ['id' => '2', 'type' => 'expense',
+            'amount' => '1.0000', 'currency_code' => 'USD', 'currency_rate' => '1', 'account_id' => '1',
+            'document_id' => '1', 'paid_at' => '2026-03-06 00:00:00', 'parent_id' => '0',
+            'deleted_at' => '2026-03-07 00:00:00']);
+        [$built, $report] = $this->deriveDocuments($deleted);
+        $this->assertSame(['1'], array_column($built['historical_payments'], 'id'), 'deleted payment skipped');
+        $this->assertArrayNotHasKey('historical_payments', $report['derivedWithheld'] ?? []);
         $x = self::historicalFixture();
         [$none] = (function () use ($x): array {
             $source = $x['companies'][1];
@@ -841,6 +843,8 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
                 $r['transactions'][3]['paid_at'] = '2026-12-02 00:00:00';
             },
             'counterpart date invalid' => static function (array &$r): void { $r['transactions'][3]['paid_at'] = '2026-02-30 00:00:00'; },
+            // The destination refuses a pair booked on two different days.
+            'counterpart on another day' => static function (array &$r): void { $r['transactions'][3]['paid_at'] = '2026-01-04 00:00:00'; },
             'counterpart account deleted' => static function (array &$r): void {
                 $r['accounts'][1]['deleted_at'] = '2026-02-01 00:00:00';
             },

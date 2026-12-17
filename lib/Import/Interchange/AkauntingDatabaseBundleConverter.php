@@ -575,8 +575,9 @@ final class AkauntingDatabaseBundleConverter {
             hash_update($digest, '[');
             foreach ($groups[$id] ?? [] as $tx) {
                 if (($tx['deleted_at'] ?? null) !== null) {
-                    $reason = 'payment_deleted';
-                    break;
+                    // A soft-deleted payment is not part of the paid proof either: it is
+                    // skipped, never withholding the remaining proven history of the document.
+                    continue;
                 }
                 if ($this->unsupportedShape('transactions', $tx, [], true) !== null
                     || ($tx[self::LEG_KEY] ?? false) === true
@@ -812,6 +813,10 @@ final class AkauntingDatabaseBundleConverter {
         if ($peerMinor !== $minor || $peerId === '' || $peerId === $id
             || ($peer['account_id'] ?? null) === ($row['account_id'] ?? null)) {
             return $reason('pair_inconsistent');
+        }
+        // The destination rejects a pair whose legs are booked on different days, so both are withheld here.
+        if ($this->day($row['paid_at'] ?? null) !== $this->day($peer['paid_at'] ?? null)) {
+            return $reason('pair_date_mismatch');
         }
         // The counterpart is emitted only if its own description qualifies too (the same rule applied
         // below to this leg). Otherwise this leg would reference a reciprocal that is never emitted and
