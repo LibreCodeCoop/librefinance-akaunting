@@ -847,6 +847,13 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             'counterpart account other currency' => static function (array &$r): void {
                 $r['accounts'][1]['currency_code'] = 'EUR';
             },
+            // Each leg's own description rule must withhold the pair as a whole, never one side.
+            'income description unqualified' => static function (array &$r): void {
+                $r['transactions'][3]['description'] = ' padded';
+            },
+            'expense description unqualified' => static function (array &$r): void {
+                $r['transactions'][2]['description'] = "line\tbreak";
+            },
         ];
         foreach ($cases as $name => $mutate) {
             $x = self::transferData();

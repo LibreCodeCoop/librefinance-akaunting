@@ -813,6 +813,14 @@ final class AkauntingDatabaseBundleConverter {
             || ($peer['account_id'] ?? null) === ($row['account_id'] ?? null)) {
             return $reason('pair_inconsistent');
         }
+        // The counterpart is emitted only if its own description qualifies too (the same rule applied
+        // below to this leg). Otherwise this leg would reference a reciprocal that is never emitted and
+        // the capture could not seal (interchange_missing_reference).
+        $peerDescription = $peer['description'] ?? null;
+        if ($peerDescription !== null && $peerDescription !== ''
+            && $this->canonicalText($peerDescription, 255) === null) {
+            return $reason('counterpart_description_unqualified');
+        }
         $transferId = (string)($pair['transfer'] ?? '');
         $sourceDescription = $row['description'] ?? null;
         if ($sourceDescription === null || $sourceDescription === '') {
