@@ -1415,8 +1415,16 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             $x['companies'][1]['transactions'] = [];
             return $x;
         }, 'status_contradicts_paid', []];
-        yield 'cancelled' => [static function (array $x): array {
+        yield 'cancelled with proven payments' => [static function (array $x): array {
             $x['companies'][1]['documents'][0]['status'] = 'cancelled';
+            return $x;
+        }, 'status_contradicts_paid', []];
+        yield 'draft with proven payments' => [static function (array $x): array {
+            $x['companies'][1]['documents'][0]['status'] = 'draft';
+            return $x;
+        }, 'status_contradicts_paid', []];
+        yield 'unknown lifecycle state' => [static function (array $x): array {
+            $x['companies'][1]['documents'][0]['status'] = 'void';
             return $x;
         }, 'status_not_importable', []];
         yield 'deleted counterparty' => [static function (array $x): array {
@@ -1483,11 +1491,15 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             $row = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), $resource)[0];
             self::assertArrayNotHasKey('layout', $row['fields']);
             self::assertContains('status_contradicts_paid', $row['fields']['qualification']['withheld']);
-            $x['companies'][1]['documents'][0]['status'] = 'draft';
-            $x['companies'][1]['transactions'] = [];
-            $row = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), $resource)[0];
-            self::assertArrayNotHasKey('layout', $row['fields']);
-            self::assertContains('status_not_importable', $row['fields']['qualification']['withheld']);
+            // Drafts and cancellations keep their own lifecycle, never an open obligation, and only
+            // with proven zero payments.
+            foreach (['draft', 'cancelled'] as $lifecycle) {
+                $x['companies'][1]['documents'][0]['status'] = $lifecycle;
+                $x['companies'][1]['transactions'] = [];
+                $row = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), $resource)[0];
+                self::assertSame($lifecycle, $row['fields']['status'] ?? null, $kind . ' ' . $lifecycle);
+                self::assertSame('0', array_column($row['money'], 'minor', 'role')['paid']);
+            }
         }
     }
 
