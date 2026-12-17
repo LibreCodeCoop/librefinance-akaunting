@@ -426,7 +426,8 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             ['document_item_taxes', 0, 'rate', '10.1234'],
             ['taxes', 0, 'type', 'inclusive'],
             ['document_totals', 1, 'amount', '1.4900'],
-            ['document_items', 0, 'tax', '1.4900'],
+            ['document_items', 0, 'tax', '1.4800'],
+            ['document_items', 0, 'tax', '1.5200'],
         ];
         foreach ($bad as [$table, $index, $field, $value]) {
             $invalid = $x;
@@ -434,6 +435,55 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             $doc = self::records($converter->convert($invalid, 'synthetic-alpha', self::evidence()), 'invoices')[0];
             self::assertArrayNotHasKey('layout', $doc['fields'], $table . '.' . $field);
         }
+    }
+
+    public function testCachedLineTaxRoundedByOneUnitKeepsTheRecordedRows(): void {
+        $converter = new AkauntingDatabaseBundleConverter();
+        foreach (['1.4900', '-1.4900', '1.5100'] as $cached) {
+            $x = self::withheldInvoice();
+            $x['companies'][1]['document_items'][0]['tax'] = $cached;
+            $result = $converter->convert($x, 'synthetic-alpha', self::evidence());
+            $doc = self::records($result, 'invoices')[0];
+            self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null, $cached);
+            self::assertSame('150', array_column($doc['money'], 'minor', 'role')['withheld'], $cached);
+            $line = self::records($result, 'invoice_lines')[0];
+            self::assertSame([100, 50], array_column($line['fields']['recorded_withholdings'], 'amount_minor'), $cached);
+        }
+        // The line total may follow the cached figure, but only within that same unit.
+        $x = self::withheldInvoice();
+        $x['companies'][1]['document_items'][0]['tax'] = '1.4900';
+        $x['companies'][1]['document_items'][0]['total'] = '8.5100';
+        $doc = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), 'invoices')[0];
+        self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null);
+        $x['companies'][1]['document_items'][0]['total'] = '8.5200';
+        $doc = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), 'invoices')[0];
+        self::assertArrayNotHasKey('layout', $doc['fields']);
+        // No rounding allowance without a positive recorded withholding.
+        $x = self::positive('invoice');
+        $x['companies'][1]['document_items'][0]['tax'] = '0.0100';
+        $doc = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), 'invoices')[0];
+        self::assertArrayNotHasKey('layout', $doc['fields']);
+    }
+
+    public function testTaxRowsOfRemovedLinesAreStaleButTheDocumentTaxTotalStillBinds(): void {
+        $converter = new AkauntingDatabaseBundleConverter();
+        $x = self::withheldInvoice();
+        // Left behind by a line that no longer exists, and by a soft-deleted line of the same document.
+        $x['companies'][1]['document_items'][] = self::row('document_items', ['id' => '3', 'type' => 'invoice',
+            'document_id' => '1', 'name' => 'Removed', 'quantity' => '1', 'price' => '9.0000', 'tax' => '9.0000',
+            'total' => '9.0000', 'deleted_at' => '2026-03-01 00:00:00']);
+        foreach (['77', '3'] as $item) {
+            $x['companies'][1]['document_item_taxes'][] = self::row('document_item_taxes', ['id' => '3' . $item,
+                'type' => 'invoice', 'document_id' => '1', 'document_item_id' => $item, 'tax_id' => '11',
+                'name' => 'Stale', 'rate' => '10.0000', 'amount' => '9.0000']);
+        }
+        $doc = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), 'invoices')[0];
+        self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null);
+        self::assertSame('150', array_column($doc['money'], 'minor', 'role')['withheld']);
+        // If the document tax total had counted the stale rows, the document is withheld.
+        $x['companies'][1]['document_totals'][1]['amount'] = '19.5000';
+        $doc = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), 'invoices')[0];
+        self::assertArrayNotHasKey('layout', $doc['fields']);
     }
 
     private static function coverageFixture(): array {
