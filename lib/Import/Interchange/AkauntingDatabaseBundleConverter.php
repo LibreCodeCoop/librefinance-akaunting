@@ -805,8 +805,8 @@ final class AkauntingDatabaseBundleConverter {
 
     /**
      * Cash-basis category of one income/expense transaction: the transaction's own Akaunting category, referenced
-     * only when it is a live income/expense category of the same company (what the category qualifier can emit as
-     * live). Anything else carries no reference and is counted by reason under report.derivedUncategorized.<kind>;
+     * only when it is an income/expense category of the same company, live or deleted at the source (imported as
+     * archived history, which the core accepts for historical posting). Anything else carries no reference and is counted by reason under report.derivedUncategorized.<kind>;
      * the derived row itself is never withheld for its category (the core reports it as not posted).
      *
      * @param array<string,array<string,?string>> $categories company-scoped category rows fetched for the page
