@@ -1642,8 +1642,10 @@ final class AkauntingDatabaseBundleConverter {
             }
         }
         $sourceStatus = $row['status'] ?? null;
+        // A draft stays a native draft and a cancellation is cancelled natively; neither becomes an open
+        // obligation. Unknown lifecycle states remain source evidence only.
         $status = match ($sourceStatus) {
-            'open', 'partial', 'paid' => $sourceStatus,
+            'open', 'partial', 'paid', 'draft', 'cancelled' => $sourceStatus,
             'received' => $bill ? 'open' : null,
             'sent' => $bill ? null : 'open',
             default => null,
@@ -1651,8 +1653,6 @@ final class AkauntingDatabaseBundleConverter {
         if (!is_string($sourceStatus) || preg_match('/^[a-z0-9_ -]{1,32}$/D', $sourceStatus) !== 1) {
             $why[] = 'status_unqualified';
         } elseif ($status === null) {
-            // Drafts, cancelled documents and unknown lifecycle states remain
-            // source evidence. Never issue them as open financial obligations.
             $why[] = 'status_not_importable';
         }
         $issue = $this->day($row['issued_at'] ?? null);
@@ -1848,7 +1848,8 @@ final class AkauntingDatabaseBundleConverter {
             $why[] = 'paid_exceeds_total';
         } elseif ($total !== null && is_string($status)) {
             // Display status is never proof of settlement, but it must not contradict the proven amount.
-            if (($status === 'paid' && $paid !== (int)$total) || ($status === 'open' && $paid !== 0)) {
+            if (($status === 'paid' && $paid !== (int)$total)
+                || (in_array($status, ['open', 'draft', 'cancelled'], true) && $paid !== 0)) {
                 $why[] = 'status_contradicts_paid';
             } elseif ($status === 'partial' && ($paid === 0 || $paid === (int)$total)) {
                 $why[] = 'status_contradicts_paid';
