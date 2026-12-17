@@ -424,7 +424,8 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             ['document_item_taxes', 0, 'document_id', '999'],
             ['document_item_taxes', 0, 'document_item_id', '999'],
             ['document_item_taxes', 0, 'rate', '10.1234'],
-            ['taxes', 0, 'type', 'inclusive'],
+            ['taxes', 0, 'type', 'normal'],
+            ['taxes', 0, 'type', 'compound'],
             ['document_totals', 1, 'amount', '1.4900'],
             ['document_items', 0, 'tax', '1.4800'],
             ['document_items', 0, 'tax', '1.5200'],
@@ -434,6 +435,35 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             $invalid['companies'][1][$table][$index][$field] = $value;
             $doc = self::records($converter->convert($invalid, 'synthetic-alpha', self::evidence()), 'invoices')[0];
             self::assertArrayNotHasKey('layout', $doc['fields'], $table . '.' . $field);
+        }
+    }
+
+    public function testInclusiveSourceTaxIsImportedAsWithholdingOnlyWhenTheTotalDeductsIt(): void {
+        // Owner decision 17/12: the source recorded ISS withheld by the customer as an 'inclusive' tax.
+        $converter = new AkauntingDatabaseBundleConverter();
+        $x = self::withheldInvoice();
+        $x['companies'][1]['taxes'][0]['type'] = 'inclusive';
+        $result = $converter->convert($x, 'synthetic-alpha', self::evidence());
+        $doc = self::records($result, 'invoices')[0];
+        self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null);
+        self::assertSame(['total' => '2850', 'subtotal' => '3000', 'tax' => '0', 'paid' => '1250', 'withheld' => '150'],
+            array_column($doc['money'], 'minor', 'role'));
+        $lines = self::records($result, 'invoice_lines');
+        self::assertSame('recorded_withholding', $lines[0]['fields']['tax_evidence']);
+        self::assertSame([100, 50], array_column($lines[0]['fields']['recorded_withholdings'], 'amount_minor'));
+        self::assertSame(['inclusive', 'withholding'], $lines[0]['fields']['evidence']['document']['source_tax_types'] ?? null);
+        self::assertArrayNotHasKey('source_tax_types', $lines[1]['fields']['evidence']['document'] ?? []);
+        // Plain withholding keeps its evidence unchanged.
+        $plain = self::records($converter->convert(self::withheldInvoice(), 'synthetic-alpha', self::evidence()), 'invoice_lines')[0];
+        self::assertArrayNotHasKey('source_tax_types', $plain['fields']['evidence']['document'] ?? []);
+        // A total that does not deduct the inclusive amount (tax added on top or inside the price) stays withheld.
+        foreach (['28.6000', '30.0000', '31.5000'] as $amount) {
+            $y = $x;
+            $y['companies'][1]['documents'][0]['amount'] = $amount;
+            $y['companies'][1]['document_totals'][2]['amount'] = $amount;
+            $doc = self::records($converter->convert($y, 'synthetic-alpha', self::evidence()), 'invoices')[0];
+            self::assertArrayNotHasKey('layout', $doc['fields'], $amount);
+            self::assertContains('subtotal_total_mismatch', $doc['fields']['qualification']['withheld'], $amount);
         }
     }
 

@@ -1931,10 +1931,12 @@ final class AkauntingDatabaseBundleConverter {
                     'id' => $parent['id'], 'role' => $resource === 'bill_lines' ? 'bill' : 'invoice', 'type' => 'parent']],
                 'evidence' => ['jurisdiction' => 'administrator_declared', 'currency' => $ev['currency'],
                     'precision' => $ev['precision'], 'lines' => [], 'payment_count' => 0,
-                    'payment_ids_sha256' => hash('sha256', '[]')]]];
+                    'payment_ids_sha256' => hash('sha256', '[]')]
+                    // Original source tax types, recorded only when one was read as withholding (inclusive).
+                    + ($e['inclusive'] ? ['source_tax_types' => self::sortedKeys($e['sourceTypes'])] : [])]];
     }
 
-    /** @return array{reasons:list<string>,price:?string,quantity:?string,gross:?string,components:array,withheld:int,shortfall:int} */
+    /** @return array{reasons:list<string>,price:?string,quantity:?string,gross:?string,components:array,withheld:int,shortfall:int,inclusive:bool,sourceTypes:array<string,bool>} */
     private function lineEvidence(array $line, int $p, array $context): array {
         $why = [];
         $name = $line['name'] ?? null;
@@ -1982,6 +1984,7 @@ final class AkauntingDatabaseBundleConverter {
         $taxRows = $context['taxLines'][(string)($line['id'] ?? '')] ?? [];
         $components = [];
         $withheld = 0;
+        $sourceTypes = [];
         if ($taxRows !== []) {
             if ($quantity === null || $quantity <= 0 || $gross === null || count($taxRows) > self::MAX_TAX_COMPONENTS) {
                 $why[] = 'tax_evidence_present';
@@ -2002,7 +2005,10 @@ final class AkauntingDatabaseBundleConverter {
                         || ($taxRow['document_item_id'] ?? null) !== ($line['id'] ?? null)
                         || ($taxRow['company_id'] ?? null) !== ($line['company_id'] ?? null)
                         || ($catalog['company_id'] ?? null) !== ($line['company_id'] ?? null)
-                        || ($catalog['type'] ?? null) !== 'withholding'
+                        // 'inclusive' is how the source recorded ISS withheld by the customer: its
+                        // documents bill gross minus that amount, which the document proof requires
+                        // exactly (owner decision 17/12). The source type is kept in the line evidence.
+                        || !in_array($catalog['type'] ?? null, ['withholding', 'inclusive'], true)
                         || preg_match('/^[1-9][0-9]{0,19}$/D', $sourceId) !== 1 || isset($seen[$sourceId])
                         || preg_match('/^[1-9][0-9]{0,19}$/D', $taxId) !== 1
                         || !is_string($label) || trim($label) === '' || strlen($label) > 255
@@ -2014,6 +2020,7 @@ final class AkauntingDatabaseBundleConverter {
                     }
                     $seen[$sourceId] = true;
                     $withheld += (int)$amount;
+                    $sourceTypes[$catalog['type']] = true;
                     $components[] = ['source_id' => $sourceId, 'tax_id' => $taxId,
                         'label' => $label, 'rate_bps' => (int)$rate, 'amount_minor' => (int)$amount];
                 }
@@ -2058,7 +2065,8 @@ final class AkauntingDatabaseBundleConverter {
         return ['reasons' => $why, 'price' => $why === [] ? $price : null,
             'quantity' => $why === [] ? (string)$quantity : null, 'gross' => $why === [] ? $gross : null,
             'components' => $why === [] ? $components : [], 'withheld' => $why === [] ? $withheld : 0,
-            'shortfall' => $why === [] ? $shortfall : 0];
+            'shortfall' => $why === [] ? $shortfall : 0,
+            'inclusive' => $why === [] && isset($sourceTypes['inclusive']), 'sourceTypes' => $sourceTypes];
     }
 
     /**
@@ -2081,6 +2089,13 @@ final class AkauntingDatabaseBundleConverter {
             }
         }
         return $sum;
+    }
+
+    /** @return list<string> */
+    private static function sortedKeys(array $set): array {
+        $keys = array_map('strval', array_keys($set));
+        sort($keys, SORT_STRING);
+        return $keys;
     }
 
     private static function totalEvidence(array $row): array {
