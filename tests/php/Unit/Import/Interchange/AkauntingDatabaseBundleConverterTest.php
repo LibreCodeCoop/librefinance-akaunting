@@ -703,11 +703,21 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame(['Synthetic note', 'source'],
             [$in['fields']->description, $in['fields']->evidence->description_source]);
         $texts = [$tx('10', ['description' => null]), $tx('11', ['description' => str_repeat('é', 300)]),
-            $tx('12', ['description' => " Line one\r\n\tline\u{00A0}two  "])];
+            $tx('12', ['description' => " Line one\r\n\tline\u{00A0}two  "]),
+            $tx('14', ['description' => '']), $tx('15', ['description' => str_repeat('é', 255)]),
+            $tx('16', ['description' => str_repeat('é', 256)])];
         $textReport = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => []];
         $textPage = $converter->convertPage(1, 'transactions', $texts, $lookup, 'synthetic-alpha:1',
             self::CUTOFF, $textReport, $ev, null, true);
-        $this->assertSame(['10', '11', '12'], array_column($textPage['movements'], 'id'));
+        $this->assertSame(['10', '11', '12', '14', '15', '16'], array_column($textPage['movements'], 'id'));
+        [, , , $empty, $exact, $over] = $textPage['movements'];
+        $this->assertSame(['Akaunting transaction AKA-TX-14', 'derived_from_transaction_id'],
+            [$empty['fields']->description, $empty['fields']->evidence->description_source]);
+        // 255 characters (510 bytes) are copied unchanged; 256 are cut.
+        $this->assertSame([str_repeat('é', 255), 'source'],
+            [$exact['fields']->description, $exact['fields']->evidence->description_source]);
+        $this->assertSame([str_repeat('é', 254) . '…', 'truncated_from_source'],
+            [$over['fields']->description, $over['fields']->evidence->description_source]);
         $this->assertArrayNotHasKey('movements', $textReport['derivedWithheld'] ?? []);
         [$absent, $long, $control] = $textPage['movements'];
         // Absent text: deterministic, derived only from the transaction id.

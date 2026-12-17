@@ -2410,7 +2410,8 @@ final class AkauntingDatabaseBundleConverter {
             return [null, null];
         }
         if (mb_strlen($text, 'UTF-8') <= 255) {
-            return [$text, 'normalized_from_source'];
+            // Multibyte text within 255 characters but over 255 bytes is copied unchanged.
+            return [$text, $text === $value ? 'source' : 'normalized_from_source'];
         }
         return [rtrim(mb_substr($text, 0, 254, 'UTF-8'), ' ') . '…', 'truncated_from_source'];
     }
