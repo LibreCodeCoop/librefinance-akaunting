@@ -365,7 +365,7 @@ final class AkauntingDatabaseBundleConverter {
         foreach ($tables['contacts'] ?? [] as $id => $row) {
             $contactType[$id] = $row['type'] ?? null;
             $state = self::contactLifecycle($row);
-            $contactLifecycle[$id] = $state;
+            $contactLifecycle[$id] = self::documentPartyLifecycle($row);
             if ($this->qualify('contacts', $row, [], $state, ['contactRoles' => $contactRoles])[0] !== null) {
                 $contactQualified[$id] = true;
             }
@@ -379,6 +379,7 @@ final class AkauntingDatabaseBundleConverter {
             'cutoff' => $cutoff, 'contactLifecycle' => $contactLifecycle, 'lines' => [], 'taxDocs' => [],
             'taxLines' => [], 'taxCatalog' => [], 'payments' => [], 'contactQualified' => $contactQualified, 'docQualified' => [],
             'contactRoles' => $contactRoles, 'documentRows' => array_map(static fn(array $d): array => $d, $tables['documents'] ?? []),
+            'deletedCategories' => self::deletedIds($tables['categories'] ?? []),
             // Exact, company-scoped, bounded source lookup of a derived code/SKU: any other row carrying exactly
             // that value (live, archived or deleted) is a collision. A failing lookup fails the page closed.
             // The lookup is batched once per page and resource (at most 10 derived values, the page limit), not
@@ -1100,7 +1101,7 @@ final class AkauntingDatabaseBundleConverter {
         }
         $contactLifecycle = [];
         foreach ($tables['contacts'] ?? [] as $c) {
-            $contactLifecycle[(string)$c['id']] = self::contactLifecycle($c);
+            $contactLifecycle[(string)$c['id']] = self::documentPartyLifecycle($c);
         }
         $invoiceParties = [];
         foreach ($tables['documents'] ?? [] as $d) {
@@ -1198,6 +1199,7 @@ final class AkauntingDatabaseBundleConverter {
             'evidence' => $evidence, 'cutoff' => $cutoff, 'contactLifecycle' => $contactLifecycle, 'lines' => $lines,
             'taxDocs' => $taxDocs, 'taxLines' => $taxLines, 'taxCatalog' => array_column($tables['taxes'] ?? [], null, 'id'),
             'payments' => $payments, 'contactRoles' => $contactRoles, 'documentRows' => $documentRows,
+            'deletedCategories' => self::deletedIds($tables['categories'] ?? []),
             'contactQualified' => [], 'docQualified' => [],
             'collide' => static fn(string $resource, string $value, string $id): bool
                 => isset($known[$resource][$value]) || ($resource === 'documents' && isset($known['documents']["\0omitted"]))];
@@ -1619,6 +1621,29 @@ final class AkauntingDatabaseBundleConverter {
     }
 
     /**
+     * A contact's lifecycle as a document party: as contactLifecycle(), except that a contact deleted at the
+     * source is `deleted`. Only a document that is itself archived history may name such a contact (directly or
+     * through a same-name merge); a live document naming it stays withheld, as before archived history existed.
+     */
+    private static function documentPartyLifecycle(array $row): string {
+        return ($row['deleted_at'] ?? null) !== null ? 'deleted' : self::contactLifecycle($row);
+    }
+
+    /**
+     * IDs (as strings) of the given source rows that were deleted at the source.
+     *
+     * @param iterable<array<string,mixed>> $rows
+     * @return array<string,true>
+     */
+    private static function deletedIds(iterable $rows): array {
+        $deleted = [];
+        foreach ($rows as $row) {
+            if (($row['deleted_at'] ?? null) !== null) $deleted[(string)($row['id'] ?? '')] = true;
+        }
+        return $deleted;
+    }
+
+    /**
      * Canonical NeutralRecordLayout fields for the resources whose required evidence the source can supply
      * (categories, contacts). Values are copied as-is: no trimming, case-folding or inference.
      *
@@ -1927,16 +1952,20 @@ final class AkauntingDatabaseBundleConverter {
         }
         // A merged employee's document names the same-name contact it was merged into (see contactRoles()).
         $sourceContact = null;
+        // A contact deleted at the source is a party only of archived history (checked before any merge).
+        $partyDeleted = $counterparty !== null
+            && ($context['contactLifecycle'][$counterparty['id']] ?? null) === 'deleted';
         if ($counterparty !== null && isset($context['contactRoles']['alias'][$counterparty['id']])) {
             $sourceContact = $counterparty['id'];
             $counterparty['id'] = $context['contactRoles']['alias'][$counterparty['id']];
         }
         // Purchases: vendor or employee-as-payee; sales: customer; either one for a contact with both proven
-        // roles. Active or archived (historical document; no new live authorization). Deleted or unknown
-        // lifecycle is never proof.
+        // roles. Active or archived (historical document; no new live authorization). Unknown lifecycle is never
+        // proof; a contact deleted at the source is a party only of a document that is archived history too.
         $expected = $bill ? ['vendor', 'employee'] : ['customer'];
-        $allowedState = ['active', 'archived'];
+        $allowedState = $archived ? ['active', 'archived', 'deleted'] : ['active', 'archived'];
         if ($counterparty === null
+            || ($partyDeleted && !$archived)
             || (!in_array($context['contactType'][$counterparty['id']] ?? null, $expected, true)
                 && ($context['contactRoles']['kind'][$counterparty['id']] ?? null) !== 'both')
             || !in_array($context['contactLifecycle'][$counterparty['id']] ?? 'unknown', $allowedState, true)
@@ -2110,8 +2139,11 @@ final class AkauntingDatabaseBundleConverter {
         }
         // The source category (resolved in this company, parent or leaf) only classifies the document; the core
         // decides whether it can be carried and reports it otherwise, never withholding the document for it.
+        // A live document never carries a category deleted at the source (it stays in fields.observed only), so
+        // live output is the same as before deleted categories were imported as archived history.
         $categoryRefs = array_values(array_filter($references, static fn(array $ref): bool
-            => $ref['role'] === 'category' && $ref['resource'] === 'categories'));
+            => $ref['role'] === 'category' && $ref['resource'] === 'categories'
+                && ($archived || !isset($context['deletedCategories'][(string)$ref['id']]))));
         return [$canonical, [], ['money' => $money,
             'references' => [['workspaceId' => $counterparty['workspaceId'], 'resource' => 'contacts',
                 'id' => $counterparty['id'], 'role' => $bill ? 'supplier' : 'customer', 'type' => 'reference'],
@@ -2132,6 +2164,11 @@ final class AkauntingDatabaseBundleConverter {
         }
         if (!isset($context['docQualified'][$docId])) {
             return [null, ['document_not_qualified'], null];
+        }
+        // Only a line that is part of its document as imported (see childOf()): a line left live under a
+        // document deleted at the source, or deleted apart from it, never joins it.
+        if (!self::childOf($context['documentRows'][$docId] ?? ['deleted_at' => false], $row)) {
+            return [null, ['line_not_part_of_document'], null];
         }
         $ev = $context['evidence'];
         $e = $this->lineEvidence($row, $ev['precision'], $context);
