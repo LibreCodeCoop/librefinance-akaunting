@@ -2038,7 +2038,9 @@ final class AkauntingDatabaseBundleConverter {
         // The document proof independently verifies gross minus retention.
         // It may also fall short by part of the document's proven rounding discount (at most a few minor
         // units); the document then requires the shortfalls of all its lines to add up to that discount.
-        $allowance = $this->centDiscount($context['totals'][(string)($line['document_id'] ?? '')] ?? [], $p) ?? 0;
+        // Only for a positive quantity: on a negative line a shortfall would move the total the other way.
+        $allowance = $quantity !== null && $quantity > 0
+            ? ($this->centDiscount($context['totals'][(string)($line['document_id'] ?? '')] ?? [], $p) ?? 0) : 0;
         $shortfall = $gross === null ? 0 : null;
         if ($total !== null && $gross !== null) {
             for ($s = 0; $s <= $allowance; ++$s) {
