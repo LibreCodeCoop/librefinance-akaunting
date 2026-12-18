@@ -1077,6 +1077,41 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         return [$built, $report];
     }
 
+    public function testLiveLineLookupStaysWithinOneSourcePage(): void {
+        // The extractor refuses a live-line bound above one page; 22-line documents must still qualify.
+        $x = self::positive('bill');
+        $template = $x['companies'][1]['document_items'][0];
+        $x['companies'][1]['document_items'] = [];
+        for ($i = 1; $i <= 22; $i++) {
+            $x['companies'][1]['document_items'][] = ['id' => (string)$i, 'price' => '1.0000', 'total' => '1.0000']
+                + $template;
+        }
+        foreach ($x['companies'][1]['document_totals'] as &$total) {
+            if ($total['code'] !== 'tax') $total['amount'] = '22.0000';
+        }
+        unset($total);
+        $x['companies'][1]['documents'][0]['amount'] = '22.0000';
+        $source = $x['companies'][1];
+        $limits = [];
+        $lookup = static function (string $table, string $column, array $ids, ?int $limit = null) use ($source, &$limits): iterable {
+            if ($limit !== null) $limits[] = $limit;
+            $rows = array_values(array_filter($source[$table] ?? [], static fn(array $r): bool =>
+                in_array((string)$r[$column], $ids, true) && $r['company_id'] === '1'));
+            usort($rows, static fn(array $a, array $b): int => [(int)$a[$column], (int)$a['id']] <=> [(int)$b[$column], (int)$b['id']]);
+            yield from $limit === null ? $rows : array_slice($rows, 0, $limit);
+        };
+        $ev = self::evidence()[0];
+        unset($ev['company']);
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => []];
+        $built = (new AkauntingDatabaseBundleConverter())->convertPage(1, 'documents', $source['documents'],
+            $lookup, 'synthetic-alpha:1', self::CUTOFF, $report, $ev, null, true);
+        $this->assertNotSame([], $limits);
+        foreach ($limits as $limit) {
+            $this->assertLessThanOrEqual(\OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema::PAGE, $limit);
+        }
+        $this->assertNotNull($built['bills'][0]['fields']->layout ?? null);
+    }
+
     private static function historicalFixture(string $kind = 'bill'): array {
         $x = self::positive($kind);
         $x['companies'][1]['accounts'][0]['type'] = 'bank';

@@ -82,7 +82,12 @@ final class AkauntingDatabaseBundleConverter {
     private array $contactRoleCache = [];
     /** Largest source discount (minor units) accepted as a rounding residue the document total ignores. */
     private const MAX_CENT_DISCOUNT = 4;
-    private const MAX_DOCUMENT_TAX_ROWS = NeutralRecordLayout::MAX_BILL_LINES * self::MAX_TAX_COMPONENTS;
+    /**
+     * Lines read per live document: one source page (the extractor bounds a live-line lookup to one page), below
+     * the core's technical ceiling (NeutralRecordLayout::MAX_BILL_LINES); the extra row proves "too many".
+     */
+    private const MAX_DOCUMENT_LINES = DatabaseSchema::PAGE - 1;
+    private const MAX_DOCUMENT_TAX_ROWS = self::MAX_DOCUMENT_LINES * self::MAX_TAX_COMPONENTS;
 
     public function __construct(private readonly BundleValidator $validator = new BundleValidator()) {
     }
@@ -448,7 +453,7 @@ final class AkauntingDatabaseBundleConverter {
                 $lineIds = [];
                 $eligibleDocs = [];
                 foreach ($docIds as $id) {
-                    $limit = NeutralRecordLayout::MAX_BILL_LINES + 1;
+                    $limit = self::MAX_DOCUMENT_LINES + 1;
                     // A live document reads only its live lines (bounded in the source query); archived history
                     // reads its lines and keeps the ones deleted together with it.
                     $deletedDocument = ($documents[$id]['deleted_at'] ?? null) !== null;
@@ -2335,7 +2340,7 @@ final class AkauntingDatabaseBundleConverter {
         $matchedTaxes = [];
         if ($lines === []) {
             $why[] = 'lines_not_in_source';
-        } elseif (count($lines) > NeutralRecordLayout::MAX_BILL_LINES) {
+        } elseif (count($lines) > self::MAX_DOCUMENT_LINES) {
             $why[] = 'too_many_lines';
         } else {
             $sum = 0;
@@ -2461,7 +2466,7 @@ final class AkauntingDatabaseBundleConverter {
             // Never together with a cent discount proven outside the total: one cent is never explained twice.
             // With a recorded rounding discount the billed total may instead deduct one unit of it: that unit is
             // the same explicit adjustment line, and the discount is then recorded as inside the total.
-            if (count($lines) < NeutralRecordLayout::MAX_BILL_LINES
+            if (count($lines) < self::MAX_DOCUMENT_LINES
                 && ((abs($residue) === 1 && ($centDiscount ?? 0) === 0)
                     || ($residue === -1 && ($centDiscount ?? 0) >= 1))) {
                 $adjustment = $residue;
