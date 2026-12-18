@@ -2367,8 +2367,10 @@ final class AkauntingDatabaseBundleConverter {
                 $why[] = 'lines_subtotal_mismatch';
             }
             // The lines carry the proven rounding discount in full or not at all (the source also records it
-            // without applying it to any line); never a part of it.
-            if ($lineOk && $shortfall !== 0 && $shortfall !== ($centDiscount ?? 0)) {
+            // without applying it to any line). A part of it is accepted only when the billed total deducts exactly
+            // that part (proven below as the discount on the lines; the rest stays outside the total).
+            $partialShortfall = $lineOk && $shortfall > 1 && $shortfall < ($centDiscount ?? 0);
+            if ($lineOk && $shortfall !== 0 && $shortfall !== ($centDiscount ?? 0) && !$partialShortfall) {
                 $why[] = 'discount_not_zero';
             }
         }
@@ -2458,8 +2460,12 @@ final class AkauntingDatabaseBundleConverter {
         // The cent discount applied on the lines (each line short by its part) and deducted by the billed total:
         // the lines carry it as their discount (owner decision 18/12).
         // A single unit keeps its earlier shape (the explicit adjustment line below), so replays stay stable.
-        $discountOnLines = ($centDiscount ?? 0) > 1 && $shortfall === $centDiscount && $subtotal !== null
-            && $total !== null && (int)$subtotal - $withheld - $shortfall === (int)$total ? $shortfall : 0;
+        $discountOnLines = ($centDiscount ?? 0) > 1 && $shortfall > 1 && $shortfall <= $centDiscount
+            && $subtotal !== null && $total !== null && (int)$subtotal - $withheld - $shortfall === (int)$total
+            ? $shortfall : 0;
+        if (($partialShortfall ?? false) && $discountOnLines === 0) {
+            $why[] = 'discount_not_zero';
+        }
         if ($discountOnLines === 0 && $subtotal !== null && $total !== null
             && (int)$subtotal - $withheld !== (int)$total) {
             $residue = (int)$total - ((int)$subtotal - $withheld);

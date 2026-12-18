@@ -595,6 +595,23 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         // Real source shape (18/12): a discount of a few cents applied on the lines and deducted by the billed
         // total. Owner decision 18/12: the lines carry it as their discount (bound 4 minor units).
         $converter = new AkauntingDatabaseBundleConverter();
+        // Real bill (18/12): 4 recorded, 3 applied on the lines and deducted by the total; 1 stays outside it.
+        $x = self::withheldInvoice();
+        $x['companies'][1]['document_totals'][] = self::row('document_totals', ['id' => '9', 'type' => 'invoice',
+            'document_id' => '1', 'code' => 'discount', 'amount' => '0.0400']);
+        $x['companies'][1]['document_items'][0]['total'] = '9.9700';
+        $x['companies'][1]['documents'][0]['amount'] = '28.4700';
+        $x['companies'][1]['document_totals'][2]['amount'] = '28.4700';
+        $doc = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), 'invoices')[0];
+        self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null);
+        self::assertSame('2847', array_column($doc['money'], 'minor', 'role')['total']);
+        self::assertSame(3, $doc['fields']['evidence']['document']['source_discount_in_total_minor'] ?? null);
+        self::assertSame(1, $doc['fields']['evidence']['document']['source_discount_outside_total_minor'] ?? null);
+        // The same partial shortfall without the total deducting it stays withheld.
+        $x['companies'][1]['documents'][0]['amount'] = '28.4800';
+        $x['companies'][1]['document_totals'][2]['amount'] = '28.4800';
+        $doc = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), 'invoices')[0];
+        self::assertArrayNotHasKey('layout', $doc['fields']);
         foreach (['0.0200' => ['9.9800', 2], '0.0400' => ['9.9600', 4]] as $discount => [$lineTotal, $minor]) {
             $x = self::withheldInvoice();
             $x['companies'][1]['document_totals'][] = self::row('document_totals', ['id' => '9', 'type' => 'invoice',
