@@ -913,6 +913,33 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         return $x;
     }
 
+    public function testPaymentsOfAWithheldActiveDocumentEnterAsStandaloneMovements(): void {
+        foreach (['bill' => ['out', 'bills'], 'invoice' => ['in', 'invoices']] as $kind => [$direction, $resource]) {
+            $x = self::historicalFixture($kind);
+            // The document total no longer matches its lines: the document itself is withheld.
+            $x['companies'][1]['documents'][0]['amount'] = '99.0000';
+            [$built, $report] = $this->deriveDocuments($x);
+            $this->assertNull($built[$resource][0]['fields']->layout ?? null);
+            $this->assertArrayNotHasKey('historical_payments', $built);
+            $this->assertSame(['1'], array_column($built['movements'] ?? [], 'id'));
+            $movement = $built['movements'][0];
+            $this->assertSame('librefinance.neutral.movement.v1', $movement['fields']->layout);
+            $this->assertSame($direction, $movement['fields']->direction);
+            $this->assertSame('withheld_document_payment', $movement['fields']->evidence->method);
+            $this->assertSame('1', $movement['fields']->evidence->withheld_document_id);
+            $this->assertSame([['role' => 'amount', 'minor' => '1250', 'currency' => 'USD', 'scale' => 2]],
+                $movement['money']);
+            // A qualified document keeps its payments as historical payments only.
+            [$qualified] = $this->deriveDocuments(self::historicalFixture($kind));
+            $this->assertArrayNotHasKey('movements', $qualified);
+            // A draft document emits no cash.
+            $draft = $x;
+            $draft['companies'][1]['documents'][0]['status'] = 'draft';
+            [$none] = $this->deriveDocuments($draft);
+            $this->assertArrayNotHasKey('movements', $none);
+        }
+    }
+
     public function testHistoricalPaymentsProjectTheProvenGroupAndWithholdAnythingUnproven(): void {
         foreach (['bill' => ['out', 'bills', 'bill'], 'invoice' => ['in', 'invoices', 'invoice']] as $kind => [$direction, $resource, $role]) {
             [$built, $report] = $this->deriveDocuments(self::historicalFixture($kind));

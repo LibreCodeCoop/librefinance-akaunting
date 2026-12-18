@@ -542,8 +542,78 @@ final class AkauntingDatabaseBundleConverter {
             if ($payments !== []) {
                 $built['historical_payments'] = $payments;
             }
+            // Cash history of an ACTIVE document that is itself withheld (owner decision 18/12): its payments
+            // still enter as standalone movements, so bank balances match the source while the document waits.
+            foreach ($this->withheldDocumentMovements($label, $built, $evidence, $cutoff, $report, $lookup, $fetch,
+                $tables) as $movement) {
+                $built['movements'][] = $movement;
+            }
         }
         return $built;
+    }
+
+    /**
+     * Payments of active source documents that are withheld (no canonical layout) as standalone movements: each
+     * related transaction goes through the same movement() rules as an undocumented one, except that its
+     * document link is allowed and kept in evidence (withheld_document_id). A deleted or draft document, or a
+     * document that qualifies (its payments are historical payments), emits nothing here.
+     *
+     * @param array<string,list<array>> $built
+     * @return list<array<string,mixed>>
+     */
+    private function withheldDocumentMovements(string $label, array $built, array $ev, string $cutoff,
+        array &$report, callable $lookup, callable $fetch, array &$tables): array {
+        $ids = [];
+        foreach (['bills', 'invoices'] as $resource) {
+            foreach ($built[$resource] ?? [] as $record) {
+                if (($record['state'] ?? null) === 'active' && !isset($record['fields']->layout)
+                    && ($tables['documents'][(string)$record['id']]['deleted_at'] ?? null) === null
+                    && ($tables['documents'][(string)$record['id']]['status'] ?? null) !== 'draft') {
+                    $ids[] = (string)$record['id'];
+                }
+            }
+        }
+        if ($ids === []) {
+            return [];
+        }
+        usort($ids, self::compareId(...));
+        $cursor = new RelatedRowCursor($this->annotateLegs($lookup('transactions', 'document_id', $ids), $lookup),
+            'document_id');
+        $rows = [];
+        foreach ($ids as $id) {
+            foreach ($cursor->forId($id) as $tx) {
+                if (count($rows[$id] ?? []) >= 100) {
+                    break;
+                }
+                $rows[$id][] = $tx;
+            }
+        }
+        $accountIds = [];
+        $categoryIds = [];
+        foreach ($rows as $group) {
+            foreach ($group as $tx) {
+                $accountIds[] = (string)($tx['account_id'] ?? '');
+                $categoryIds[] = (string)($tx['category_id'] ?? '');
+            }
+        }
+        $fetch('accounts', $accountIds);
+        $fetch('categories', $categoryIds);
+        $out = [];
+        foreach ($rows as $id => $group) {
+            foreach ($group as $tx) {
+                if ((string)($tx['document_id'] ?? '') !== (string)$id
+                    || ($tx['company_id'] ?? null) !== ($tables['documents'][(string)$id]['company_id'] ?? null)) {
+                    continue;
+                }
+                $movement = $this->movement($label, $tx, $tables['accounts'] ?? [], $tables['categories'] ?? [], $ev,
+                    $cutoff, $report, (string)$id);
+                if ($movement !== null) {
+                    $out[] = $movement;
+                }
+            }
+        }
+        usort($out, static fn(array $a, array $b): int => self::compareId($a['id'], $b['id']));
+        return $out;
     }
 
     /**
@@ -744,7 +814,7 @@ final class AkauntingDatabaseBundleConverter {
      * @return ?array<string,mixed>
      */
     private function movement(string $label, array $row, array $accounts, array $categories, array $ev, string $cutoff,
-        array &$report): ?array {
+        array &$report, ?string $withheldDocument = null): ?array {
         $reason = static function (string $why) use (&$report): ?array {
             $report['derivedWithheld']['movements'][$why] = ($report['derivedWithheld']['movements'][$why] ?? 0) + 1;
             return null;
@@ -756,7 +826,7 @@ final class AkauntingDatabaseBundleConverter {
         if (($row['deleted_at'] ?? null) !== null) {
             return $reason('state_not_active');
         }
-        if (!in_array($row['document_id'] ?? null, [null, '', '0'], true)) {
+        if (!in_array($row['document_id'] ?? null, [null, '', '0'], true) && $withheldDocument === null) {
             return $reason('document_linked');
         }
         if (($row['currency_code'] ?? null) !== $ev['currency']
@@ -806,10 +876,12 @@ final class AkauntingDatabaseBundleConverter {
             'kind' => 'bank_evidence', 'state' => 'active', 'createdAt' => $createdAt, 'updatedAt' => $updatedAt,
             'money' => $money, 'references' => $references, 'artifacts' => [],
             'fields' => (object)($canonical + [
-                'evidence' => (object)['table' => 'transactions', 'protocol' => DatabaseSchema::PROTOCOL,
-                    'method' => 'ordinary_income_expense_row', 'source_attested' => false,
+                'evidence' => (object)(['table' => 'transactions', 'protocol' => DatabaseSchema::PROTOCOL,
+                    'method' => $withheldDocument === null ? 'ordinary_income_expense_row'
+                        : 'withheld_document_payment', 'source_attested' => false,
                     'settlement_id' => $id, 'description_source' => $descriptionSource,
-                    'precision' => $ev['precision']]])];
+                    'precision' => $ev['precision']]
+                    + ($withheldDocument === null ? [] : ['withheld_document_id' => $withheldDocument]))])];
     }
 
     /**
