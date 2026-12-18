@@ -2338,7 +2338,8 @@ final class AkauntingDatabaseBundleConverter {
         $documentPayments = $context['payments'][$id] ?? [];
         $documentPayments = is_array($documentPayments) ? $documentPayments : iterator_to_array($documentPayments, false);
         $inclusiveFromPayment = $bill || $status !== 'paid' || $subtotal === null || ($centDiscount ?? 0) !== 0
-            ? null : $this->inclusiveFromPayment($row, $lines, $documentPayments, (int)$subtotal, $p, $context);
+            || $total === null
+            ? null : $this->inclusiveFromPayment($row, $lines, $documentPayments, (int)$subtotal, (int)$total, $p, $context);
         if ($inclusiveFromPayment !== null) {
             $context['inclusiveFromPayment'] = $inclusiveFromPayment['rows'];
         }
@@ -2441,6 +2442,10 @@ final class AkauntingDatabaseBundleConverter {
         // The ISS the customer actually withheld, proven by the payment (owner decision 18/12, see
         // inclusiveFromPayment()): the billed total is what was received; the source rows stay in evidence.
         $inclusiveProven = $inclusiveFromPayment !== null && $paid === (int)$subtotal - $withheld;
+        if ($inclusiveFromPayment !== null && !$inclusiveProven) {
+            // The lines were read with the proven amount: never let them disagree with an unproven document.
+            $why[] = 'tax_component_total_mismatch';
+        }
         if ($inclusiveProven) {
             $sourceTotalBeforeInclusive = $total;
             $total = (string)$paid;
@@ -2816,8 +2821,8 @@ final class AkauntingDatabaseBundleConverter {
      *
      * @return ?array{rows:array<string,int>,source:int}
      */
-    private function inclusiveFromPayment(array $row, array $lines, array $payments, int $subtotal, int $p,
-        array $context): ?array {
+    private function inclusiveFromPayment(array $row, array $lines, array $payments, int $subtotal, int $sourceTotal,
+        int $p, array $context): ?array {
         if (count($lines) !== 1) {
             return null;
         }
@@ -2861,6 +2866,11 @@ final class AkauntingDatabaseBundleConverter {
                 return null;
             }
             $paid += (int)$amount;
+        }
+        // Only where the recorded rows do not prove the billed total themselves: a consistent document keeps its
+        // own reading (an overpayment there stays an overpayment, see historicalPayments()).
+        if (abs($sourceTotal - ($subtotal - $others - $inclusive[1])) <= 1) {
+            return null;
         }
         $proven = $subtotal - $others - $paid;
         if ($paid <= 0 || $proven <= 0 || $proven >= $inclusive[1]) {

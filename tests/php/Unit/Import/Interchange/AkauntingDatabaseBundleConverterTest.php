@@ -706,12 +706,28 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         self::assertSame([600, 130, 300], array_column($line['fields']['recorded_withholdings'], 'amount_minor'));
         // Received more than the gross minus the other withholdings, or less than the recorded amount allows:
         // nothing is proven and the document stays withheld.
-        foreach (['192.7000', '179.7000'] as $received) {
+        foreach (['192.7000' => 'status_contradicts_paid', '179.7000' => 'tax_component_total_mismatch'] as $received => $why) {
             $x['companies'][1]['transactions'][0]['amount'] = $received;
             $doc = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()),
                 'invoices')[0];
             self::assertArrayNotHasKey('layout', $doc['fields'], $received);
+            self::assertContains($why, $doc['fields']['qualification']['withheld'] ?? [], $received);
         }
+        // A consistent document (its rows prove its billed total) paid above that total keeps its own reading: an
+        // overpayment, never a reinterpreted ISS.
+        $x['companies'][1]['documents'][0]['amount'] = '182.7000';
+        $x['companies'][1]['document_items'][0]['tax'] = '17.3000';
+        $x['companies'][1]['document_totals'][1]['amount'] = '17.3000';
+        $x['companies'][1]['document_totals'][2]['amount'] = '182.7000';
+        $x['companies'][1]['transactions'][0]['amount'] = '189.7000';
+        $doc = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()),
+            'invoices')[0];
+        self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null,
+            json_encode($doc['fields']['qualification'] ?? null));
+        self::assertSame(['total' => '18270', 'subtotal' => '20000', 'tax' => '0', 'paid' => '18270', 'withheld' => '1730'],
+            array_column($doc['money'], 'minor', 'role'));
+        self::assertSame(700, $doc['fields']['evidence']['document']['overpaid_minor'] ?? null);
+        self::assertArrayNotHasKey('inclusive_from_payment', $doc['fields']['evidence']['document']);
     }
 
     public function testPaidDocumentTotalOneUnitFromTheSettledAmountTakesTheSettledAmount(): void {
