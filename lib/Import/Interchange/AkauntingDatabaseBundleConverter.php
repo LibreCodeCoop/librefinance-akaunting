@@ -558,7 +558,8 @@ final class AkauntingDatabaseBundleConverter {
     }
 
     /**
-     * Payments of active source documents that are withheld (no canonical layout) as standalone movements: each
+     * Payments of active, non-draft source documents with no historical payments emitted on this page (withheld
+     * documents, or qualified ones whose payment group could not be proven) as standalone movements: each
      * related transaction goes through the same movement() rules as an undocumented one, except that its
      * document link is allowed and kept in evidence (withheld_document_id). A deleted or draft document, or a
      * document whose payments are emitted as historical payments, emits nothing here. A document with more than
@@ -803,9 +804,10 @@ final class AkauntingDatabaseBundleConverter {
             foreach ($built as $payment) {
                 $out[] = $payment;
             }
-            foreach ($uncategorized['derivedUncategorized']['historical_payments'] ?? [] as $why => $n) {
-                $report['derivedUncategorized']['historical_payments'][$why]
-                    = ($report['derivedUncategorized']['historical_payments'][$why] ?? 0) + $n;
+            // $why is the withheld-reason closure above: the loop must not overwrite it.
+            foreach ($uncategorized['derivedUncategorized']['historical_payments'] ?? [] as $cause => $n) {
+                $report['derivedUncategorized']['historical_payments'][$cause]
+                    = ($report['derivedUncategorized']['historical_payments'][$cause] ?? 0) + $n;
             }
         }
         usort($out, static fn(array $a, array $b): int => self::compareId($a['id'], $b['id']));
