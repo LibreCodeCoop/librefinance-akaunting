@@ -2334,6 +2334,15 @@ final class AkauntingDatabaseBundleConverter {
         }
         $lines = array_values(array_filter($context['lines'][$id] ?? [],
             static fn(array $l): bool => self::childOf($row, $l)));
+        // The payments are read twice (the inclusive proof below, then the paid sum): keep them as a list.
+        $documentPayments = $context['payments'][$id] ?? [];
+        $documentPayments = is_array($documentPayments) ? $documentPayments : iterator_to_array($documentPayments, false);
+        $inclusiveFromPayment = $bill || $status !== 'paid' || $subtotal === null || ($centDiscount ?? 0) !== 0
+            || $total === null
+            ? null : $this->inclusiveFromPayment($row, $lines, $documentPayments, (int)$subtotal, (int)$total, $p, $context);
+        if ($inclusiveFromPayment !== null) {
+            $context['inclusiveFromPayment'] = $inclusiveFromPayment['rows'];
+        }
         $lineIds = [];
         $withheld = 0;
         $shortfall = 0;
@@ -2379,7 +2388,7 @@ final class AkauntingDatabaseBundleConverter {
         $paymentHash = hash_init('sha256');
         hash_update($paymentHash, '[');
         $paymentReasons = [];
-        foreach ($context['payments'][$id] ?? [] as $tx) {
+        foreach ($documentPayments as $tx) {
             // Live payments of a live document; the payments deleted together with an archived document (a live
             // payment naming a deleted document still moved the account and stays a movement, not paid proof).
             if (!self::childOf($row, $tx)) {
@@ -2430,7 +2439,19 @@ final class AkauntingDatabaseBundleConverter {
         // exactly, a difference of one minor unit in the rows is that rounding (evidence keeps the row sum).
         $taxRowsRounded = $subtotal !== null && $total !== null && $withheld > 0
             && abs($taxRowSum - $withheld) === 1 && (int)$subtotal - $withheld === (int)$total;
-        if (($taxRowSum !== $withheld && !$taxRowsRounded) || $withheld > NeutralRecordLayout::MAX_AMOUNT) {
+        // The ISS the customer actually withheld, proven by the payment (owner decision 18/12, see
+        // inclusiveFromPayment()): the billed total is what was received; the source rows stay in evidence.
+        $inclusiveProven = $inclusiveFromPayment !== null && $paid === (int)$subtotal - $withheld;
+        if ($inclusiveFromPayment !== null && !$inclusiveProven) {
+            // The lines were read with the proven amount: never let them disagree with an unproven document.
+            $why[] = 'tax_component_total_mismatch';
+        }
+        if ($inclusiveProven) {
+            $sourceTotalBeforeInclusive = $total;
+            $total = (string)$paid;
+        }
+        if (($taxRowSum !== $withheld && !$taxRowsRounded && !$inclusiveProven)
+            || $withheld > NeutralRecordLayout::MAX_AMOUNT) {
             $why[] = 'tax_not_zero';
             $why[] = 'tax_component_total_mismatch';
         }
@@ -2555,11 +2576,19 @@ final class AkauntingDatabaseBundleConverter {
         if ($taxRowsRounded && $taxRowSum !== $withheld) {
             $evidence['source_tax_rows_minor'] = $taxRowSum;
         }
+        if ($inclusiveProven) {
+            $evidence['inclusive_from_payment'] = array_map(static fn(string|int $taxRow, int $minor): array
+                => ['tax_row_id' => (string)$taxRow, 'amount_minor' => $minor],
+                array_keys($inclusiveFromPayment['rows']), array_values($inclusiveFromPayment['rows']));
+            $evidence['source_inclusive_tax_minor'] = $inclusiveFromPayment['source'];
+            $evidence['source_tax_rows_minor'] = $taxRowSum;
+            $evidence['source_total_minor'] = (int)$sourceTotalBeforeInclusive;
+        }
         if ($withholdingDropped) {
             $evidence['withholding_not_withheld'] = true;
             $evidence['source_withheld_minor'] = $sourceWithheld;
         }
-        if ($sourceTotal !== $total) {
+        if ($sourceTotal !== $total && !$inclusiveProven) {
             $evidence['source_total_minor'] = (int)$sourceTotal;
         }
         if ($sourcePaid !== $paid) {
@@ -2603,6 +2632,13 @@ final class AkauntingDatabaseBundleConverter {
             return [null, ['line_not_part_of_document'], null];
         }
         $ev = $context['evidence'];
+        $qualifiedDoc = $context['docQualified'][$docId];
+        $proven = is_object($qualifiedDoc) && is_array($qualifiedDoc->inclusive_from_payment ?? null)
+            ? $qualifiedDoc->inclusive_from_payment : [];
+        foreach ($proven as $entry) {
+            $entry = (array)$entry;
+            $context['inclusiveFromPayment'][(string)($entry['tax_row_id'] ?? '')] = (int)($entry['amount_minor'] ?? 0);
+        }
         $e = $this->lineEvidence($row, $ev['precision'], $context);
         if ($e['reasons'] !== []) {
             return [null, $e['reasons'], null];
@@ -2687,6 +2723,7 @@ final class AkauntingDatabaseBundleConverter {
         $components = [];
         $withheld = 0;
         $sourceTypes = [];
+        $proven = false;
         if ($taxRows !== []) {
             if ($quantity === null || $quantity <= 0 || $gross === null || count($taxRows) > self::MAX_TAX_COMPONENTS) {
                 $why[] = 'tax_evidence_present';
@@ -2721,6 +2758,10 @@ final class AkauntingDatabaseBundleConverter {
                         break;
                     }
                     $seen[$sourceId] = true;
+                    if (isset($context['inclusiveFromPayment'][$sourceId])) {
+                        $amount = (string)$context['inclusiveFromPayment'][$sourceId];
+                        $proven = true;
+                    }
                     $withheld += (int)$amount;
                     $sourceTypes[$catalog['type']] = true;
                     $components[] = ['source_id' => $sourceId, 'tax_id' => $taxId,
@@ -2735,7 +2776,7 @@ final class AkauntingDatabaseBundleConverter {
         $lineTax = null;
         if ($tax === null) {
             $why[] = 'tax_ambiguous';
-        } elseif (abs((int)$tax) !== $withheld) {
+        } elseif (abs((int)$tax) !== $withheld && !$proven) {
             if ($components !== [] && $withheld > 0 && abs(abs((int)$tax) - $withheld) === 1) {
                 $lineTax = abs((int)$tax);
             } else {
@@ -2769,6 +2810,73 @@ final class AkauntingDatabaseBundleConverter {
             'components' => $why === [] ? $components : [], 'withheld' => $why === [] ? $withheld : 0,
             'shortfall' => $why === [] ? $shortfall : 0,
             'inclusive' => $why === [] && isset($sourceTypes['inclusive']), 'sourceTypes' => $sourceTypes];
+    }
+
+    /**
+     * A paid sales invoice with one line whose single 'inclusive' tax row (the ISS the customer withholds, see
+     * lineEvidence()) records an amount the payment contradicts: the line gross minus the other withholdings minus
+     * the amount received is a positive amount below the recorded one. That proven amount is what the customer
+     * withheld; the document is imported with it and with the received amount as its total (owner decision 18/12:
+     * import it for reference without changing any balance, its payment is the cash already recorded).
+     *
+     * @return ?array{rows:array<string,int>,source:int}
+     */
+    private function inclusiveFromPayment(array $row, array $lines, array $payments, int $subtotal, int $sourceTotal,
+        int $p, array $context): ?array {
+        if (count($lines) !== 1) {
+            return null;
+        }
+        $line = $lines[0];
+        $gross = $this->scaled($line['price'] ?? null, $p);
+        if ($gross === null || ($line['quantity'] ?? null) === null || $this->zero((string)$line['quantity']) !== false
+            || (float)$line['quantity'] !== 1.0 || (int)$gross !== $subtotal
+            || ($line['discount_rate'] ?? null) !== null && $this->zero((string)$line['discount_rate']) !== true) {
+            return null;
+        }
+        $others = 0;
+        $inclusive = null;
+        foreach ($context['taxLines'][(string)($line['id'] ?? '')] ?? [] as $taxRow) {
+            $type = $context['taxCatalog'][(string)($taxRow['tax_id'] ?? '')]['type'] ?? null;
+            $amount = $this->scaled($taxRow['amount'] ?? null, $p);
+            if ($amount === null || !in_array($type, ['withholding', 'inclusive'], true)) {
+                return null;
+            }
+            if ($type === 'inclusive') {
+                if ($inclusive !== null) {
+                    return null;
+                }
+                $inclusive = [(string)$taxRow['id'], (int)$amount];
+            } else {
+                $others += (int)$amount;
+            }
+        }
+        if ($inclusive === null) {
+            return null;
+        }
+        $paid = 0;
+        foreach ($payments as $tx) {
+            if (!self::childOf($row, $tx)) {
+                continue; // not a payment of this document as imported (see the paid sum in qualifyDocument())
+            }
+            if (($tx['type'] ?? null) !== 'income' || ($tx['currency_code'] ?? null) !== ($row['currency_code'] ?? null)) {
+                return null;
+            }
+            $amount = $this->scaled($tx['amount'] ?? null, $p);
+            if ($amount === null) {
+                return null;
+            }
+            $paid += (int)$amount;
+        }
+        // Only where the recorded rows do not prove the billed total themselves: a consistent document keeps its
+        // own reading (an overpayment there stays an overpayment, see historicalPayments()).
+        if (abs($sourceTotal - ($subtotal - $others - $inclusive[1])) <= 1) {
+            return null;
+        }
+        $proven = $subtotal - $others - $paid;
+        if ($paid <= 0 || $proven <= 0 || $proven >= $inclusive[1]) {
+            return null;
+        }
+        return ['rows' => [$inclusive[0] => $proven], 'source' => $inclusive[1]];
     }
 
     /**

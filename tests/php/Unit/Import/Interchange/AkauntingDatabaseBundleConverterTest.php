@@ -662,6 +662,74 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         self::assertArrayNotHasKey('layout', $doc['fields']);
     }
 
+    public function testInclusiveTaxContradictedByThePaymentTakesTheAmountTheCustomerWithheld(): void {
+        // Owner decision 18/12: imported for reference without changing any balance. One line, two withholdings
+        // and an 'inclusive' ISS whose recorded amount the payment contradicts: the customer withheld only the
+        // rest, which the payment proves; the billed total is what was received.
+        $x = self::positive('invoice');
+        $c = &$x['companies'][1];
+        $c['documents'][0]['status'] = 'paid';
+        $c['documents'][0]['amount'] = '202.7000';
+        $c['document_items'] = [array_replace($c['document_items'][0], ['price' => '200.0000', 'total' => '200.0000',
+            'tax' => '2.7000'])];
+        $c['document_totals'][0]['amount'] = '200.0000';
+        $c['document_totals'][1]['amount'] = '2.7000';
+        $c['document_totals'][2]['amount'] = '202.7000';
+        $c['taxes'] = [
+            self::row('taxes', ['id' => '21', 'name' => 'Synthetic C', 'type' => 'withholding', 'rate' => '3']),
+            self::row('taxes', ['id' => '23', 'name' => 'Synthetic P', 'type' => 'withholding', 'rate' => '0.65']),
+            self::row('taxes', ['id' => '24', 'name' => 'Synthetic ISS', 'type' => 'inclusive', 'rate' => '2']),
+        ];
+        $c['document_item_taxes'] = [
+            self::row('document_item_taxes', ['id' => '1', 'type' => 'invoice', 'document_id' => '1',
+                'document_item_id' => '1', 'tax_id' => '21', 'name' => 'Recorded C', 'rate' => '3.0000', 'amount' => '6.0000']),
+            self::row('document_item_taxes', ['id' => '2', 'type' => 'invoice', 'document_id' => '1',
+                'document_item_id' => '1', 'tax_id' => '23', 'name' => 'Recorded P', 'rate' => '0.6500', 'amount' => '1.3000']),
+            self::row('document_item_taxes', ['id' => '3', 'type' => 'invoice', 'document_id' => '1',
+                'document_item_id' => '1', 'tax_id' => '24', 'name' => 'Recorded ISS', 'rate' => '2.0000', 'amount' => '10.0000']),
+        ];
+        $c['transactions'][0]['amount'] = '189.7000';
+        unset($c);
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $doc = self::records($result, 'invoices')[0];
+        self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null,
+            json_encode($doc['fields']['qualification'] ?? null));
+        self::assertSame(['total' => '18970', 'subtotal' => '20000', 'tax' => '0', 'paid' => '18970', 'withheld' => '1030'],
+            array_column($doc['money'], 'minor', 'role'));
+        $evidence = $doc['fields']['evidence']['document'];
+        self::assertSame([['tax_row_id' => '3', 'amount_minor' => 300]], $evidence['inclusive_from_payment'] ?? null);
+        self::assertSame(1000, $evidence['source_inclusive_tax_minor'] ?? null);
+        self::assertSame(20270, $evidence['source_total_minor'] ?? null);
+        $line = self::records($result, 'invoice_lines')[0];
+        self::assertSame('recorded_withholding', $line['fields']['tax_evidence'] ?? null,
+            json_encode($line['fields']['qualification'] ?? null));
+        self::assertSame([600, 130, 300], array_column($line['fields']['recorded_withholdings'], 'amount_minor'));
+        // Received more than the gross minus the other withholdings, or less than the recorded amount allows:
+        // nothing is proven and the document stays withheld.
+        foreach (['192.7000' => 'status_contradicts_paid', '179.7000' => 'tax_component_total_mismatch'] as $received => $why) {
+            $x['companies'][1]['transactions'][0]['amount'] = $received;
+            $doc = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()),
+                'invoices')[0];
+            self::assertArrayNotHasKey('layout', $doc['fields'], $received);
+            self::assertContains($why, $doc['fields']['qualification']['withheld'] ?? [], $received);
+        }
+        // A consistent document (its rows prove its billed total) paid above that total keeps its own reading: an
+        // overpayment, never a reinterpreted ISS.
+        $x['companies'][1]['documents'][0]['amount'] = '182.7000';
+        $x['companies'][1]['document_items'][0]['tax'] = '17.3000';
+        $x['companies'][1]['document_totals'][1]['amount'] = '17.3000';
+        $x['companies'][1]['document_totals'][2]['amount'] = '182.7000';
+        $x['companies'][1]['transactions'][0]['amount'] = '189.7000';
+        $doc = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()),
+            'invoices')[0];
+        self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null,
+            json_encode($doc['fields']['qualification'] ?? null));
+        self::assertSame(['total' => '18270', 'subtotal' => '20000', 'tax' => '0', 'paid' => '18270', 'withheld' => '1730'],
+            array_column($doc['money'], 'minor', 'role'));
+        self::assertSame(700, $doc['fields']['evidence']['document']['overpaid_minor'] ?? null);
+        self::assertArrayNotHasKey('inclusive_from_payment', $doc['fields']['evidence']['document']);
+    }
+
     public function testPaidDocumentTotalOneUnitFromTheSettledAmountTakesTheSettledAmount(): void {
         $x = self::withheldInvoice();
         $x['companies'][1]['documents'][0]['status'] = 'paid';
