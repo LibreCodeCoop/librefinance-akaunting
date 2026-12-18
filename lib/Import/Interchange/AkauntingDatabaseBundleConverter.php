@@ -49,7 +49,7 @@ final class AkauntingDatabaseBundleConverter {
         'taxes', 'document_totals', 'document_item_taxes', 'item_taxes', 'transfers', 'reconciliations',
         'currencies', 'media'];
     /** Additive projections emitted only by stream()/convertPage(derive: true); never counted as source rows. */
-    private const DERIVED = ['movements', 'transfer_legs', 'historical_payments'];
+    private const DERIVED = ['movements', 'transfer_legs', 'historical_payments', 'statement_closings'];
     /** Master resources whose rows soft-deleted at the source are imported as archived history. */
     private const ARCHIVED_WHEN_DELETED = ['contacts', 'categories', 'items', 'bills', 'invoices'];
     /**
@@ -60,6 +60,7 @@ final class AkauntingDatabaseBundleConverter {
     private const DELETED_WITH_DOCUMENT_SECONDS = 60;
     private const HISTORICAL_PAYMENT_LAYOUT = 'librefinance.neutral.historical_payment.v1';
     private const MOVEMENT_LAYOUT = 'librefinance.neutral.movement.v1';
+    private const STATEMENT_CLOSING_LAYOUT = 'librefinance.neutral.statement_closing.v1';
     /** Ledger account codes the imported root categories point at (cash-basis counter accounts). */
     public const CATEGORY_ACCOUNT_CODES = ['income' => 'AKA-RECEITAS', 'expense' => 'AKA-DESPESAS'];
     /**
@@ -536,6 +537,14 @@ final class AkauntingDatabaseBundleConverter {
                     $built['transfer_legs'][] = $leg;
                 }
             }
+            if ($derive && $table === 'reconciliations' && $evidence !== null) {
+                // Additive, capture-only projection: the closing of the reconciliation, as statement history.
+                $closing = $this->statementClosing($label, $row, $tables['accounts'] ?? [], $evidence, $cutoff,
+                    $report);
+                if ($closing !== null) {
+                    $built['statement_closings'][] = $closing;
+                }
+            }
         }
         if ($derive && $table === 'documents' && $evidence !== null) {
             $payments = $this->historicalPayments($label, $built, $evidence, $cutoff, $report, $lookup, $fetch, $tables);
@@ -894,6 +903,79 @@ final class AkauntingDatabaseBundleConverter {
                     'settlement_id' => $id, 'description_source' => $descriptionSource,
                     'precision' => $ev['precision']]
                     + ($withheldDocument === null ? [] : ['withheld_document_id' => $withheldDocument]))])];
+    }
+
+    /**
+     * Read-only statement closing of one source reconciliation: its account, the covered period (the dates of
+     * started_at and ended_at), the closing balance and the reconciled flag. A reconciliation deleted at the
+     * source is archived history (source_deleted_at). The balance is never recomputed, converted or adjusted:
+     * the core compares it with the ledger and posts nothing. Any doubt emits nothing and is counted under
+     * report.derivedWithheld.statement_closings. Source-derived, not independently attested.
+     *
+     * @param array<string,array<string,?string>> $accounts company-scoped account rows fetched for the page
+     * @return ?array<string,mixed>
+     */
+    private function statementClosing(string $label, array $row, array $accounts, array $ev, string $cutoff,
+        array &$report): ?array {
+        $reason = static function (string $why) use (&$report): ?array {
+            $report['derivedWithheld']['statement_closings'][$why]
+                = ($report['derivedWithheld']['statement_closings'][$why] ?? 0) + 1;
+            return null;
+        };
+        $id = (string)($row['id'] ?? '');
+        $accountId = (string)($row['account_id'] ?? '');
+        $account = $accounts[$accountId] ?? null;
+        if ($account === null || ($account['company_id'] ?? null) !== ($row['company_id'] ?? null)
+            || ($account['deleted_at'] ?? null) !== null || ($account['currency_code'] ?? null) !== $ev['currency']
+            || !in_array($account['type'] ?? null, ['bank', 'cash'], true)) {
+            return $reason('account_unproven');
+        }
+        $through = $this->day($row['ended_at'] ?? null);
+        $from = ($row['started_at'] ?? null) === null ? null : $this->day($row['started_at']);
+        if ($through === null || (($row['started_at'] ?? null) !== null && $from === null)
+            || ($from !== null && $from > $through) || $through >= substr($cutoff, 0, 10)) {
+            return $reason('period_unqualified');
+        }
+        $minor = $this->scaled($row['closing_balance'] ?? null, $ev['precision'], true);
+        if ($minor === null) {
+            return $reason('amount_unqualified');
+        }
+        $reconciled = match ((string)($row['reconciled'] ?? '')) {'1', 'true' => true, '0', 'false' => false,
+            default => null};
+        if ($reconciled === null) {
+            return $reason('reconciled_unqualified');
+        }
+        $deletedAt = null;
+        if (($row['deleted_at'] ?? null) !== null) {
+            $deletedAt = $this->instant($row['deleted_at'], $cutoff);
+            if ($deletedAt === null) {
+                return $reason('deleted_at_unqualified');
+            }
+        }
+        $canonical = ['layout' => self::STATEMENT_CLOSING_LAYOUT, 'origin_id' => $id, 'period_through' => $through,
+            'reconciled' => $reconciled]
+            + ($from === null ? [] : ['period_from' => $from])
+            + ($deletedAt === null ? [] : ['source_deleted_at' => $deletedAt]);
+        $money = [['role' => 'closing', 'minor' => $minor, 'currency' => $ev['currency'], 'scale' => $ev['precision']]];
+        $references = [['workspaceId' => $label, 'resource' => 'accounts', 'id' => $accountId,
+            'role' => 'account', 'type' => 'reference']];
+        $createdAt = $this->instant($row['created_at'] ?? null, $cutoff);
+        $updatedAt = $this->instant($row['updated_at'] ?? null, $cutoff);
+        if ($createdAt !== null && $updatedAt !== null && $updatedAt < $createdAt) {
+            $updatedAt = null;
+        }
+        $source = $row;
+        ksort($source, SORT_STRING);
+        return ['id' => $id,
+            'version' => 'stc-' . substr(hash('sha256', 'statement_closings|' . serialize([$source, $canonical,
+                $money])), 0, 32),
+            'kind' => 'bank_evidence', 'state' => $deletedAt === null ? 'active' : 'archived',
+            'createdAt' => $createdAt, 'updatedAt' => $updatedAt,
+            'money' => $money, 'references' => $references, 'artifacts' => [],
+            'fields' => (object)($canonical + [
+                'evidence' => (object)['table' => 'reconciliations', 'protocol' => DatabaseSchema::PROTOCOL,
+                    'method' => 'reconciliation_closing', 'source_attested' => false,
+                    'precision' => $ev['precision']]])];
     }
 
     /**
