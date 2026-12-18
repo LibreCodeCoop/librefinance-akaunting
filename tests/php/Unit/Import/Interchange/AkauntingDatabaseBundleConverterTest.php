@@ -975,6 +975,76 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertArrayNotHasKey('historical_payments', $none, 'nothing is derived without declared evidence');
     }
 
+    public function testOnlyRootCategoriesNameTheCashCounterAccountOfTheirKind(): void {
+        $x = self::sample();
+        $x['companies'][1]['categories'][] = self::row('categories', ['id' => '3', 'code' => 'OUT',
+            'name' => 'Costs', 'type' => 'expense']);
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $byId = array_column(self::records($result, 'categories'), null, 'id');
+        $this->assertSame('AKA-RECEITAS', $byId['1']['fields']['account_code']);
+        $this->assertSame('AKA-DESPESAS', $byId['3']['fields']['account_code']);
+        // A child inherits its root's account in the core: it names none of its own.
+        $this->assertArrayNotHasKey('account_code', $byId['2']['fields']);
+    }
+
+    public function testCashRowsCarryOnlyTheirOwnIncomeOrExpenseCategoryArchivedIncluded(): void {
+        $x = self::masterData();
+        $x['companies'][1]['categories'] = [
+            self::row('categories', ['id' => '1', 'code' => 'INC', 'name' => 'Income', 'type' => 'income']),
+            self::row('categories', ['id' => '2', 'code' => 'OLD', 'name' => 'Old', 'type' => 'expense',
+                'deleted_at' => '2026-01-01 00:00:00']),
+            self::row('categories', ['id' => '3', 'code' => 'TRF', 'name' => 'Transfer', 'type' => 'other']),
+            self::row('categories', ['id' => '4', 'code' => 'EXP', 'name' => 'Expense', 'type' => 'expense']),
+        ];
+        $base = ['account_id' => '1', 'currency_code' => 'USD', 'currency_rate' => '1', 'parent_id' => '0',
+            'paid_at' => '2026-01-05 00:00:00', 'description' => 'Synthetic note', 'amount' => '5.00'];
+        $x['companies'][1]['transactions'] = [
+            self::row('transactions', ['id' => '1', 'type' => 'income', 'category_id' => '1'] + $base),
+            // A refund: an outflow on an income category keeps its own category (cash basis follows the row).
+            self::row('transactions', ['id' => '2', 'type' => 'expense', 'category_id' => '1'] + $base),
+            self::row('transactions', ['id' => '3', 'type' => 'expense', 'category_id' => '2'] + $base),
+            self::row('transactions', ['id' => '4', 'type' => 'expense', 'category_id' => '3'] + $base),
+            self::row('transactions', ['id' => '5', 'type' => 'expense', 'category_id' => '99'] + $base),
+            self::row('transactions', ['id' => '6', 'type' => 'expense'] + $base),
+            self::row('transactions', ['id' => '7', 'type' => 'expense', 'category_id' => '4'] + $base),
+        ];
+        [$built, $report] = $this->deriveTransactions($x);
+        // Every row stays emitted: a missing category never withholds bank evidence.
+        $this->assertSame(['1', '2', '3', '4', '5', '6', '7'], array_column($built['movements'], 'id'));
+        $categoryOf = static fn(array $m): ?string => array_values(array_filter($m['references'],
+            static fn(array $r): bool => $r['role'] === 'category'))[0]['id'] ?? null;
+        $this->assertSame(['1', '1', '2', null, null, null, '4'], array_map($categoryOf, $built['movements']));
+        $this->assertSame(['workspaceId' => 'synthetic-alpha:1', 'resource' => 'categories', 'id' => '4',
+            'role' => 'category', 'type' => 'reference'], $built['movements'][6]['references'][1]);
+        $uncategorized = $report['derivedUncategorized']['movements'];
+        ksort($uncategorized);
+        $this->assertSame(['category_missing' => 2, 'category_type_unsupported' => 1],
+            $uncategorized);
+        $this->assertArrayNotHasKey('movements', $report['derivedWithheld'] ?? []);
+        // The category is part of the row version: re-categorising at the source is a new version.
+        $moved = $x;
+        $moved['companies'][1]['transactions'][6]['category_id'] = '1';
+        [$again] = $this->deriveTransactions($moved);
+        $this->assertNotSame($built['movements'][6]['version'], $again['movements'][6]['version']);
+        $this->assertSame($built['movements'][0]['version'], $again['movements'][0]['version']);
+
+        // Historical payments: the payment transaction's own category, same rule.
+        foreach (['7' => '7', '8' => '8', '9' => null] as $category => $expected) {
+            $h = self::historicalFixture();
+            $h['companies'][1]['categories'][] = self::row('categories', ['id' => '7', 'code' => 'PAY',
+                'name' => 'Pay', 'type' => 'expense']);
+            $h['companies'][1]['categories'][] = self::row('categories', ['id' => '8', 'code' => 'GONE',
+                'name' => 'Gone', 'type' => 'expense', 'deleted_at' => '2026-01-01 00:00:00']);
+            $h['companies'][1]['transactions'][0]['category_id'] = (string)$category;
+            [$built, $report] = $this->deriveDocuments($h);
+            $this->assertSame(['1'], array_column($built['historical_payments'], 'id'));
+            $this->assertSame($expected, $categoryOf($built['historical_payments'][0]));
+            $this->assertSame($expected === null ? ['category_missing' => 1] : [],
+                $report['derivedUncategorized']['historical_payments'] ?? []);
+            $this->assertArrayNotHasKey('historical_payments', $report['derivedWithheld'] ?? []);
+        }
+    }
+
     public function testStreamedTransferLegsProjectOnlyACompleteUniquePairAndNeverDoubleCount(): void {
         $x = self::transferData();
         $x['companies'][1]['transactions'][2]['description'] = 'Synthetic transfer out';
