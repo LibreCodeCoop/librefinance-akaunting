@@ -1021,6 +1021,10 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame(['category_missing' => 2, 'category_type_unsupported' => 1],
             $uncategorized);
         $this->assertArrayNotHasKey('movements', $report['derivedWithheld'] ?? []);
+        // A category that is neither income nor expense names its own counter account instead.
+        $counterOf = static fn(array $m): ?string => ((array)$m['fields'])['counter_account_code'] ?? null;
+        $this->assertSame([null, null, null, 'AKA-OUTRA-3', null, null, null],
+            array_map($counterOf, $built['movements']));
         // The category is part of the row version: re-categorising at the source is a new version.
         $moved = $x;
         $moved['companies'][1]['transactions'][6]['category_id'] = '1';

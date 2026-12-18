@@ -62,6 +62,8 @@ final class AkauntingDatabaseBundleConverter {
     private const MOVEMENT_LAYOUT = 'librefinance.neutral.movement.v1';
     /** Ledger account codes the imported root categories point at (cash-basis counter accounts). */
     public const CATEGORY_ACCOUNT_CODES = ['income' => 'AKA-RECEITAS', 'expense' => 'AKA-DESPESAS'];
+    /** Counter account code prefix of a cash transaction on a category that is neither income nor expense. */
+    public const OTHER_CATEGORY_ACCOUNT_PREFIX = 'AKA-OUTRA-';
     private const TRANSFER_LEG_LAYOUT = 'librefinance.neutral.transfer_leg.v1';
     private const FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS;
     private const CHUNK_BYTES = 1000000;
@@ -786,6 +788,10 @@ final class AkauntingDatabaseBundleConverter {
         }
         $canonical = ['layout' => self::MOVEMENT_LAYOUT, 'origin_id' => $id, 'date' => $day,
             'direction' => $row['type'] === 'income' ? 'in' : 'out', 'description' => $description];
+        $counterCode = $this->cashCounterAccountCode($row, $categories);
+        if ($counterCode !== null) {
+            $canonical['counter_account_code'] = $counterCode;
+        }
         $money = [['role' => 'amount', 'minor' => $minor, 'currency' => $ev['currency'], 'scale' => $ev['precision']]];
         $references = [['workspaceId' => $label, 'resource' => 'accounts', 'id' => $accountId,
             'role' => 'account', 'type' => 'reference'],
@@ -801,6 +807,24 @@ final class AkauntingDatabaseBundleConverter {
                     'method' => 'ordinary_income_expense_row', 'source_attested' => false,
                     'settlement_id' => $id, 'description_source' => $descriptionSource,
                     'precision' => $ev['precision']]])];
+    }
+
+    /**
+     * Cash-basis counter ledger account of a transaction whose own category (same company, live or deleted at
+     * the source) is neither income nor expense, e.g. Akaunting's "Transfer" category on a one-sided transfer
+     * or a member advance. Each such category names its own account code (AKA-OUTRA-<category id>), created
+     * by the operator with the class the category stands for; the core leaves the row unposted otherwise.
+     *
+     * @param array<string,array<string,?string>> $categories company-scoped category rows fetched for the page
+     */
+    private function cashCounterAccountCode(array $tx, array $categories): ?string {
+        $id = (string)($tx['category_id'] ?? '');
+        $category = preg_match('/^[1-9][0-9]{0,19}$/D', $id) === 1 ? ($categories[$id] ?? null) : null;
+        if ($category === null || ($category['company_id'] ?? null) !== ($tx['company_id'] ?? null)
+            || in_array($category['type'] ?? null, ['income', 'expense'], true)) {
+            return null;
+        }
+        return self::OTHER_CATEGORY_ACCOUNT_PREFIX . $id;
     }
 
     /**
