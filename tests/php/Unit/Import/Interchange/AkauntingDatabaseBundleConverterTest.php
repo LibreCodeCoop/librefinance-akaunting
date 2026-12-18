@@ -554,11 +554,15 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
                 $x['companies'][1]['document_items'][0]['total'] = '9.9900';
                 return $x;
             })($x),
-            'discount without line shortfall' => $withDiscount('0.0100', '10.0000', $x),
             'shortfall differs from discount' => $withDiscount('0.0200', '9.9900', $x),
-            'discount inside the billed total' => (static function (array $x): array {
-                $x['companies'][1]['documents'][0]['amount'] = '28.4900';
-                $x['companies'][1]['document_totals'][2]['amount'] = '28.4900';
+            'discount inside the billed total by two units' => (static function (array $x): array {
+                $x['companies'][1]['documents'][0]['amount'] = '28.4800';
+                $x['companies'][1]['document_totals'][2]['amount'] = '28.4800';
+                return $x;
+            })($withDiscount('0.0200', '9.9800', $x)),
+            'billed total above the lines with a discount' => (static function (array $x): array {
+                $x['companies'][1]['documents'][0]['amount'] = '28.5100';
+                $x['companies'][1]['document_totals'][2]['amount'] = '28.5100';
                 return $x;
             })($withDiscount('0.0100', '9.9900', $x)),
             'negative discount' => $withDiscount('-0.0100', '10.0100', $x),
@@ -566,6 +570,49 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         foreach ($cases as $name => $case) {
             $doc = self::records($converter->convert($case, 'synthetic-alpha', self::evidence()), 'invoices')[0];
             self::assertArrayNotHasKey('layout', $doc['fields'], $name);
+        }
+    }
+
+    public function testRoundingDiscountUnappliedOrDeductedOneUnitFromTheTotalIsProven(): void {
+        // Real source shapes (18/12): the discount row is recorded but no line carries it, or the billed total
+        // deducts one unit of it. Both enter (owner decision 18/12: qualify the withheld paid documents).
+        $converter = new AkauntingDatabaseBundleConverter();
+        $withDiscount = static function (string $discount, string $lineTotal, array $x): array {
+            $x['companies'][1]['document_totals'][] = self::row('document_totals', ['id' => '9', 'type' => 'invoice',
+                'document_id' => '1', 'code' => 'discount', 'amount' => $discount]);
+            $x['companies'][1]['document_items'][0]['total'] = $lineTotal;
+            return $x;
+        };
+        $x = self::withheldInvoice();
+        // Discount recorded, applied to no line and absent from the billed total.
+        $result = $converter->convert($withDiscount('0.0100', '10.0000', $x), 'synthetic-alpha', self::evidence());
+        $doc = self::records($result, 'invoices')[0];
+        self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null);
+        self::assertSame(['total' => '2850', 'subtotal' => '3000', 'tax' => '0', 'paid' => '1250', 'withheld' => '150'],
+            array_column($doc['money'], 'minor', 'role'));
+        self::assertSame(1, $doc['fields']['evidence']['document']['source_discount_outside_total_minor'] ?? null);
+        self::assertArrayNotHasKey('rounding_adjustment_minor', $doc['fields']);
+        // Billed total deducts one unit of the discount, with or without the line carrying it.
+        foreach (['0.0100' => '9.9900', '0.0100 unapplied' => '10.0000', '0.0200' => '9.9800'] as $label => $line) {
+            $y = $withDiscount(explode(' ', $label)[0], $line, $x);
+            $y['companies'][1]['documents'][0]['amount'] = '28.4900';
+            $y['companies'][1]['document_totals'][2]['amount'] = '28.4900';
+            $result = $converter->convert($y, 'synthetic-alpha', self::evidence());
+            $doc = self::records($result, 'invoices')[0];
+            self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null, $label);
+            self::assertSame(-1, $doc['fields']['rounding_adjustment_minor'], $label);
+            self::assertSame('Ajuste de arredondamento (Akaunting)', $doc['fields']['rounding_adjustment_description']);
+            self::assertSame(['total' => '2849', 'subtotal' => '2999', 'tax' => '0', 'paid' => '1250', 'withheld' => '150'],
+                array_column($doc['money'], 'minor', 'role'), $label);
+            $evidence = $doc['fields']['evidence']['document'];
+            // One unit deducted from the total; any rest of the recorded discount stays outside it.
+            self::assertSame(1, $evidence['source_discount_in_total_minor'] ?? null, $label);
+            if ($label === '0.0200') {
+                self::assertSame(1, $evidence['source_discount_outside_total_minor'] ?? null, $label);
+            } else {
+                self::assertArrayNotHasKey('source_discount_outside_total_minor', $evidence, $label);
+            }
+            self::assertSame('3000', $evidence['source_subtotal_minor'], $label);
         }
     }
 

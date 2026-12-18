@@ -2106,7 +2106,8 @@ final class AkauntingDatabaseBundleConverter {
             }
         }
         // A rounding discount of at most MAX_CENT_DISCOUNT minor units is accepted only as proven below: the
-        // line totals fall short of their gross by exactly that amount and the document total ignores it.
+        // line totals fall short of their gross by exactly that amount or not at all, and the document total
+        // ignores it or deducts exactly one unit of it (then carried as the explicit adjustment line).
         $centDiscount = $this->centDiscount($rows, $p);
         foreach (['discount' => 'discount', 'item_discount' => 'discount'] as $code => $name) {
             foreach ($byCode[$code] ?? [] as $amount) {
@@ -2180,7 +2181,9 @@ final class AkauntingDatabaseBundleConverter {
             if ($lineOk && $subtotal !== null && (string)$sum !== $subtotal) {
                 $why[] = 'lines_subtotal_mismatch';
             }
-            if ($lineOk && $shortfall !== ($centDiscount ?? 0)) {
+            // The lines carry the proven rounding discount in full or not at all (the source also records it
+            // without applying it to any line); never a part of it.
+            if ($lineOk && $shortfall !== 0 && $shortfall !== ($centDiscount ?? 0)) {
                 $why[] = 'discount_not_zero';
             }
         }
@@ -2199,11 +2202,17 @@ final class AkauntingDatabaseBundleConverter {
         // The source rounds its total apart from its lines: a residue of exactly one minor unit is carried as an
         // explicit adjustment line (approved 17/12), never absorbed silently; any larger difference withholds.
         $adjustment = 0;
+        $discountInTotal = false;
         if ($subtotal !== null && $total !== null && (int)$subtotal - $withheld !== (int)$total) {
             $residue = (int)$total - ((int)$subtotal - $withheld);
             // Never together with a cent discount proven outside the total: one cent is never explained twice.
-            if (abs($residue) === 1 && ($centDiscount ?? 0) === 0 && count($lines) < NeutralRecordLayout::MAX_BILL_LINES) {
+            // With a recorded rounding discount the billed total may instead deduct one unit of it: that unit is
+            // the same explicit adjustment line, and the discount is then recorded as inside the total.
+            if (count($lines) < NeutralRecordLayout::MAX_BILL_LINES
+                && ((abs($residue) === 1 && ($centDiscount ?? 0) === 0)
+                    || ($residue === -1 && ($centDiscount ?? 0) >= 1))) {
                 $adjustment = $residue;
+                $discountInTotal = ($centDiscount ?? 0) > 0;
             } else {
                 $why[] = 'subtotal_total_mismatch';
             }
@@ -2307,9 +2316,14 @@ final class AkauntingDatabaseBundleConverter {
             $evidence['source_subtotal_minor'] = $subtotal;
             $evidence['rounding_adjustment_minor'] = $adjustment;
         }
-        if (($centDiscount ?? 0) > 0) {
-            // Recorded by the source but absent from its document total, which is what was billed and paid.
-            $evidence['source_discount_outside_total_minor'] = $centDiscount;
+        // The recorded discount split exactly: the unit the billed total deducts (carried by the adjustment line)
+        // and the rest, recorded by the source but absent from its document total, which is what was billed and paid.
+        $inTotal = $discountInTotal ? -$adjustment : 0;
+        if ($inTotal > 0) {
+            $evidence['source_discount_in_total_minor'] = $inTotal;
+        }
+        if (($centDiscount ?? 0) - $inTotal > 0) {
+            $evidence['source_discount_outside_total_minor'] = $centDiscount - $inTotal;
         }
         // The source category (resolved in this company, parent or leaf) only classifies the document; the core
         // decides whether it can be carried and reports it otherwise, never withholding the document for it.
