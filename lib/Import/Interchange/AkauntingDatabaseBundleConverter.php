@@ -81,7 +81,7 @@ final class AkauntingDatabaseBundleConverter {
     /** @var array<string,array{alias:array<string,string>,kind:array<string,string>}> per company label and cutoff */
     private array $contactRoleCache = [];
     /** Largest source discount (minor units) accepted as a rounding residue the document total ignores. */
-    private const MAX_CENT_DISCOUNT = 2;
+    private const MAX_CENT_DISCOUNT = 4;
     private const MAX_DOCUMENT_TAX_ROWS = NeutralRecordLayout::MAX_BILL_LINES * self::MAX_TAX_COMPONENTS;
 
     public function __construct(private readonly BundleValidator $validator = new BundleValidator()) {
@@ -499,7 +499,9 @@ final class AkauntingDatabaseBundleConverter {
                         'numericStorage' => $report['numericStorage']];
                     foreach ($documents as $id => $document) {
                         $parent = $this->record($label, 'documents', $docRes[$id], $document, $context, $cutoff, $scratch);
-                        if (isset($parent['fields']->layout)) $context['docQualified'][$id] = true;
+                        if (isset($parent['fields']->layout)) {
+                            $context['docQualified'][$id] = $parent['fields']->evidence->document ?? true;
+                        }
                     }
                 }
             }
@@ -547,9 +549,14 @@ final class AkauntingDatabaseBundleConverter {
             }
         }
         if ($derive && $table === 'documents' && $evidence !== null) {
-            $payments = $this->historicalPayments($label, $built, $evidence, $cutoff, $report, $lookup, $fetch, $tables);
+            $excess = [];
+            $payments = $this->historicalPayments($label, $built, $evidence, $cutoff, $report, $lookup, $fetch, $tables,
+                $excess);
             if ($payments !== []) {
                 $built['historical_payments'] = $payments;
+            }
+            foreach ($excess as $movement) {
+                $built['movements'][] = $movement;
             }
             // Cash history of an ACTIVE document that is itself withheld (owner decision 18/12): its payments
             // still enter as standalone movements, so bank balances match the source while the document waits.
@@ -649,7 +656,7 @@ final class AkauntingDatabaseBundleConverter {
      * @return list<array<string,mixed>>
      */
     private function historicalPayments(string $label, array $built, array $ev, string $cutoff, array &$report,
-        callable $lookup, callable $fetch, array &$tables): array {
+        callable $lookup, callable $fetch, array &$tables, array &$excess = []): array {
         $candidates = [];
         foreach (['bills' => 'bill', 'invoices' => 'invoice'] as $resource => $role) {
             foreach ($built[$resource] ?? [] as $record) {
@@ -718,6 +725,7 @@ final class AkauntingDatabaseBundleConverter {
                 continue;
             }
             $built = [];
+            $txById = [];
             $uncategorized = [];
             $sum = 0;
             $reason = null;
@@ -765,6 +773,7 @@ final class AkauntingDatabaseBundleConverter {
                     break;
                 }
                 $sum += (int)$minor;
+                $txById[(string)$tx['id']] = $tx;
                 hash_update($digest, ($built === [] ? '' : ',') . json_encode((string)$tx['id'], JSON_THROW_ON_ERROR));
                 $createdAt = $this->instant($tx['created_at'] ?? null, $cutoff);
                 $updatedAt = $this->instant($tx['updated_at'] ?? null, $cutoff);
@@ -801,7 +810,8 @@ final class AkauntingDatabaseBundleConverter {
             hash_update($digest, ']');
             if ($reason === null) {
                 $proof = $record['fields']->evidence->document;
-                if ($built === [] || (string)$sum !== $paid || count($built) !== ($proof->payment_count ?? null)
+                $sourcePaid = isset($proof->source_paid_minor) ? (string)$proof->source_paid_minor : $paid;
+                if ($built === [] || (string)$sum !== $sourcePaid || count($built) !== ($proof->payment_count ?? null)
                     || hash_final($digest) !== ($proof->payment_ids_sha256 ?? null)) {
                     $reason = 'group_unproven';
                 }
@@ -809,6 +819,38 @@ final class AkauntingDatabaseBundleConverter {
             if ($reason !== null) {
                 $why($reason);
                 continue;
+            }
+            if ($sourcePaid !== $paid) {
+                // Overpaid document (owner decision 18/12): the payments settle its total in date order; what is
+                // paid beyond it stays standalone cash against the clearing account, from the same transaction.
+                usort($built, static fn(array $a, array $b): int => [$a['fields']->date, self::compareId($a['id'], $b['id'])]
+                    <=> [$b['fields']->date, 0]);
+                $remaining = (int)$paid;
+                $capped = [];
+                foreach ($built as $payment) {
+                    $amount = (int)$payment['money'][0]['minor'];
+                    $part = min($amount, $remaining);
+                    $remaining -= $part;
+                    if ($part < $amount) {
+                        $movement = $this->movement($label, $txById[$payment['id']], $accounts, $categories, $ev,
+                            $cutoff, $report, null, (string)$id, (string)($amount - $part));
+                        if ($movement === null) {
+                            $reason = 'overpayment_excess_unqualified';
+                            break;
+                        }
+                        $excess[] = $movement;
+                    }
+                    if ($part > 0) {
+                        $payment['money'][0]['minor'] = (string)$part;
+                        $payment['version'] = 'hp-' . substr(hash('sha256', $payment['version'] . '|capped|' . $part), 0, 32);
+                        $capped[] = $payment;
+                    }
+                }
+                if ($reason !== null) {
+                    $why($reason);
+                    continue;
+                }
+                $built = $capped;
             }
             foreach ($built as $payment) {
                 $out[] = $payment;
@@ -835,12 +877,18 @@ final class AkauntingDatabaseBundleConverter {
      * @return ?array<string,mixed>
      */
     private function movement(string $label, array $row, array $accounts, array $categories, array $ev, string $cutoff,
-        array &$report, ?string $withheldDocument = null): ?array {
+        array &$report, ?string $withheldDocument = null, ?string $excessOf = null, ?string $excessMinor = null): ?array {
         $reason = static function (string $why) use (&$report): ?array {
             $report['derivedWithheld']['movements'][$why] = ($report['derivedWithheld']['movements'][$why] ?? 0) + 1;
             return null;
         };
         $id = (string)($row['id'] ?? '');
+        $sourceId = $id;
+        if ($excessOf !== null) {
+            // The part of a document payment beyond the document total: its own derived record.
+            $id .= ':excess';
+            $withheldDocument = $excessOf;
+        }
         if ($this->unsupportedShape('transactions', $row, [], true) !== null) {
             return $reason('shape_or_transfer_claim');
         }
@@ -870,8 +918,15 @@ final class AkauntingDatabaseBundleConverter {
         if ($minor === null || $minor === '0') {
             return $reason('amount_unqualified');
         }
+        if ($excessOf !== null) {
+            if ($excessMinor === null || preg_match('/^[1-9][0-9]*$/D', $excessMinor) !== 1
+                || (int)$excessMinor > (int)$minor) {
+                return $reason('amount_unqualified');
+            }
+            $minor = $excessMinor;
+        }
         [$description, $descriptionSource] = $this->bankDescription($row['description'] ?? null,
-            'Akaunting transaction AKA-TX-' . $id, 'derived_from_transaction_id');
+            'Akaunting transaction AKA-TX-' . $sourceId, 'derived_from_transaction_id');
         if ($description === null) {
             return $reason('description_unqualified');
         }
@@ -882,7 +937,8 @@ final class AkauntingDatabaseBundleConverter {
         }
         $canonical = ['layout' => self::MOVEMENT_LAYOUT, 'origin_id' => $id, 'date' => $day,
             'direction' => $row['type'] === 'income' ? 'in' : 'out', 'description' => $description];
-        $counterCode = $this->cashCounterAccountCode($row, $categories);
+        $counterCode = $excessOf !== null ? self::OTHER_CATEGORY_ACCOUNT_CODE
+            : $this->cashCounterAccountCode($row, $categories);
         if ($counterCode !== null) {
             $canonical['counter_account_code'] = $counterCode;
         }
@@ -898,11 +954,13 @@ final class AkauntingDatabaseBundleConverter {
             'money' => $money, 'references' => $references, 'artifacts' => [],
             'fields' => (object)($canonical + [
                 'evidence' => (object)(['table' => 'transactions', 'protocol' => DatabaseSchema::PROTOCOL,
-                    'method' => $withheldDocument === null ? 'ordinary_income_expense_row'
-                        : 'withheld_document_payment', 'source_attested' => false,
-                    'settlement_id' => $id, 'description_source' => $descriptionSource,
+                    'method' => $excessOf !== null ? 'document_overpayment_excess'
+                        : ($withheldDocument === null ? 'ordinary_income_expense_row' : 'withheld_document_payment'),
+                    'source_attested' => false,
+                    'settlement_id' => $sourceId, 'description_source' => $descriptionSource,
                     'precision' => $ev['precision']]
-                    + ($withheldDocument === null ? [] : ['withheld_document_id' => $withheldDocument]))])];
+                    + ($excessOf !== null ? ['overpaid_document_id' => $excessOf]
+                        : ($withheldDocument === null ? [] : ['withheld_document_id' => $withheldDocument])))])];
     }
 
     /**
@@ -1479,7 +1537,7 @@ final class AkauntingDatabaseBundleConverter {
                 $context['contactQualified'][(string)$row['id']] = true;
             }
             if (in_array($resource, ['bills', 'invoices'], true) && $layouted) {
-                $context['docQualified'][(string)$row['id']] = true;
+                $context['docQualified'][(string)$row['id']] = $record['fields']->evidence->document ?? true;
             }
             $built[$resource][] = $this->encode($record);
         }
@@ -2167,12 +2225,14 @@ final class AkauntingDatabaseBundleConverter {
         } elseif ($total === '0') {
             $why[] = 'total_not_positive';
         }
+        $docDiscountRate = false;
         if (($row['discount_rate'] ?? null) !== null) {
             $zero = $this->zero((string)$row['discount_rate']);
             if ($zero === null) {
                 $why[] = 'discount_ambiguous';
             } elseif (!$zero) {
-                $why[] = 'discount_not_zero';
+                // Accepted only as the proven cent rounding discount below (owner decision 18/12).
+                $docDiscountRate = true;
             }
         }
         $rows = $context['totals'][$id] ?? [];
@@ -2221,6 +2281,9 @@ final class AkauntingDatabaseBundleConverter {
         // line totals fall short of their gross by exactly that amount or not at all, and the document total
         // ignores it or deducts exactly one unit of it (then carried as the explicit adjustment line).
         $centDiscount = $this->centDiscount($rows, $p);
+        if ($docDiscountRate && ($centDiscount ?? 0) === 0) {
+            $why[] = 'discount_not_zero';
+        }
         foreach (['discount' => 'discount', 'item_discount' => 'discount'] as $code => $name) {
             foreach ($byCode[$code] ?? [] as $amount) {
                 $zero = is_string($amount) ? $this->zero($amount) : null;
@@ -2299,41 +2362,6 @@ final class AkauntingDatabaseBundleConverter {
                 $why[] = 'discount_not_zero';
             }
         }
-        // Exact independently recorded line-tax identities and document totals
-        // must agree. A positive row is never reinterpreted as withholding
-        // solely because a current catalog rule says so.
-        $docTaxes = $context['taxDocs'][$id] ?? [];
-        if (count($docTaxes) > self::MAX_DOCUMENT_TAX_ROWS
-            || array_diff_key($docTaxes, $matchedTaxes) !== [] || array_diff_key($matchedTaxes, $docTaxes) !== []) {
-            $why[] = 'tax_evidence_present';
-        }
-        if ($taxRowSum !== $withheld || $withheld > NeutralRecordLayout::MAX_AMOUNT) {
-            $why[] = 'tax_not_zero';
-            $why[] = 'tax_component_total_mismatch';
-        }
-        // The source rounds its total apart from its lines: a residue of exactly one minor unit is carried as an
-        // explicit adjustment line (approved 17/12), never absorbed silently; any larger difference withholds.
-        $adjustment = 0;
-        $discountInTotal = false;
-        if ($subtotal !== null && $total !== null && (int)$subtotal - $withheld !== (int)$total) {
-            $residue = (int)$total - ((int)$subtotal - $withheld);
-            // Never together with a cent discount proven outside the total: one cent is never explained twice.
-            // With a recorded rounding discount the billed total may instead deduct one unit of it: that unit is
-            // the same explicit adjustment line, and the discount is then recorded as inside the total.
-            if (count($lines) < NeutralRecordLayout::MAX_BILL_LINES
-                && ((abs($residue) === 1 && ($centDiscount ?? 0) === 0)
-                    || ($residue === -1 && ($centDiscount ?? 0) >= 1))) {
-                $adjustment = $residue;
-                $discountInTotal = ($centDiscount ?? 0) > 0;
-            } else {
-                $why[] = 'subtotal_total_mismatch';
-            }
-        }
-        if ($matchedTaxes !== []) {
-            foreach ($rows as $t) {
-                if ($t['type'] !== ($row['type'] ?? null)) $why[] = 'total_document_type_mismatch';
-            }
-        }
         $paid = 0;
         $paymentCount = 0;
         $paymentHash = hash_init('sha256');
@@ -2378,13 +2406,78 @@ final class AkauntingDatabaseBundleConverter {
         hash_update($paymentHash, ']');
         $paymentDigest = hash_final($paymentHash);
         $why = array_merge($why, array_keys($paymentReasons));
+        // Exact independently recorded line-tax identities and document totals
+        // must agree. A positive row is never reinterpreted as withholding
+        // solely because a current catalog rule says so.
+        $docTaxes = $context['taxDocs'][$id] ?? [];
+        if (count($docTaxes) > self::MAX_DOCUMENT_TAX_ROWS
+            || array_diff_key($docTaxes, $matchedTaxes) !== [] || array_diff_key($matchedTaxes, $docTaxes) !== []) {
+            $why[] = 'tax_evidence_present';
+        }
+        // The document tax rows are rounded on their own: when the billed total proves the recorded components
+        // exactly, a difference of one minor unit in the rows is that rounding (evidence keeps the row sum).
+        $taxRowsRounded = $subtotal !== null && $total !== null && $withheld > 0
+            && abs($taxRowSum - $withheld) === 1 && (int)$subtotal - $withheld === (int)$total;
+        if (($taxRowSum !== $withheld && !$taxRowsRounded) || $withheld > NeutralRecordLayout::MAX_AMOUNT) {
+            $why[] = 'tax_not_zero';
+            $why[] = 'tax_component_total_mismatch';
+        }
+        // A paid sales invoice received in full gross, without the recorded withholding: the customer did not
+        // withhold. It is imported without the withholding (owner decision 18/12); the source keeps it in evidence.
+        $withholdingDropped = false;
+        $sourceTotal = $total;
+        if (!$bill && $status === 'paid' && $matchedTaxes !== [] && $withheld > 0 && $subtotal !== null
+            && $total !== null && $paid === (int)$subtotal && $paid === (int)$total + $withheld
+            && ($centDiscount ?? 0) === 0 && $shortfall === 0) {
+            $withholdingDropped = true;
+            $sourceWithheld = $withheld;
+            $withheld = 0;
+            $total = (string)$paid;
+        }
+        // A paid document whose billed total is one minor unit away from both the exact lines minus withholding
+        // and the amount actually settled: the settled amount is the total (the source rounded it apart).
+        if (!$withholdingDropped && $status === 'paid' && $subtotal !== null && $total !== null
+            && ($centDiscount ?? 0) === 0 && $shortfall === 0 && $paid === (int)$subtotal - $withheld
+            && abs((int)$total - $paid) === 1) {
+            $total = (string)$paid;
+        }
+        // The source rounds its total apart from its lines: a residue of exactly one minor unit is carried as an
+        // explicit adjustment line (approved 17/12), never absorbed silently; any larger difference withholds.
+        $adjustment = 0;
+        $discountInTotal = false;
+        // The cent discount applied on the lines (each line short by its part) and deducted by the billed total:
+        // the lines carry it as their discount (owner decision 18/12).
+        // A single unit keeps its earlier shape (the explicit adjustment line below), so replays stay stable.
+        $discountOnLines = ($centDiscount ?? 0) > 1 && $shortfall === $centDiscount && $subtotal !== null
+            && $total !== null && (int)$subtotal - $withheld - $shortfall === (int)$total ? $shortfall : 0;
+        if ($discountOnLines === 0 && $subtotal !== null && $total !== null
+            && (int)$subtotal - $withheld !== (int)$total) {
+            $residue = (int)$total - ((int)$subtotal - $withheld);
+            // Never together with a cent discount proven outside the total: one cent is never explained twice.
+            // With a recorded rounding discount the billed total may instead deduct one unit of it: that unit is
+            // the same explicit adjustment line, and the discount is then recorded as inside the total.
+            if (count($lines) < NeutralRecordLayout::MAX_BILL_LINES
+                && ((abs($residue) === 1 && ($centDiscount ?? 0) === 0)
+                    || ($residue === -1 && ($centDiscount ?? 0) >= 1))) {
+                $adjustment = $residue;
+                $discountInTotal = ($centDiscount ?? 0) > 0;
+            } else {
+                $why[] = 'subtotal_total_mismatch';
+            }
+        }
+        if ($matchedTaxes !== []) {
+            foreach ($rows as $t) {
+                if ($t['type'] !== ($row['type'] ?? null)) $why[] = 'total_document_type_mismatch';
+            }
+        }
         if ($paid > NeutralRecordLayout::MAX_AMOUNT) {
             $why[] = 'paid_out_of_range';
-        } elseif ($total !== null && $paid > (int)$total) {
+        } elseif ($total !== null && $paid > (int)$total && $status !== 'paid') {
             $why[] = 'paid_exceeds_total';
         } elseif ($total !== null && is_string($status)) {
             // Display status is never proof of settlement, but it must not contradict the proven amount.
-            if (($status === 'paid' && $paid !== (int)$total)
+            // An overpaid document settles its total (the excess stays cash, see historicalPayments()).
+            if (($status === 'paid' && $paid < (int)$total)
                 || (in_array($status, ['open', 'draft', 'cancelled'], true) && $paid !== 0)) {
                 $why[] = 'status_contradicts_paid';
             } elseif ($status === 'partial' && ($paid === 0 || $paid === (int)$total)) {
@@ -2393,6 +2486,12 @@ final class AkauntingDatabaseBundleConverter {
         }
         if ($why !== [] || $layout === null || $subtotal === null || $total === null || $counterparty === null) {
             return [null, array_values(array_unique($why === [] ? ['state_not_qualified'] : $why)), null];
+        }
+        // Paid more than the total: the document is settled by its total and the excess is kept as standalone
+        // cash against the clearing account (see historicalPayments()); the source sum stays in evidence.
+        $sourcePaid = $paid;
+        if ($paid > (int)$total) {
+            $paid = (int)$total;
         }
         $canonical = ['layout' => $layout['id'], 'number' => $number, 'issue_on' => $issue, 'due_on' => $due,
             'status' => $status, 'country' => $ev['country']];
@@ -2412,9 +2511,9 @@ final class AkauntingDatabaseBundleConverter {
         }
         $money = [];
         // The neutral subtotal includes the adjustment line; the source subtotal stays in the evidence.
-        $amounts = ['total' => $total, 'subtotal' => (string)((int)$subtotal + $adjustment), 'tax' => '0',
-            'paid' => (string)$paid];
-        if ($matchedTaxes !== []) $amounts['withheld'] = (string)$withheld;
+        $amounts = ['total' => $total, 'subtotal' => (string)((int)$subtotal + $adjustment - $discountOnLines),
+            'tax' => '0', 'paid' => (string)$paid];
+        if ($matchedTaxes !== [] && !$withholdingDropped) $amounts['withheld'] = (string)$withheld;
         foreach ($amounts as $role => $minor) {
             $money[] = ['role' => $role, 'minor' => $minor, 'currency' => $ev['currency'], 'scale' => $p];
         }
@@ -2430,9 +2529,26 @@ final class AkauntingDatabaseBundleConverter {
         }
         // The recorded discount split exactly: the unit the billed total deducts (carried by the adjustment line)
         // and the rest, recorded by the source but absent from its document total, which is what was billed and paid.
-        $inTotal = $discountInTotal ? -$adjustment : 0;
+        $inTotal = $discountInTotal ? -$adjustment : $discountOnLines;
         if ($inTotal > 0) {
             $evidence['source_discount_in_total_minor'] = $inTotal;
+        }
+        if ($discountOnLines > 0) {
+            $evidence['source_discount_on_lines'] = true;
+        }
+        if ($taxRowsRounded && $taxRowSum !== $withheld) {
+            $evidence['source_tax_rows_minor'] = $taxRowSum;
+        }
+        if ($withholdingDropped) {
+            $evidence['withholding_not_withheld'] = true;
+            $evidence['source_withheld_minor'] = $sourceWithheld;
+        }
+        if ($sourceTotal !== $total) {
+            $evidence['source_total_minor'] = (int)$sourceTotal;
+        }
+        if ($sourcePaid !== $paid) {
+            $evidence['source_paid_minor'] = $sourcePaid;
+            $evidence['overpaid_minor'] = $sourcePaid - $paid;
         }
         if (($centDiscount ?? 0) - $inTotal > 0) {
             $evidence['source_discount_outside_total_minor'] = $centDiscount - $inTotal;
@@ -2485,12 +2601,16 @@ final class AkauntingDatabaseBundleConverter {
             return [null, ['document_unresolved'], null];
         }
         $money = [];
-        foreach (['unit_price' => $e['price'], 'discount' => '0'] as $role => $minor) {
+        $doc = $context['docQualified'][$docId];
+        $doc = is_object($doc) ? $doc : (object)[];
+        $discount = ($doc->source_discount_on_lines ?? false) === true ? (string)$e['shortfall'] : '0';
+        foreach (['unit_price' => $e['price'], 'discount' => $discount] as $role => $minor) {
             $money[] = ['role' => $role, 'minor' => $minor, 'currency' => $ev['currency'], 'scale' => $ev['precision']];
         }
+        $components = ($doc->withholding_not_withheld ?? false) === true ? [] : $e['components'];
         $canonical = ['layout' => $layout['id'], 'description' => $row['name'], 'quantity' => $e['quantity'],
-            'tax_evidence' => $e['components'] === [] ? 'none' : 'recorded_withholding'];
-        if ($e['components'] !== []) $canonical['recorded_withholdings'] = $e['components'];
+            'tax_evidence' => $components === [] ? 'none' : 'recorded_withholding'];
+        if ($components !== []) $canonical['recorded_withholdings'] = $components;
         return [$canonical, [],
             ['money' => $money,
                 'references' => [['workspaceId' => $parent['workspaceId'], 'resource' => $parent['resource'],
