@@ -960,6 +960,55 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         return $x;
     }
 
+    public function testReconciliationClosingsAreDerivedAsReadOnlyStatementHistory(): void {
+        $x = self::masterData();
+        $x['companies'][1]['accounts'][0]['type'] = 'bank';
+        $rec = static fn(string $id, array $over = []): array => self::row('reconciliations', $over + ['id' => $id,
+            'account_id' => '1', 'started_at' => '2026-01-01 00:00:00', 'ended_at' => '2026-01-31 23:59:59',
+            'closing_balance' => '-12.3400', 'transactions' => '[]', 'reconciled' => '1']);
+        $x['companies'][1]['reconciliations'] = [
+            $rec('1'),
+            $rec('2', ['reconciled' => '0', 'started_at' => null, 'closing_balance' => '0.0000']),
+            $rec('3', ['deleted_at' => '2026-02-01 10:00:00']),
+            $rec('4', ['account_id' => '404']),
+            $rec('5', ['started_at' => '2026-02-01 00:00:00']),
+            $rec('6', ['closing_balance' => '1.00005']),
+            $rec('7', ['ended_at' => '2026-12-02 00:00:00']),
+            $rec('8', ['reconciled' => '2']),
+        ];
+        $source = $x['companies'][1];
+        $lookup = static function (string $table, string $column, array $ids) use ($source): iterable {
+            yield from array_values(array_filter($source[$table] ?? [], static fn(array $r): bool =>
+                in_array((string)$r[$column], $ids, true) && $r['company_id'] === '1'));
+        };
+        $ev = self::evidence()[0];
+        unset($ev['company']);
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => []];
+        $converter = new AkauntingDatabaseBundleConverter();
+        $page = $source['reconciliations'];
+        $plain = $converter->convertPage(1, 'reconciliations', $page, $lookup, 'synthetic-alpha:1',
+            self::CUTOFF, $report, $ev);
+        $this->assertArrayNotHasKey('statement_closings', $plain, 'derivation is opt-in');
+        $built = $converter->convertPage(1, 'reconciliations', $page, $lookup, 'synthetic-alpha:1',
+            self::CUTOFF, $report, $ev, null, true);
+        // The raw reconciliation rows are identical with and without the projection.
+        $this->assertSame(json_encode($plain['reconciliations']), json_encode($built['reconciliations']));
+        $this->assertSame(['1', '2', '3'], array_column($built['statement_closings'], 'id'));
+        [$one, $two, $three] = $built['statement_closings'];
+        $this->assertSame(['librefinance.neutral.statement_closing.v1', '1', '2026-01-01', '2026-01-31', true],
+            [$one['fields']->layout, $one['fields']->origin_id, $one['fields']->period_from,
+                $one['fields']->period_through, $one['fields']->reconciled]);
+        $this->assertSame([['role' => 'closing', 'minor' => '-1234', 'currency' => 'USD', 'scale' => 2]], $one['money']);
+        $this->assertSame([['workspaceId' => 'synthetic-alpha:1', 'resource' => 'accounts', 'id' => '1',
+            'role' => 'account', 'type' => 'reference']], $one['references']);
+        $this->assertSame('active', $one['state']);
+        $this->assertFalse(isset($two['fields']->period_from));
+        $this->assertSame([false, '0'], [$two['fields']->reconciled, $two['money'][0]['minor']]);
+        $this->assertSame(['archived', '2026-02-01T10:00:00Z'], [$three['state'], $three['fields']->source_deleted_at]);
+        $this->assertSame(['account_unproven' => 1, 'period_unqualified' => 2, 'amount_unqualified' => 1,
+            'reconciled_unqualified' => 1], $report['derivedWithheld']['statement_closings']);
+    }
+
     public function testPaymentsOfAWithheldActiveDocumentEnterAsStandaloneMovements(): void {
         foreach (['bill' => ['out', 'bills'], 'invoice' => ['in', 'invoices']] as $kind => [$direction, $resource]) {
             $x = self::historicalFixture($kind);
