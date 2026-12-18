@@ -605,8 +605,13 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             self::assertSame(['total' => '2849', 'subtotal' => '2999', 'tax' => '0', 'paid' => '1250', 'withheld' => '150'],
                 array_column($doc['money'], 'minor', 'role'), $label);
             $evidence = $doc['fields']['evidence']['document'];
-            self::assertSame((int)round((float)explode(' ', $label)[0] * 100), $evidence['source_discount_in_total_minor'] ?? null, $label);
-            self::assertArrayNotHasKey('source_discount_outside_total_minor', $evidence, $label);
+            // One unit deducted from the total; any rest of the recorded discount stays outside it.
+            self::assertSame(1, $evidence['source_discount_in_total_minor'] ?? null, $label);
+            if ($label === '0.0200') {
+                self::assertSame(1, $evidence['source_discount_outside_total_minor'] ?? null, $label);
+            } else {
+                self::assertArrayNotHasKey('source_discount_outside_total_minor', $evidence, $label);
+            }
             self::assertSame('3000', $evidence['source_subtotal_minor'], $label);
         }
     }

@@ -2316,12 +2316,14 @@ final class AkauntingDatabaseBundleConverter {
             $evidence['source_subtotal_minor'] = $subtotal;
             $evidence['rounding_adjustment_minor'] = $adjustment;
         }
-        if ($discountInTotal) {
-            // Recorded by the source and deducted (one unit) from its billed total: the adjustment line carries it.
-            $evidence['source_discount_in_total_minor'] = $centDiscount;
-        } elseif (($centDiscount ?? 0) > 0) {
-            // Recorded by the source but absent from its document total, which is what was billed and paid.
-            $evidence['source_discount_outside_total_minor'] = $centDiscount;
+        // The recorded discount split exactly: the unit the billed total deducts (carried by the adjustment line)
+        // and the rest, recorded by the source but absent from its document total, which is what was billed and paid.
+        $inTotal = $discountInTotal ? -$adjustment : 0;
+        if ($inTotal > 0) {
+            $evidence['source_discount_in_total_minor'] = $inTotal;
+        }
+        if (($centDiscount ?? 0) - $inTotal > 0) {
+            $evidence['source_discount_outside_total_minor'] = $centDiscount - $inTotal;
         }
         // The source category (resolved in this company, parent or leaf) only classifies the document; the core
         // decides whether it can be carried and reports it otherwise, never withholding the document for it.
