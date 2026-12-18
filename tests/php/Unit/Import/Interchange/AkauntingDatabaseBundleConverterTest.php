@@ -937,6 +937,16 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             $draft['companies'][1]['documents'][0]['status'] = 'draft';
             [$none] = $this->deriveDocuments($draft);
             $this->assertArrayNotHasKey('movements', $none);
+            // More than 100 related transactions: none is emitted and the group is reported, never partial.
+            $big = $x;
+            $template = $big['companies'][1]['transactions'][0];
+            $big['companies'][1]['transactions'] = [];
+            for ($i = 1; $i <= 101; $i++) {
+                $big['companies'][1]['transactions'][] = ['id' => (string)$i, 'amount' => '0.0100'] + $template;
+            }
+            [$capped, $cappedReport] = $this->deriveDocuments($big);
+            $this->assertArrayNotHasKey('movements', $capped);
+            $this->assertSame(1, $cappedReport['derivedWithheld']['movements']['withheld_document_group_over_limit'] ?? null);
         }
     }
 

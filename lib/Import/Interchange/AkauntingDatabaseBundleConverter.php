@@ -544,8 +544,13 @@ final class AkauntingDatabaseBundleConverter {
             }
             // Cash history of an ACTIVE document that is itself withheld (owner decision 18/12): its payments
             // still enter as standalone movements, so bank balances match the source while the document waits.
+            // The same holds for a qualified document whose payment group could not be proven: its cash is kept.
+            $withHistory = [];
+            foreach ($payments as $payment) {
+                $withHistory[(string)$payment['fields']->evidence->document_id] = true;
+            }
             foreach ($this->withheldDocumentMovements($label, $built, $evidence, $cutoff, $report, $lookup, $fetch,
-                $tables) as $movement) {
+                $tables, $withHistory) as $movement) {
                 $built['movements'][] = $movement;
             }
         }
@@ -556,17 +561,18 @@ final class AkauntingDatabaseBundleConverter {
      * Payments of active source documents that are withheld (no canonical layout) as standalone movements: each
      * related transaction goes through the same movement() rules as an undocumented one, except that its
      * document link is allowed and kept in evidence (withheld_document_id). A deleted or draft document, or a
-     * document that qualifies (its payments are historical payments), emits nothing here.
+     * document whose payments are emitted as historical payments, emits nothing here. A document with more than
+     * 100 related transactions emits none of them and is counted as withheld_document_group_over_limit.
      *
      * @param array<string,list<array>> $built
      * @return list<array<string,mixed>>
      */
     private function withheldDocumentMovements(string $label, array $built, array $ev, string $cutoff,
-        array &$report, callable $lookup, callable $fetch, array &$tables): array {
+        array &$report, callable $lookup, callable $fetch, array &$tables, array $withHistory): array {
         $ids = [];
         foreach (['bills', 'invoices'] as $resource) {
             foreach ($built[$resource] ?? [] as $record) {
-                if (($record['state'] ?? null) === 'active' && !isset($record['fields']->layout)
+                if (($record['state'] ?? null) === 'active' && !isset($withHistory[(string)$record['id']])
                     && ($tables['documents'][(string)$record['id']]['deleted_at'] ?? null) === null
                     && ($tables['documents'][(string)$record['id']]['status'] ?? null) !== 'draft') {
                     $ids[] = (string)$record['id'];
@@ -583,6 +589,10 @@ final class AkauntingDatabaseBundleConverter {
         foreach ($ids as $id) {
             foreach ($cursor->forId($id) as $tx) {
                 if (count($rows[$id] ?? []) >= 100) {
+                    // Never partial: the whole group is withheld and reported.
+                    unset($rows[$id]);
+                    $report['derivedWithheld']['movements']['withheld_document_group_over_limit']
+                        = ($report['derivedWithheld']['movements']['withheld_document_group_over_limit'] ?? 0) + 1;
                     break;
                 }
                 $rows[$id][] = $tx;
