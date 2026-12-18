@@ -436,10 +436,19 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             ['document_item_taxes', 0, 'rate', '10.1234'],
             ['taxes', 0, 'type', 'normal'],
             ['taxes', 0, 'type', 'compound'],
-            ['document_totals', 1, 'amount', '1.4900'],
+            ['document_totals', 1, 'amount', '1.4800'],
+            ['document_totals', 1, 'amount', '1.5200'],
             ['document_items', 0, 'tax', '1.4800'],
             ['document_items', 0, 'tax', '1.5200'],
         ];
+        // The document tax row rounded apart by one unit while the billed total proves the components exactly
+        // (owner decision 18/12): the components stand and the row sum stays in evidence.
+        $rounded = $x;
+        $rounded['companies'][1]['document_totals'][1]['amount'] = '1.4900';
+        $doc = self::records($converter->convert($rounded, 'synthetic-alpha', self::evidence()), 'invoices')[0];
+        self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null);
+        self::assertSame('150', array_column($doc['money'], 'minor', 'role')['withheld']);
+        self::assertSame(149, $doc['fields']['evidence']['document']['source_tax_rows_minor'] ?? null);
         foreach ($bad as [$table, $index, $field, $value]) {
             $invalid = $x;
             $invalid['companies'][1][$table][$index][$field] = $value;
@@ -558,17 +567,17 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         }
         $x = self::withheldInvoice();
         $cases = [
-            'discount above the rounding bound' => $withDiscount('0.0300', '9.9700', $x),
+            'discount above the rounding bound' => $withDiscount('0.0500', '9.9500', $x),
             'line shortfall without discount row' => (static function (array $x): array {
                 $x['companies'][1]['document_items'][0]['total'] = '9.9900';
                 return $x;
             })($x),
             'shortfall differs from discount' => $withDiscount('0.0200', '9.9900', $x),
-            'discount inside the billed total by two units' => (static function (array $x): array {
+            'discount inside the billed total by two units without the lines' => (static function (array $x): array {
                 $x['companies'][1]['documents'][0]['amount'] = '28.4800';
                 $x['companies'][1]['document_totals'][2]['amount'] = '28.4800';
                 return $x;
-            })($withDiscount('0.0200', '9.9800', $x)),
+            })($withDiscount('0.0200', '10.0000', $x)),
             'billed total above the lines with a discount' => (static function (array $x): array {
                 $x['companies'][1]['documents'][0]['amount'] = '28.5100';
                 $x['companies'][1]['document_totals'][2]['amount'] = '28.5100';
@@ -579,6 +588,133 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         foreach ($cases as $name => $case) {
             $doc = self::records($converter->convert($case, 'synthetic-alpha', self::evidence()), 'invoices')[0];
             self::assertArrayNotHasKey('layout', $doc['fields'], $name);
+        }
+    }
+
+    public function testCentDiscountOnTheLinesAndInTheTotalIsCarriedAsTheLineDiscount(): void {
+        // Real source shape (18/12): a discount of a few cents applied on the lines and deducted by the billed
+        // total. Owner decision 18/12: the lines carry it as their discount (bound 4 minor units).
+        $converter = new AkauntingDatabaseBundleConverter();
+        // Real bill (18/12): 4 recorded, 3 applied on the lines and deducted by the total; 1 stays outside it.
+        $x = self::withheldInvoice();
+        $x['companies'][1]['document_totals'][] = self::row('document_totals', ['id' => '9', 'type' => 'invoice',
+            'document_id' => '1', 'code' => 'discount', 'amount' => '0.0400']);
+        $x['companies'][1]['document_items'][0]['total'] = '9.9700';
+        $x['companies'][1]['documents'][0]['amount'] = '28.4700';
+        $x['companies'][1]['document_totals'][2]['amount'] = '28.4700';
+        $doc = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), 'invoices')[0];
+        self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null);
+        self::assertSame('2847', array_column($doc['money'], 'minor', 'role')['total']);
+        self::assertSame(3, $doc['fields']['evidence']['document']['source_discount_in_total_minor'] ?? null);
+        self::assertSame(1, $doc['fields']['evidence']['document']['source_discount_outside_total_minor'] ?? null);
+        // The same partial shortfall without the total deducting it stays withheld.
+        $x['companies'][1]['documents'][0]['amount'] = '28.4800';
+        $x['companies'][1]['document_totals'][2]['amount'] = '28.4800';
+        $doc = self::records($converter->convert($x, 'synthetic-alpha', self::evidence()), 'invoices')[0];
+        self::assertArrayNotHasKey('layout', $doc['fields']);
+        foreach (['0.0200' => ['9.9800', 2], '0.0400' => ['9.9600', 4]] as $discount => [$lineTotal, $minor]) {
+            $x = self::withheldInvoice();
+            $x['companies'][1]['document_totals'][] = self::row('document_totals', ['id' => '9', 'type' => 'invoice',
+                'document_id' => '1', 'code' => 'discount', 'amount' => $discount]);
+            $x['companies'][1]['document_items'][0]['total'] = $lineTotal;
+            $billed = number_format(28.5 - $minor / 100, 4, '.', '');
+            $x['companies'][1]['documents'][0]['amount'] = $billed;
+            $x['companies'][1]['document_totals'][2]['amount'] = $billed;
+            $result = $converter->convert($x, 'synthetic-alpha', self::evidence());
+            $doc = self::records($result, 'invoices')[0];
+            self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null, $discount);
+            self::assertSame(['total' => (string)(2850 - $minor), 'subtotal' => (string)(3000 - $minor), 'tax' => '0',
+                'paid' => '1250', 'withheld' => '150'], array_column($doc['money'], 'minor', 'role'), $discount);
+            $evidence = $doc['fields']['evidence']['document'];
+            self::assertTrue($evidence['source_discount_on_lines'] ?? false, $discount);
+            self::assertSame($minor, $evidence['source_discount_in_total_minor'] ?? null, $discount);
+            self::assertArrayNotHasKey('source_discount_outside_total_minor', $evidence, $discount);
+            self::assertArrayNotHasKey('rounding_adjustment_minor', $doc['fields'], $discount);
+            $lines = self::records($result, 'invoice_lines');
+            self::assertSame((string)$minor, array_column($lines[0]['money'], 'minor', 'role')['discount'], $discount);
+            self::assertSame('0', array_column($lines[1]['money'], 'minor', 'role')['discount'], $discount);
+        }
+    }
+
+    public function testPaidInvoiceReceivedGrossIsImportedWithoutTheWithholding(): void {
+        // Owner decision 18/12: the customer paid the full gross, so nothing was withheld; the recorded
+        // withholding stays in evidence only.
+        $x = self::withheldInvoice();
+        $x['companies'][1]['documents'][0]['status'] = 'paid';
+        $x['companies'][1]['transactions'][0]['amount'] = '30.0000';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $doc = self::records($result, 'invoices')[0];
+        self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null);
+        self::assertSame(['total' => '3000', 'subtotal' => '3000', 'tax' => '0', 'paid' => '3000'],
+            array_column($doc['money'], 'minor', 'role'));
+        $evidence = $doc['fields']['evidence']['document'];
+        self::assertTrue($evidence['withholding_not_withheld'] ?? false);
+        self::assertSame(150, $evidence['source_withheld_minor'] ?? null);
+        self::assertSame(2850, $evidence['source_total_minor'] ?? null);
+        foreach (self::records($result, 'invoice_lines') as $line) {
+            self::assertSame('none', $line['fields']['tax_evidence']);
+            self::assertArrayNotHasKey('recorded_withholdings', $line['fields']);
+        }
+        // Marked paid but settled below the net total: the withholding stays and the document is withheld.
+        $x['companies'][1]['transactions'][0]['amount'] = '28.0000';
+        $doc = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()),
+            'invoices')[0];
+        self::assertArrayNotHasKey('layout', $doc['fields']);
+    }
+
+    public function testPaidDocumentTotalOneUnitFromTheSettledAmountTakesTheSettledAmount(): void {
+        $x = self::withheldInvoice();
+        $x['companies'][1]['documents'][0]['status'] = 'paid';
+        $x['companies'][1]['transactions'][0]['amount'] = '28.5000';
+        $x['companies'][1]['documents'][0]['amount'] = '28.5100';
+        $x['companies'][1]['document_totals'][2]['amount'] = '28.5100';
+        $result = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $doc = self::records($result, 'invoices')[0];
+        self::assertSame('librefinance.neutral.invoice.v1', $doc['fields']['layout'] ?? null);
+        self::assertSame(['total' => '2850', 'subtotal' => '3000', 'tax' => '0', 'paid' => '2850', 'withheld' => '150'],
+            array_column($doc['money'], 'minor', 'role'));
+        self::assertSame(2851, $doc['fields']['evidence']['document']['source_total_minor'] ?? null);
+        // Two units away is not a rounding residue.
+        $x['companies'][1]['documents'][0]['amount'] = '28.5200';
+        $x['companies'][1]['document_totals'][2]['amount'] = '28.5200';
+        $doc = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()),
+            'invoices')[0];
+        self::assertArrayNotHasKey('layout', $doc['fields']);
+    }
+
+    public function testOverpaidDocumentSettlesItsTotalAndKeepsTheExcessAsClearingCash(): void {
+        // Owner decision 18/12: payments settle the total in date order; the excess of the payment that crosses
+        // it is standalone cash against the clearing account, from the same source transaction.
+        foreach (['bill' => ['bills', 'out'], 'invoice' => ['invoices', 'in']] as $kind => [$resource, $direction]) {
+            $x = self::historicalFixture($kind);
+            $x['companies'][1]['documents'][0]['status'] = 'paid';
+            $x['companies'][1]['transactions'][0]['amount'] = '20.0000';
+            $x['companies'][1]['transactions'][] = ['id' => '2', 'amount' => '10.5000',
+                'paid_at' => '2026-03-06 00:00:00'] + $x['companies'][1]['transactions'][0];
+            [$built] = $this->deriveDocuments($x);
+            $doc = $built[$resource][0];
+            $this->assertNotNull($doc['fields']->layout ?? null, $kind);
+            $this->assertSame('3000', array_column($doc['money'], 'minor', 'role')['paid'], $kind);
+            $this->assertSame(3050, $doc['fields']->evidence->document->source_paid_minor, $kind);
+            $this->assertSame(50, $doc['fields']->evidence->document->overpaid_minor, $kind);
+            $this->assertSame(['2000', '1000'], array_map(static fn(array $p): string => $p['money'][0]['minor'],
+                $built['historical_payments']), $kind);
+            $this->assertCount(1, $built['movements'] ?? [], $kind);
+            $movement = $built['movements'][0];
+            $this->assertSame('2:excess', $movement['fields']->origin_id, $kind);
+            $this->assertSame($direction, $movement['fields']->direction, $kind);
+            $this->assertSame(AkauntingDatabaseBundleConverter::OTHER_CATEGORY_ACCOUNT_CODE,
+                $movement['fields']->counter_account_code, $kind);
+            $this->assertSame('document_overpayment_excess', $movement['fields']->evidence->method, $kind);
+            $this->assertSame('1', $movement['fields']->evidence->overpaid_document_id, $kind);
+            $this->assertSame('2', $movement['fields']->evidence->settlement_id, $kind);
+            $this->assertSame('50', $movement['money'][0]['minor'], $kind);
+            [$again] = $this->deriveDocuments($x);
+            $this->assertEquals($built['movements'], $again['movements'], 'replay is identical');
+            // Not marked paid: an overpayment still withholds the document.
+            $x['companies'][1]['documents'][0]['status'] = 'partial';
+            [$open] = $this->deriveDocuments($x);
+            $this->assertNull($open[$resource][0]['fields']->layout ?? null, $kind);
         }
     }
 
@@ -956,6 +1092,41 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $built = (new AkauntingDatabaseBundleConverter())->convertPage(1, 'documents', $source['documents'],
             $lookup, 'synthetic-alpha:1', self::CUTOFF, $report, $ev, null, true);
         return [$built, $report];
+    }
+
+    public function testLiveLineLookupStaysWithinOneSourcePage(): void {
+        // The extractor refuses a live-line bound above one page; 22-line documents must still qualify.
+        $x = self::positive('bill');
+        $template = $x['companies'][1]['document_items'][0];
+        $x['companies'][1]['document_items'] = [];
+        for ($i = 1; $i <= 22; $i++) {
+            $x['companies'][1]['document_items'][] = ['id' => (string)$i, 'price' => '1.0000', 'total' => '1.0000']
+                + $template;
+        }
+        foreach ($x['companies'][1]['document_totals'] as &$total) {
+            if ($total['code'] !== 'tax') $total['amount'] = '22.0000';
+        }
+        unset($total);
+        $x['companies'][1]['documents'][0]['amount'] = '22.0000';
+        $source = $x['companies'][1];
+        $limits = [];
+        $lookup = static function (string $table, string $column, array $ids, ?int $limit = null) use ($source, &$limits): iterable {
+            if ($limit !== null) $limits[] = $limit;
+            $rows = array_values(array_filter($source[$table] ?? [], static fn(array $r): bool =>
+                in_array((string)$r[$column], $ids, true) && $r['company_id'] === '1'));
+            usort($rows, static fn(array $a, array $b): int => [(int)$a[$column], (int)$a['id']] <=> [(int)$b[$column], (int)$b['id']]);
+            yield from $limit === null ? $rows : array_slice($rows, 0, $limit);
+        };
+        $ev = self::evidence()[0];
+        unset($ev['company']);
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0, 'numericStorage' => []];
+        $built = (new AkauntingDatabaseBundleConverter())->convertPage(1, 'documents', $source['documents'],
+            $lookup, 'synthetic-alpha:1', self::CUTOFF, $report, $ev, null, true);
+        $this->assertNotSame([], $limits);
+        foreach ($limits as $limit) {
+            $this->assertLessThanOrEqual(\OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema::PAGE, $limit);
+        }
+        $this->assertNotNull($built['bills'][0]['fields']->layout ?? null);
     }
 
     private static function historicalFixture(string $kind = 'bill'): array {
