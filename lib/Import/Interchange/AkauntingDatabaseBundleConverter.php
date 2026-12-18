@@ -827,6 +827,7 @@ final class AkauntingDatabaseBundleConverter {
                     <=> [$b['fields']->date, 0]);
                 $remaining = (int)$paid;
                 $capped = [];
+                $docExcess = [];
                 foreach ($built as $payment) {
                     $amount = (int)$payment['money'][0]['minor'];
                     $part = min($amount, $remaining);
@@ -838,7 +839,7 @@ final class AkauntingDatabaseBundleConverter {
                             $reason = 'overpayment_excess_unqualified';
                             break;
                         }
-                        $excess[] = $movement;
+                        $docExcess[] = $movement;
                     }
                     if ($part > 0) {
                         $payment['money'][0]['minor'] = (string)$part;
@@ -847,8 +848,12 @@ final class AkauntingDatabaseBundleConverter {
                     }
                 }
                 if ($reason !== null) {
+                    // Nothing of a rejected group is emitted: its cash stays whole as withheld-document movements.
                     $why($reason);
                     continue;
+                }
+                foreach ($docExcess as $movement) {
+                    $excess[] = $movement;
                 }
                 $built = $capped;
             }
