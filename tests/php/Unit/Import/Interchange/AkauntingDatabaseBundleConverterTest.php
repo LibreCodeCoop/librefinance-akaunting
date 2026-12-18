@@ -243,10 +243,13 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
     public function testCategoryAndContactWithRequiredEvidenceCarryCanonicalLayoutAndRawEvidence(): void {
         $x = self::sample();
         $x['companies'][1]['categories'] = [
-            self::row('categories', ['id' => '1', 'code' => 'EXP', 'name' => 'Expenses', 'type' => 'expense']),
-            self::row('categories', ['id' => '2', 'code' => 'exp', 'name' => 'Lower', 'type' => 'expense']),
+            self::row('categories', ['id' => '1', 'code' => 'EXP', 'name' => 'Expenses', 'type' => 'expense',
+                'color' => '#6da252']),
+            self::row('categories', ['id' => '2', 'code' => 'exp', 'name' => 'Lower', 'type' => 'expense',
+                'color' => 'not-a-color']),
             self::row('categories', ['id' => '3', 'code' => 'ITM', 'name' => 'Item', 'type' => 'item']),
-            self::row('categories', ['id' => '4', 'code' => 'SUB', 'name' => 'Child', 'type' => 'expense', 'parent_id' => '1']),
+            self::row('categories', ['id' => '4', 'code' => 'SUB', 'name' => 'Child', 'type' => 'expense', 'parent_id' => '1',
+                'color' => 'green-500']),
             self::row('categories', ['id' => '5', 'code' => 'ORP', 'name' => 'Orphan', 'type' => 'expense', 'parent_id' => '99']),
         ];
         $x['companies'][1]['contacts'] = [
@@ -262,6 +265,12 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame(['EXP', 'Expenses', 'expense'],
             [$cat['1']['fields']['code'], $cat['1']['fields']['name'], $cat['1']['fields']['category_kind']]);
         $this->assertSame('EXP', $cat['1']['fields']['observed']['code']);
+        // Colors: #RRGGBB kept (upper case), Tailwind class names mapped, any other shape left out.
+        $this->assertSame('#6DA252', $cat['1']['fields']['color']);
+        $this->assertSame('#22C55E', $cat['4']['fields']['color']);
+        $this->assertArrayNotHasKey('color', $cat['2']['fields']);
+        $this->assertSame('#AABBCC', AkauntingDatabaseBundleConverter::categoryColor('#abc'));
+        $this->assertNull(AkauntingDatabaseBundleConverter::categoryColor(null));
         $this->assertSame('1', $cat['4']['references'][0]['id']);
         $this->assertArrayHasKey('layout', $cat['4']['fields']);
         // A present but incompatible income/expense code now gets a separate derived native key; the raw

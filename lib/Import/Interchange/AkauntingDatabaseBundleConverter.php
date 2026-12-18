@@ -1247,6 +1247,31 @@ final class AkauntingDatabaseBundleConverter {
         return ['reconciliations' => $result];
     }
 
+    /**
+     * Akaunting keeps a category color either as #RRGGBB or as a Tailwind CSS class name (its color picker):
+     * classes map to the Tailwind v3 default palette. Any other shape returns null (core default color).
+     */
+    private const TAILWIND_COLORS = [
+        'green-500' => '#22C55E', 'green-600' => '#16A34A', 'red-500' => '#EF4444', 'red-600' => '#DC2626',
+        'blue-500' => '#3B82F6', 'blue-600' => '#2563EB', 'indigo-500' => '#6366F1', 'indigo-600' => '#4F46E5',
+        'indigo-800' => '#3730A3', 'purple-500' => '#A855F7', 'purple-600' => '#9333EA', 'yellow-500' => '#EAB308',
+        'orange-500' => '#F97316', 'pink-500' => '#EC4899', 'gray-500' => '#6B7280', 'teal-500' => '#14B8A6',
+    ];
+
+    public static function categoryColor(mixed $color): ?string {
+        if (!is_string($color)) {
+            return null;
+        }
+        $color = strtolower(trim($color));
+        if (preg_match('/^#[0-9a-f]{6}$/D', $color) === 1) {
+            return strtoupper($color);
+        }
+        if (preg_match('/^#([0-9a-f])([0-9a-f])([0-9a-f])$/D', $color, $m) === 1) {
+            return strtoupper('#' . $m[1] . $m[1] . $m[2] . $m[2] . $m[3] . $m[3]);
+        }
+        return self::TAILWIND_COLORS[$color] ?? null;
+    }
+
     private static function compareId(string $a, string $b): int {
         return strlen($a) <=> strlen($b) ?: strcmp($a, $b);
     }
@@ -1966,6 +1991,11 @@ final class AkauntingDatabaseBundleConverter {
                 return [null, ['parent_category_deleted']];
             }
             $canonical = ['layout' => $layout['id'], 'code' => $code, 'name' => $name, 'category_kind' => $type];
+            $color = self::categoryColor($row['color'] ?? null);
+            if ($color !== null) {
+                // Cosmetic: an unknown color shape is simply left out (the core default applies).
+                $canonical['color'] = $color;
+            }
             if (!$wantsParent) {
                 // Cash-basis ledger posting (owner decision): every imported root category points at ONE revenue
                 // or ONE expense ledger account, created by the operator before the import; children inherit it.
