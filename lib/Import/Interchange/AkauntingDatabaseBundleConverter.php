@@ -62,8 +62,11 @@ final class AkauntingDatabaseBundleConverter {
     private const MOVEMENT_LAYOUT = 'librefinance.neutral.movement.v1';
     /** Ledger account codes the imported root categories point at (cash-basis counter accounts). */
     public const CATEGORY_ACCOUNT_CODES = ['income' => 'AKA-RECEITAS', 'expense' => 'AKA-DESPESAS'];
-    /** Counter account code prefix of a cash transaction on a category that is neither income nor expense. */
-    public const OTHER_CATEGORY_ACCOUNT_PREFIX = 'AKA-OUTRA-';
+    /**
+     * Counter account of a cash transaction on a category that is neither income nor expense (owner decision
+     * 18/12: ONE clearing account "Compensação (Akaunting)", created by the operator, reviewed later).
+     */
+    public const OTHER_CATEGORY_ACCOUNT_CODE = 'AKA-COMPENSACAO';
     private const TRANSFER_LEG_LAYOUT = 'librefinance.neutral.transfer_leg.v1';
     private const FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS;
     private const CHUNK_BYTES = 1000000;
@@ -812,8 +815,8 @@ final class AkauntingDatabaseBundleConverter {
     /**
      * Cash-basis counter ledger account of a transaction whose own category (same company, live or deleted at
      * the source) is neither income nor expense, e.g. Akaunting's "Transfer" category on a one-sided transfer
-     * or a member advance. Each such category names its own account code (AKA-OUTRA-<category id>), created
-     * by the operator with the class the category stands for; the core leaves the row unposted otherwise.
+     * or a member advance. All of them name the one clearing account OTHER_CATEGORY_ACCOUNT_CODE, created by
+     * the operator; the core leaves the row unposted otherwise.
      *
      * @param array<string,array<string,?string>> $categories company-scoped category rows fetched for the page
      */
@@ -824,7 +827,7 @@ final class AkauntingDatabaseBundleConverter {
             || in_array($category['type'] ?? null, ['income', 'expense'], true)) {
             return null;
         }
-        return self::OTHER_CATEGORY_ACCOUNT_PREFIX . $id;
+        return self::OTHER_CATEGORY_ACCOUNT_CODE;
     }
 
     /**
