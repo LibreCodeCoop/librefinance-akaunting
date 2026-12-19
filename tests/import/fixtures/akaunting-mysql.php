@@ -191,8 +191,9 @@ return [
                 $value('3', '1', 'invoice', '2', '6', 'Synthetic include'),
                 $value('4', '1', 'bill', '1', '2', '2026-03'),
                 $value('5', '1', 'bill', '1', '5', '1'),
+                // Dropped and counted: a transfer leg (transaction 1), deleted definition, unknown record,
+                // inexact value, empty value.
                 $value('6', '1', 'transaction', '1', '3', '2026-03'),
-                // Dropped and counted: deleted definition, unknown record, inexact value, empty value.
                 $value('7', '1', 'transaction', '1', '7', '1'),
                 $value('8', '1', 'invoice', '99', '1', '2026-03'),
                 $value('9', '1', 'invoice', '2', '4', '30,5'),

@@ -73,14 +73,14 @@ return static function (PDO $root, PDO $reader, string $prefix, array $fixture, 
             && array_column($definitions, 'field_type') === ['text', 'text', 'text', 'number', 'boolean', 'select']
             && $definitions[6]['options'] === ['Synthetic automatic', 'Synthetic include', 'Synthetic ignore']
             && array_unique(array_column($definitions, 'required')) === [false]);
+        // The only transaction of the fixture is a transfer leg: its value is dropped, never sent.
         $check('field studio values: exact typed text for known records only, the rest dropped and counted',
-            array_keys($values) === [1, 2, 3, 4, 5, 6]
-            && array_column($values, 'value') === ['2026-03', '30', 'Synthetic include', '2026-03', 'true', '2026-03']
-            && array_column($values, 'entity_id') === ['2', '2', '2', '1', '1', '1']
-            && $values[6]['entity_kind'] === 'journal'
-            && $withResult['report']['fieldStudio'] === ['definitions' => 6, 'values' => 6, 'dropped' => [
-                'definition_deleted' => 1, 'value_definition_withheld' => 1, 'value_entity_unknown' => 1,
-                'value_invalid' => 1, 'value_empty' => 1]]
+            array_keys($values) === [1, 2, 3, 4, 5]
+            && array_column($values, 'value') === ['2026-03', '30', 'Synthetic include', '2026-03', 'true']
+            && array_column($values, 'entity_id') === ['2', '2', '2', '1', '1']
+            && $withResult['report']['fieldStudio'] === ['definitions' => 6, 'values' => 5, 'dropped' => [
+                'definition_deleted' => 1, 'value_entity_transfer' => 1, 'value_definition_withheld' => 1,
+                'value_entity_unknown' => 1, 'value_invalid' => 1, 'value_empty' => 1]]
             && $withResult['source']['extensions'] === [DatabaseSchema::FIELD_STUDIO => [1 => [
                 DatabaseSchema::FIELD_STUDIO_DEFINITIONS => 7, DatabaseSchema::FIELD_STUDIO_VALUES => 10]]]
             && $withResult['source']['counts'] === $withoutResult['source']['counts']

@@ -22,7 +22,8 @@ use OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema;
  *   only when its text is exactly what the core type accepts; nothing is trimmed, rounded or defaulted.
  *   Anything else is dropped and counted under report.fieldStudio.dropped. A carried value whose entity the
  *   destination did not import (a withheld document, a transaction without a posted journal) is withheld by
- *   the core with its own reason.
+ *   the core with its own reason. A value of a transfer transaction is dropped (value_entity_transfer): a
+ *   transfer posts a transfer journal, never the transaction journal a value targets.
  * - Record IDs are the source row IDs; a journal value names the source transaction ID, which is the ID of
  *   its movement or historical payment and therefore of its historical journal.
  */
@@ -118,6 +119,17 @@ final class FieldStudioProjection {
                 }
             }
         }
+        // A transaction named by any transfer (verified or not, even deleted) is a transfer leg, never an
+        // ordinary movement: its journal (if any) is a transfer journal, which never receives a value.
+        $transfers = [];
+        $transactionIds = array_map('strval', array_keys($found['transactions']));
+        foreach (['expense_transaction_id', 'income_transaction_id'] as $column) {
+            foreach (array_chunk($transactionIds, DatabaseSchema::PAGE) as $part) {
+                foreach ($lookup('transfers', $column, $part) as $transfer) {
+                    $transfers[(string)($transfer[$column] ?? '')] = true;
+                }
+            }
+        }
         $out = [];
         foreach ($page as $row) {
             $id = (string)$row['id'];
@@ -142,6 +154,7 @@ final class FieldStudioProjection {
                     => 'value_entity_type_mismatch',
                 // A deleted transaction never becomes a movement or payment, so it has no journal.
                 $definition['kind'] === 'journal' && ($entity['deleted_at'] ?? null) !== null => 'value_entity_deleted',
+                $definition['kind'] === 'journal' && isset($transfers[$entityId]) => 'value_entity_transfer',
                 default => null,
             };
             if ($reason !== null) {

@@ -39,13 +39,18 @@ final class FieldStudioProjectionTest extends TestCase {
                 '502' => ['id' => '502', 'company_id' => '1', 'type' => 'bill', 'deleted_at' => null],
                 '503' => ['id' => '503', 'company_id' => '1', 'type' => 'invoice', 'deleted_at' => '2026-02-01 00:00:00']],
             'transactions' => ['701' => ['id' => '701', 'company_id' => '1', 'deleted_at' => null],
-                '702' => ['id' => '702', 'company_id' => '1', 'deleted_at' => '2026-02-01 00:00:00']],
+                '702' => ['id' => '702', 'company_id' => '1', 'deleted_at' => '2026-02-01 00:00:00'],
+                '703' => ['id' => '703', 'company_id' => '1', 'deleted_at' => null],
+                '704' => ['id' => '704', 'company_id' => '1', 'deleted_at' => null]],
+            // 703 and 704 are the two legs of one transfer.
+            'transfers' => ['801' => ['id' => '801', 'company_id' => '1', 'expense_transaction_id' => '703',
+                'income_transaction_id' => '704', 'deleted_at' => null]],
         ];
         $calls = [];
         $lookup = static function (string $table, string $column, array $ids) use ($source, &$calls): iterable {
             $calls[] = [$table . '.' . $column, $ids];
-            foreach ($ids as $id) {
-                if (isset($source[$table][$id])) yield $source[$table][$id];
+            foreach ($source[$table] ?? [] as $row) {
+                if (in_array((string)($row[$column] ?? ''), $ids, true)) yield $row;
             }
         };
         $projection = new FieldStudioProjection();
@@ -128,6 +133,9 @@ final class FieldStudioProjectionTest extends TestCase {
             self::value('120', 'transaction', '701', '6', '1'),
             self::value('121', 'invoice', '501', '77', '2026-03'),
             self::value('122', 'invoice', '501', '1', DatabaseSchema::OMITTED_MARKER . '5000:' . str_repeat('a', 64)),
+            // Both legs of a transfer: a transfer journal never receives a transaction value.
+            self::value('123', 'transaction', '703', '5', '2026-02'),
+            self::value('124', 'transaction', '704', '5', '2026-02'),
         ]);
         self::assertSame(['101', '102', '103', '104', '105', '106'], array_column($values, 'id'));
         $fields = array_column(self::json($values), 'fields', 'id');
@@ -139,11 +147,13 @@ final class FieldStudioProjectionTest extends TestCase {
             $fields['105']['value']]);
         self::assertSame(['definition_disabled' => 1, 'value_definition_unknown' => 1,
             'value_definition_withheld' => 1, 'value_empty' => 2,
-            'value_entity_deleted' => 1, 'value_entity_type_mismatch' => 2, 'value_entity_unknown' => 1,
+            'value_entity_deleted' => 1, 'value_entity_transfer' => 2, 'value_entity_type_mismatch' => 2,
+            'value_entity_unknown' => 1,
             'value_invalid' => 4, 'value_omitted' => 1], $stats['dropped']);
         self::assertSame(6, $stats['values']);
-        // One bounded, company-scoped lookup per entity table for the whole page.
-        self::assertSame(['documents.id', 'transactions.id'], array_column($calls, 0));
+        // One bounded, company-scoped lookup per entity table (and transfer leg column) for the whole page.
+        self::assertSame(['documents.id', 'transactions.id', 'transfers.expense_transaction_id',
+            'transfers.income_transaction_id'], array_column($calls, 0));
     }
 
     public function testRecordsQualifyAgainstTheCoreLayoutsAndReplayIdentically(): void {
