@@ -53,7 +53,50 @@ final class DatabaseSchema {
         'm4' => '/^(?:double\(15,4\)|decimal\(\d{1,2},4\))$/D',
         'm8' => '/^(?:double\(15,8\)|decimal\(\d{1,2},8\))$/D',
         'dbl' => '/^double$/D',
+        // MySQL JSON, or the LONGTEXT alias MariaDB uses for it.
+        'json' => '/^(?:json|longtext|mediumtext|text)$/D',
     ];
+
+    /**
+     * Optional Field Studio custom-field module (per-record custom fields of invoices, bills and transactions).
+     * Most installations do not have it: the extractor reads these tables only when every one of them exists
+     * and qualifies; otherwise nothing of it is read and the extraction is unchanged. Only definitions and
+     * values are read (never audits), and only the listed columns.
+     */
+    public const FIELD_STUDIO = 'field_studio';
+    public const FIELD_STUDIO_DEFINITIONS = 'lcc_fieldstudio_definitions';
+    public const FIELD_STUDIO_VALUES = 'lcc_fieldstudio_values';
+
+    /** @return array<string,array{columns:array<string,string>}> Definitions before values. */
+    public static function fieldStudioTables(): array {
+        return [
+            self::FIELD_STUDIO_DEFINITIONS => ['columns' => ['id' => 'id', 'company_id' => 'id',
+                'entity_type' => 'text', 'field_key' => 'text', 'label' => 'text', 'field_type' => 'text',
+                'options' => 'json', 'is_enabled' => 'bool', 'deleted_at' => 'ts']],
+            self::FIELD_STUDIO_VALUES => ['columns' => ['id' => 'id', 'company_id' => 'id', 'entity_type' => 'text',
+                'entity_id' => 'id', 'definition_id' => 'id', 'value' => 'text']],
+        ];
+    }
+
+    /**
+     * Optional extension state from the same observed metadata: `absent` (no table of it exists), `present`
+     * (every table exists and qualifies like a required table) or `unqualified` (some exist but not all, or
+     * a layout differs: it is then reported unavailable and never read).
+     *
+     * @param array<string,mixed> $metadata
+     * @return 'absent'|'present'|'unqualified'
+     */
+    public static function fieldStudioState(array $metadata): string {
+        $tables = is_array($metadata['tables'] ?? null) ? $metadata['tables'] : [];
+        $found = array_intersect_key($tables, self::fieldStudioTables());
+        if ($found === []) {
+            return 'absent';
+        }
+        if (count($found) !== count(self::fieldStudioTables())) {
+            return 'unqualified';
+        }
+        return self::qualifyTables(self::fieldStudioTables(), $tables)['problems'] === [] ? 'present' : 'unqualified';
+    }
 
     private const STAMPS = ['created_from' => 'text', 'created_by' => 'any', 'created_at' => 'ts',
         'updated_at' => 'ts', 'deleted_at' => 'ts'];
@@ -182,7 +225,7 @@ final class DatabaseSchema {
 
     /** @return list<string> Stable per-table select list (explicit columns only). */
     public static function columns(string $table): array {
-        return array_keys(self::tables()[$table]['columns']);
+        return array_keys((self::tables()[$table] ?? self::fieldStudioTables()[$table])['columns']);
     }
 
     /**
@@ -192,11 +235,21 @@ final class DatabaseSchema {
      *     problems are `table`, `table.column` or `table.column:reason` names only, never values.
      */
     public static function qualify(array $metadata): array {
-        $problems = [];
-        $storage = [];
         $tables = is_array($metadata['tables'] ?? null) ? $metadata['tables'] : [];
         $required = self::tables() + ['companies' => ['columns' => ['id' => 'id', 'enabled' => 'bool',
             'created_at' => 'ts', 'updated_at' => 'ts', 'deleted_at' => 'ts'], 'money' => []]];
+        $q = self::qualifyTables($required, $tables);
+        return ['ok' => $q['problems'] === [], 'problems' => $q['problems'], 'storage' => $q['storage']];
+    }
+
+    /**
+     * @param array<string,array<string,mixed>> $required
+     * @param array<string,mixed> $tables
+     * @return array{problems:list<string>,storage:array<string,string>}
+     */
+    private static function qualifyTables(array $required, array $tables): array {
+        $problems = [];
+        $storage = [];
         foreach ($required as $table => $spec) {
             $observed = $tables[$table] ?? null;
             if (!is_array($observed) || !is_array($observed['columns'] ?? null)) {
@@ -242,7 +295,7 @@ final class DatabaseSchema {
             }
         }
         sort($problems, SORT_STRING);
-        return ['ok' => $problems === [], 'problems' => $problems, 'storage' => $storage];
+        return ['problems' => $problems, 'storage' => $storage];
     }
 
     /** True when the stored type is a binary float, whose decimal intent the schema cannot prove. */
