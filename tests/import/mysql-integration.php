@@ -225,6 +225,8 @@ try {
         $counts[$resource] = count($records($result, $resource, $workspace));
     }
     $check('record counts per resource match the fixture', $counts === $fixture['expected1']);
+    // Optional Field Studio module: absent above, then present, then partly present; always dropped again.
+    (require __DIR__ . '/field-studio-mysql.php')($root, $reader, FIXTURE_PREFIX, $fixture, $check);
     $check('only the authorized company workspace exists',
         array_column(json_decode($result['manifest'], true)['workspaces'], 'id') === [$workspace]);
     $bundleText = $result['manifest'] . implode('', $result['chunks']);
