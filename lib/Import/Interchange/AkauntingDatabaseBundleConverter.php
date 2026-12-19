@@ -49,7 +49,7 @@ final class AkauntingDatabaseBundleConverter {
         'taxes', 'document_totals', 'document_item_taxes', 'item_taxes', 'transfers', 'reconciliations',
         'currencies', 'media'];
     /** Additive projections emitted only by stream()/convertPage(derive: true); never counted as source rows. */
-    private const DERIVED = ['movements', 'transfer_legs', 'historical_payments', 'statement_closings'];
+    private const DERIVED = ['movements', 'transfer_legs', 'historical_payments', 'statement_closings', 'tax_rules'];
     /** Additive projections of the optional Field Studio module, declared only when the source has it. */
     private const CUSTOM_FIELD_RESOURCES = ['custom_field_definitions', 'custom_field_values'];
     /** Master resources whose rows soft-deleted at the source are imported as archived history. */
@@ -63,6 +63,13 @@ final class AkauntingDatabaseBundleConverter {
     private const HISTORICAL_PAYMENT_LAYOUT = 'librefinance.neutral.historical_payment.v1';
     private const MOVEMENT_LAYOUT = 'librefinance.neutral.movement.v1';
     private const STATEMENT_CLOSING_LAYOUT = 'librefinance.neutral.statement_closing.v1';
+    private const TAX_RULE_LAYOUT = 'librefinance.neutral.tax_rule.v1';
+    /**
+     * Akaunting tax type => [neutral tax kind, inclusive]. An Akaunting "inclusive" tax is the ISS the customer
+     * withholds (owner decision): it is a withholding, never tax-inclusive. Other types are not mapped.
+     */
+    private const TAX_RULE_KINDS = ['withholding' => ['withholding', false], 'inclusive' => ['withholding', false],
+        'normal' => ['sales', false]];
     /** Ledger account codes the imported root categories point at (cash-basis counter accounts). */
     public const CATEGORY_ACCOUNT_CODES = ['income' => 'AKA-RECEITAS', 'expense' => 'AKA-DESPESAS'];
     /**
@@ -573,6 +580,13 @@ final class AkauntingDatabaseBundleConverter {
                     $built['statement_closings'][] = $closing;
                 }
             }
+            if ($derive && $table === 'taxes' && $evidence !== null) {
+                // Additive, capture-only projection: the source tax as a tax rule. The raw tax row is unchanged.
+                $rule = $this->taxRule($label, $row, $evidence, $cutoff, $report);
+                if ($rule !== null) {
+                    $built['tax_rules'][] = $rule;
+                }
+            }
         }
         if ($derive && $table === 'documents' && $evidence !== null) {
             $excess = [];
@@ -1065,6 +1079,101 @@ final class AkauntingDatabaseBundleConverter {
                 'evidence' => (object)['table' => 'reconciliations', 'protocol' => DatabaseSchema::PROTOCOL,
                     'method' => 'reconciliation_closing', 'source_attested' => false,
                     'precision' => $ev['precision']]])];
+    }
+
+    /**
+     * One source tax as a neutral tax rule (librefinance.neutral.tax_rule.v1). Code `AKT-<id>`, the name as label
+     * (whitespace normalized, cut to 150 characters), the declared company country, the kind from TAX_RULE_KINDS,
+     * the percent rate as exact whole basis points and validity from the creation day. A tax deleted at the source
+     * is valid through its deletion day; a disabled tax through the day of its last update (the disabling edit).
+     * The rule is always active: the core keeps an ended rule by its validity, not by an archived state. Any doubt
+     * emits nothing and is counted under report.derivedWithheld.tax_rules. Source-derived, not attested.
+     *
+     * @return ?array<string,mixed>
+     */
+    private function taxRule(string $label, array $row, array $ev, string $cutoff, array &$report): ?array {
+        $reason = static function (string $why) use (&$report): ?array {
+            $report['derivedWithheld']['tax_rules'][$why] = ($report['derivedWithheld']['tax_rules'][$why] ?? 0) + 1;
+            return null;
+        };
+        $id = (string)($row['id'] ?? '');
+        $type = (string)($row['type'] ?? '');
+        if (!isset(self::TAX_RULE_KINDS[$type])) {
+            return $reason('tax_type_unsupported');
+        }
+        [$kind, $inclusive] = self::TAX_RULE_KINDS[$type];
+        $name = $row['name'] ?? null;
+        if (is_string($name) && str_starts_with($name, DatabaseSchema::LITERAL_MARKER)) {
+            $name = substr($name, strlen(DatabaseSchema::LITERAL_MARKER));
+        } elseif (is_string($name) && str_starts_with($name, DatabaseSchema::OMITTED_MARKER)) {
+            $name = null;
+        }
+        $name = is_string($name) && preg_match('//u', $name) === 1
+            ? trim((string)preg_replace('/[\p{Cc}\s\p{Z}]+/u', ' ', $name)) : '';
+        if ($name === '') {
+            return $reason('label_unqualified');
+        }
+        $name = rtrim(mb_substr($name, 0, 150));
+        $rate = (string)($row['rate'] ?? '');
+        if (preg_match('/^([0-9]{1,4})(?:\.([0-9]{1,8}))?$/D', $rate, $m) !== 1) {
+            return $reason('rate_unqualified');
+        }
+        $fraction = str_pad($m[2] ?? '', 8, '0');
+        if (substr($fraction, 2) !== '000000') {
+            return $reason('rate_not_whole_basis_points');
+        }
+        $bps = (int)$m[1] * 100 + (int)substr($fraction, 0, 2);
+        if ($bps > 100000) {
+            return $reason('rate_unqualified');
+        }
+        $createdAt = $this->instant($row['created_at'] ?? null, $cutoff);
+        if ($createdAt === null) {
+            return $reason('valid_from_unqualified');
+        }
+        $from = substr($createdAt, 0, 10);
+        $enabled = $row['enabled'] ?? null;
+        if (!in_array($enabled, ['0', '1'], true)) {
+            return $reason('enabled_unqualified');
+        }
+        $through = null;
+        $throughSource = null;
+        if (($row['deleted_at'] ?? null) !== null) {
+            $end = $this->instant($row['deleted_at'], $cutoff);
+            if ($end === null) {
+                return $reason('deleted_at_unqualified');
+            }
+            [$through, $throughSource] = [substr($end, 0, 10), 'deleted_at'];
+        } elseif ($enabled === '0') {
+            $end = $this->instant($row['updated_at'] ?? null, $cutoff);
+            if ($end === null) {
+                return $reason('disabled_end_unknown');
+            }
+            [$through, $throughSource] = [substr($end, 0, 10), 'updated_at_of_disabled_tax'];
+        }
+        if ($through !== null && $through < $from) {
+            return $reason('validity_unqualified');
+        }
+        $canonical = ['layout' => self::TAX_RULE_LAYOUT, 'code' => 'AKT-' . $id, 'label' => $name,
+            'country' => $ev['country'], 'tax_kind' => $kind, 'rate_bps' => $bps, 'inclusive' => $inclusive,
+            'valid_from' => $from]
+            + ($through === null ? [] : ['valid_through' => $through])
+            + ['source_ref' => $label . ':taxes:' . $id];
+        $updatedAt = $this->instant($row['updated_at'] ?? null, $cutoff);
+        if ($updatedAt !== null && $updatedAt < $createdAt) {
+            $updatedAt = null;
+        }
+        $source = $row;
+        ksort($source, SORT_STRING);
+        return ['id' => $id,
+            'version' => 'txr-' . substr(hash('sha256', 'tax_rules|' . serialize([$source, $canonical])), 0, 32),
+            'kind' => 'master_data', 'state' => 'active',
+            'createdAt' => $createdAt, 'updatedAt' => $updatedAt,
+            'money' => [], 'references' => [], 'artifacts' => [],
+            'fields' => (object)($canonical + [
+                'evidence' => (object)['table' => 'taxes', 'protocol' => DatabaseSchema::PROTOCOL,
+                    'method' => 'akaunting_tax', 'source_attested' => false, 'source_type' => $type,
+                    'source_rate' => $rate, 'source_enabled' => $enabled === '1',
+                    'valid_through_source' => $throughSource]])];
     }
 
     /**
