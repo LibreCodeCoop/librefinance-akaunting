@@ -94,6 +94,45 @@ final class DatabaseSchemaTest extends TestCase {
         self::assertContains('settings', DatabaseSchema::UNAVAILABLE);
     }
 
+    /** @return array<string,array<string,mixed>> */
+    private static function fieldStudioMetadata(string $json = 'json'): array {
+        $tables = [];
+        foreach (DatabaseSchema::fieldStudioTables() as $name => $spec) {
+            $columns = [];
+            foreach ($spec['columns'] as $column => $class) {
+                $columns[] = ['COLUMN_NAME' => $column, 'COLUMN_TYPE' => $class === 'json' ? $json
+                    : ($class === 'id' ? 'bigint unsigned' : self::SAMPLE[$class]), 'IS_NULLABLE' => 'NO',
+                    'COLUMN_KEY' => $column === 'id' ? 'PRI' : '', 'EXTRA' => ''];
+            }
+            $tables[$name] = ['engine' => 'InnoDB', 'columns' => $columns];
+        }
+        return $tables;
+    }
+
+    public function testOptionalFieldStudioTablesAreReadOnlyWhenAllExistAndQualify(): void {
+        $base = self::metadata();
+        self::assertSame('absent', DatabaseSchema::fieldStudioState($base));
+        self::assertTrue(DatabaseSchema::qualify($base)['ok']);
+        $with = $base;
+        $with['tables'] += self::fieldStudioMetadata();
+        self::assertSame('present', DatabaseSchema::fieldStudioState($with));
+        // The optional tables never change the qualification of the required layout.
+        self::assertSame(DatabaseSchema::qualify($base), DatabaseSchema::qualify($with));
+        $mariadb = $base;
+        $mariadb['tables'] += self::fieldStudioMetadata('longtext');
+        self::assertSame('present', DatabaseSchema::fieldStudioState($mariadb));
+        $partial = $with;
+        unset($partial['tables'][DatabaseSchema::FIELD_STUDIO_VALUES]);
+        self::assertSame('unqualified', DatabaseSchema::fieldStudioState($partial));
+        $drift = $with;
+        $drift['tables'][DatabaseSchema::FIELD_STUDIO_DEFINITIONS]['columns'][3]['COLUMN_TYPE'] = 'int';
+        self::assertSame('unqualified', DatabaseSchema::fieldStudioState($drift));
+        self::assertSame(['id', 'company_id', 'entity_type', 'entity_id', 'definition_id', 'value'],
+            DatabaseSchema::columns(DatabaseSchema::FIELD_STUDIO_VALUES));
+        self::assertArrayNotHasKey('lcc_fieldstudio_audits', DatabaseSchema::fieldStudioTables());
+        self::assertNotContains(DatabaseSchema::FIELD_STUDIO_VALUES, DatabaseSchema::order());
+    }
+
     public function testSecretBearingTablesAreNeverSelected(): void {
         $this->assertNotContains('settings', array_keys(DatabaseSchema::tables()));
         $this->assertContains('settings', DatabaseSchema::UNAVAILABLE);

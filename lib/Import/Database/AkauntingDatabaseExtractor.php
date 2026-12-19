@@ -93,6 +93,10 @@ final class AkauntingDatabaseExtractor {
         $out = [];
         $snapshot = $this->scan($companyIds, static function (int $company, string $table,
             array $page, int $pageBytes) use (&$rows, &$bytes, &$out): void {
+            if (!isset(DatabaseSchema::tables()[$table])) {
+                // Optional extension rows are not part of the single-envelope collection.
+                return;
+            }
             $rows += count($page);
             $bytes += $pageBytes;
             // The v1 envelope is still bounded by the core transport. Do not imply
@@ -121,9 +125,14 @@ final class AkauntingDatabaseExtractor {
      *
      * @param list<int> $companyIds
      * @param callable(int,string,list<array<string,?string>>,int,callable):void $consumePage
-     * @param ?callable(string,array,list<string>):void $onStart
+     * Optional extension tables (DatabaseSchema::fieldStudioTables) are read after the required tables of
+     * each company only when they exist and qualify; onStart then receives their names as its fourth
+     * argument and the receipt carries their own counts under `extensions`, apart from `counts`/`records`.
+     * An extension that exists but does not qualify is listed as unavailable and never read.
+     *
+     * @param ?callable(string,array,list<string>,list<string>):void $onStart
      * @return array{cutoff:string,counts:array<int,array<string,int>>,records:int,valueBytes:int,
-     *     storage:array<string,string>,unavailable:list<string>}
+     *     storage:array<string,string>,unavailable:list<string>,extensions?:array<string,array<int,array<string,int>>>}
      */
     public function scan(array $companyIds, callable $consumePage, ?callable $onStart = null): array {
         if ($companyIds === [] || array_filter($companyIds, static fn($c): bool => !is_int($c) || $c < 1) !== []
@@ -132,7 +141,15 @@ final class AkauntingDatabaseExtractor {
         }
         $this->begin();
         try {
-            $qualified = $this->assertQualified();
+            $qualified = $this->assertQualified($metadata);
+            $fieldStudio = DatabaseSchema::fieldStudioState($metadata);
+            $unavailable = DatabaseSchema::UNAVAILABLE;
+            $extensions = [];
+            if ($fieldStudio === 'present') {
+                $extensions[] = DatabaseSchema::FIELD_STUDIO;
+            } elseif ($fieldStudio === 'unqualified') {
+                $unavailable[] = DatabaseSchema::FIELD_STUDIO;
+            }
             $cutoff = (string)$this->run("SELECT DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%dT%H:%i:%sZ') AS `c`", [])[0]['c'];
             foreach ($companyIds as $company) {
                 $found = $this->run('SELECT CAST(`id` AS CHAR) AS `id` FROM ' . $this->table('companies')
@@ -142,14 +159,24 @@ final class AkauntingDatabaseExtractor {
                 }
             }
             if ($onStart !== null) {
-                $onStart($cutoff, $qualified['storage'], DatabaseSchema::UNAVAILABLE);
+                $onStart($cutoff, $qualified['storage'], $unavailable, $extensions);
             }
             $total = 0;
             $bytes = 0;
             $counts = [];
+            $extensionCounts = [];
+            $read = DatabaseSchema::order();
+            if ($extensions !== []) {
+                array_push($read, ...array_keys(DatabaseSchema::fieldStudioTables()));
+            }
             foreach ($companyIds as $company) {
-                foreach (DatabaseSchema::order() as $table) {
-                    $counts[$company][$table] = 0;
+                foreach ($read as $table) {
+                    $extension = !isset(DatabaseSchema::tables()[$table]);
+                    if ($extension) {
+                        $extensionCounts[DatabaseSchema::FIELD_STUDIO][$company][$table] = 0;
+                    } else {
+                        $counts[$company][$table] = 0;
+                    }
                     $select = $this->projection($table);
                     // A zero or negative primary key must not disappear from a complete capture.
                     if ($this->run('SELECT 1 AS `x` FROM ' . $this->table($table)
@@ -191,6 +218,10 @@ final class AkauntingDatabaseExtractor {
                             } finally {
                                 $lease->active = false;
                             }
+                            if ($extension) {
+                                $extensionCounts[DatabaseSchema::FIELD_STUDIO][$company][$table] += count($page);
+                                continue;
+                            }
                             $counts[$company][$table] += count($page);
                             $total += count($page);
                             $bytes += $pageBytes;
@@ -199,7 +230,8 @@ final class AkauntingDatabaseExtractor {
                 }
             }
             return ['cutoff' => $cutoff, 'counts' => $counts, 'records' => $total, 'valueBytes' => $bytes,
-                'storage' => $qualified['storage'], 'unavailable' => DatabaseSchema::UNAVAILABLE];
+                'storage' => $qualified['storage'], 'unavailable' => $unavailable]
+                + ($extensionCounts === [] ? [] : ['extensions' => $extensionCounts]);
         } finally {
             $this->end();
         }
@@ -403,8 +435,9 @@ final class AkauntingDatabaseExtractor {
         return strlen($a) <=> strlen($b) ?: strcmp($a, $b);
     }
 
-    private function assertQualified(): array {
-        $q = DatabaseSchema::qualify($this->metadata());
+    private function assertQualified(?array &$metadata = null): array {
+        $metadata = $this->metadata();
+        $q = DatabaseSchema::qualify($metadata);
         if (!$q['ok']) {
             throw new DomainException('database_schema_mismatch:' . implode(',', $q['problems']));
         }
@@ -413,7 +446,8 @@ final class AkauntingDatabaseExtractor {
 
     /** @return array{tables:array<string,array<string,mixed>>} Names and types only; no row values. */
     private function metadata(): array {
-        $names = array_merge(array_keys(DatabaseSchema::tables()), ['companies']);
+        $names = array_merge(array_keys(DatabaseSchema::tables()), ['companies'],
+            array_keys(DatabaseSchema::fieldStudioTables()));
         $marks = implode(',', array_fill(0, count($names), '?'));
         $params = array_map(fn(string $n): string => $this->prefix . $n, $names);
         $tables = [];

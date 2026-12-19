@@ -131,6 +131,82 @@ return [
                 'extension' => 'pdf', 'size' => '123'] + $stamp),
         ];
     },
+    /**
+     * Optional Field Studio custom-field module (absent from the base fixture). Full module table shape, including
+     * columns the extractor never reads (translations, audits). Every key, label and value is invented.
+     *
+     * @return array{ddl:list<string>,seed:list<array{0:string,1:list<?string>}>,drop:list<string>}
+     */
+    'fieldStudio' => static function (string $prefix) use ($quote): array {
+        $definitions = $quote($prefix . 'lcc_fieldstudio_definitions');
+        $values = $quote($prefix . 'lcc_fieldstudio_values');
+        $audits = $quote($prefix . 'lcc_fieldstudio_audits');
+        $definition = static function (string $id, string $company, string $entity, string $key, string $type,
+            ?string $options = null, string $enabled = '1', ?string $deleted = null) use ($definitions): array {
+            return ['INSERT INTO ' . $definitions . ' (`id`, `company_id`, `entity_type`, `field_key`, `label`, '
+                . '`field_type`, `options`, `translations`, `is_required`, `is_visible`, `is_enabled`, `sort_order`, '
+                . '`version`, `created_at`, `updated_at`, `deleted_at`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, 0, 1, '
+                . "'2026-01-01 00:00:00', '2026-01-01 00:00:00', ?)",
+                [$id, $company, $entity, $key, 'Synthetic ' . $key, $type, $options, '{"pt_BR":"Sintético"}',
+                    $enabled, $deleted]];
+        };
+        $value = static function (string $id, string $company, string $entity, string $entityId, string $definition,
+            ?string $text) use ($values): array {
+            return ['INSERT INTO ' . $values . ' (`id`, `company_id`, `entity_type`, `entity_id`, `definition_id`, '
+                . "`value`, `version`, `created_at`, `updated_at`) VALUES (?, ?, ?, ?, ?, ?, 1, '2026-01-01 00:00:00', "
+                . "'2026-01-01 00:00:00')", [$id, $company, $entity, $entityId, $definition, $text]];
+        };
+        return [
+            'ddl' => [
+                'CREATE TABLE ' . $definitions . ' (`id` bigint unsigned NOT NULL, `company_id` int unsigned NOT NULL, '
+                . '`entity_type` varchar(32) NOT NULL, `field_key` varchar(72) NOT NULL, `label` varchar(180) NOT NULL, '
+                . '`field_type` varchar(24) NOT NULL, `options` json NULL, `translations` json NULL, '
+                . '`placeholder` varchar(180) NULL, `description` text NULL, `default_value` text NULL, '
+                . '`is_required` tinyint(1) NOT NULL DEFAULT 0, `is_visible` tinyint(1) NOT NULL DEFAULT 1, '
+                . '`is_enabled` tinyint(1) NOT NULL DEFAULT 1, `sort_order` int NOT NULL DEFAULT 0, '
+                . '`column_span` int NULL, `version` int NOT NULL DEFAULT 1, `created_at` timestamp NULL, '
+                . '`updated_at` timestamp NULL, `deleted_at` timestamp NULL, PRIMARY KEY (`id`), '
+                . 'KEY `company_id` (`company_id`)) ENGINE=InnoDB',
+                'CREATE TABLE ' . $values . ' (`id` bigint unsigned NOT NULL, `company_id` int unsigned NOT NULL, '
+                . '`entity_type` varchar(32) NOT NULL, `entity_id` bigint unsigned NOT NULL, '
+                . '`definition_id` bigint unsigned NOT NULL, `value` longtext NULL, `version` int NOT NULL DEFAULT 1, '
+                . '`created_at` timestamp NULL, `updated_at` timestamp NULL, PRIMARY KEY (`id`), '
+                . 'KEY `company_id` (`company_id`)) ENGINE=InnoDB',
+                'CREATE TABLE ' . $audits . ' (`id` bigint unsigned NOT NULL, `company_id` int unsigned NOT NULL, '
+                . '`payload` json NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB',
+            ],
+            'seed' => [
+                $definition('1', '1', 'invoice', 'transaction_of_month', 'text'),
+                $definition('2', '1', 'bill', 'transaction_of_month', 'text'),
+                $definition('3', '1', 'transaction', 'transaction_of_month', 'text'),
+                $definition('4', '1', 'invoice', 'discount_percentage', 'percent'),
+                $definition('5', '1', 'bill', 'archive', 'boolean'),
+                $definition('6', '1', 'invoice', 'production_treatment', 'select',
+                    '["Synthetic automatic","Synthetic include","Synthetic ignore"]'),
+                $definition('7', '1', 'transaction', 'legacy_flag_retired', 'boolean', null, '0',
+                    '2026-01-05 00:00:00'),
+                $definition('8', '2', 'bill', 'transaction_of_month', 'text'),
+                $value('1', '1', 'invoice', '2', '1', '2026-03'),
+                $value('2', '1', 'invoice', '2', '4', '30'),
+                $value('3', '1', 'invoice', '2', '6', 'Synthetic include'),
+                $value('4', '1', 'bill', '1', '2', '2026-03'),
+                $value('5', '1', 'bill', '1', '5', '1'),
+                // Dropped and counted: a transfer leg (transaction 1), deleted definition, unknown record,
+                // inexact value, empty value.
+                $value('6', '1', 'transaction', '1', '3', '2026-03'),
+                $value('7', '1', 'transaction', '1', '7', '1'),
+                $value('8', '1', 'invoice', '99', '1', '2026-03'),
+                $value('9', '1', 'invoice', '2', '4', '30,5'),
+                $value('10', '1', 'bill', '4', '2', ''),
+                // Another company: never read for company 1.
+                $value('11', '2', 'bill', '7', '8', '2026-03'),
+                ['INSERT INTO ' . $audits . " (`id`, `company_id`, `payload`) VALUES (1, 1, '{}')", []],
+            ],
+            'drop' => ['DROP TABLE IF EXISTS ' . $values, 'DROP TABLE IF EXISTS ' . $definitions,
+                'DROP TABLE IF EXISTS ' . $audits],
+        ];
+    },
+
     /** Expected record counts for company 1. */
     'expected1' => ['accounts' => 1, 'categories' => 2, 'items' => 1, 'contacts' => 1, 'bills' => 2, 'bill_lines' => 1,
         'invoices' => 1, 'invoice_lines' => 1, 'other_documents' => 1, 'other_document_lines' => 0, 'settlements' => 1,
