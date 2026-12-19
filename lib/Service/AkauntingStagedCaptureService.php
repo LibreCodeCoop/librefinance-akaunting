@@ -43,10 +43,12 @@ final class AkauntingStagedCaptureService {
         $runs = [];
         try {
             $result = $this->converter->stream($source, array_keys($destinations), $instanceId, $evidence,
-                function (string $cutoff, array $storage, array $unavailable) use ($destinations, $instanceId, &$runs): void {
+                function (string $cutoff, array $storage, array $unavailable, array $extensions = [])
+                    use ($destinations, $instanceId, &$runs): void {
                     foreach ($destinations as $company => $space) {
                         $runs[$company] = $this->staging->start($space, 'akaunting', $instanceId,
-                            $instanceId . ':' . $company, $cutoff, $this->converter->stagedResources(), $unavailable);
+                            $instanceId . ':' . $company, $cutoff, $this->converter->stagedResources($extensions),
+                            $unavailable);
                     }
                 },
                 function (int $company, string $resource, array $records) use (&$runs, $destinations): void {

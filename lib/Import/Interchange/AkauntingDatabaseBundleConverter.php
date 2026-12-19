@@ -50,6 +50,8 @@ final class AkauntingDatabaseBundleConverter {
         'currencies', 'media'];
     /** Additive projections emitted only by stream()/convertPage(derive: true); never counted as source rows. */
     private const DERIVED = ['movements', 'transfer_legs', 'historical_payments', 'statement_closings'];
+    /** Additive projections of the optional Field Studio module, declared only when the source has it. */
+    private const CUSTOM_FIELD_RESOURCES = ['custom_field_definitions', 'custom_field_values'];
     /** Master resources whose rows soft-deleted at the source are imported as archived history. */
     private const ARCHIVED_WHEN_DELETED = ['contacts', 'categories', 'items', 'bills', 'invoices'];
     /**
@@ -193,8 +195,9 @@ final class AkauntingDatabaseBundleConverter {
      * Resources declared by a staged (streaming) capture: every raw source resource plus the additive derived
      * projection. Derived resources are capture-only; the direct bundle (convert()) never contains them.
      */
-    public function stagedResources(): array {
-        return [...self::RESOURCES, ...self::DERIVED];
+    public function stagedResources(array $extensions = []): array {
+        return [...self::RESOURCES, ...self::DERIVED,
+            ...(in_array(DatabaseSchema::FIELD_STUDIO, $extensions, true) ? self::CUSTOM_FIELD_RESOURCES : [])];
     }
 
     /**
@@ -217,12 +220,25 @@ final class AkauntingDatabaseBundleConverter {
             'derived' => [], 'derivedRecords' => 0];
         // Contact roles are read once per scan from its own snapshot, never reused from an earlier scan.
         $this->contactRoleCache = [];
+        $fieldStudio = new FieldStudioProjection();
         $cutoff = '';
         $claimIndex = null;
         $claimCompany = null;
         $receipt = $source->scan($companyIds,
             function (int $company, string $table, array $page, int $bytes, callable $lookup)
-                use ($instanceId, $declared, $consume, &$report, &$cutoff, &$claimIndex, &$claimCompany): void {
+                use ($instanceId, $declared, $consume, &$report, &$cutoff, &$claimIndex, &$claimCompany,
+                    $fieldStudio): void {
+                if (isset(DatabaseSchema::fieldStudioTables()[$table])) {
+                    // Optional custom fields: counted apart from the raw receipt, like every derived projection.
+                    foreach ($fieldStudio->page($table, $page, $lookup, $instanceId . ':' . $company,
+                        $report['fieldStudio']) as $resource => $records) {
+                        if ($records === []) continue;
+                        $consume($company, $resource, $records);
+                        $report['derived'][$company][$resource] += count($records);
+                        $report['derivedRecords'] += count($records);
+                    }
+                    return;
+                }
                 if ($company !== $claimCompany) {
                     $claimIndex = null;
                     $claimCompany = $company;
@@ -246,16 +262,21 @@ final class AkauntingDatabaseBundleConverter {
                     }
                 }
             },
-            function (string $at, array $storage, array $unavailable) use (
+            function (string $at, array $storage, array $unavailable, array $extensions = []) use (
                 &$cutoff, &$report, $companyIds, $begin): void {
                 $cutoff = $at;
                 $report['numericStorage'] = $storage;
                 $report['unavailable'] = $unavailable;
+                $custom = in_array(DatabaseSchema::FIELD_STUDIO, $extensions, true);
                 foreach ($companyIds as $company) {
                     $report['companies'][$company] = array_fill_keys(self::RESOURCES, 0);
-                    $report['derived'][$company] = array_fill_keys(self::DERIVED, 0);
+                    $report['derived'][$company] = array_fill_keys(self::DERIVED, 0)
+                        + ($custom ? array_fill_keys(self::CUSTOM_FIELD_RESOURCES, 0) : []);
                 }
-                $begin($at, $storage, $unavailable);
+                if ($custom) {
+                    $report['fieldStudio'] = ['definitions' => 0, 'values' => 0, 'dropped' => []];
+                }
+                $begin($at, $storage, $unavailable, $extensions);
             });
         if ($report['records'] !== $receipt['records']) {
             $this->fail('database_conversion_count_mismatch');
