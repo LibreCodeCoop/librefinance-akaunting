@@ -3072,4 +3072,134 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         (new AkauntingDatabaseBundleConverter())->convertPage(1, 'documents', [$x['companies'][1]['documents'][0]],
             $lookup, 'synthetic-alpha:1', self::CUTOFF, $report, $evidence);
     }
+
+    /**
+     * Every table converted in single-record pages, as a staged capture does.
+     *
+     * @return array{0:array<string,array<string,array<string,mixed>>>,1:array<string,mixed>}
+     */
+    private static function pagesOf(array $x, ?array $evidence, bool $derive): array {
+        $source = $x['companies'][1];
+        $lookup = static function (string $table, string $column, array $ids) use ($source): iterable {
+            $rows = array_values(array_filter($source[$table] ?? [], static fn(array $r): bool =>
+                in_array((string)$r[$column], $ids, true) && $r['company_id'] === '1'));
+            usort($rows, static fn(array $a, array $b): int =>
+                [(int)$a[$column], (int)$a['id']] <=> [(int)$b[$column], (int)$b['id']]);
+            yield from $rows;
+        };
+        $report = ['ambiguities' => [], 'ambiguityCount' => 0, 'unresolvedReferences' => 0,
+            'numericStorage' => $x['storage']];
+        $converter = new AkauntingDatabaseBundleConverter();
+        $pages = [];
+        foreach (DatabaseSchema::order() as $table) {
+            foreach (array_chunk($source[$table], 1) as $part) {
+                foreach ($converter->convertPage(1, $table, $part, $lookup, 'synthetic-alpha:1', self::CUTOFF,
+                    $report, $evidence, null, $derive) as $resource => $records) {
+                    foreach ($records as $record) {
+                        $pages[$resource][$record['id']] = json_decode(json_encode($record, JSON_THROW_ON_ERROR),
+                            true, 32, JSON_THROW_ON_ERROR);
+                    }
+                }
+            }
+        }
+        ksort($pages, SORT_STRING);
+        return [$pages, $report];
+    }
+
+    public function testTaxesAreProjectedAsTaxRulesOnlyWhenProven(): void {
+        $x = self::masterData();
+        $tax = static fn(string $id, array $over = []): array => self::row('taxes', $over + ['id' => $id,
+            'name' => 'Synthetic tax ' . $id, 'type' => 'withholding', 'rate' => '3.0000',
+            'created_at' => '2026-01-05 10:00:00', 'updated_at' => '2026-01-06 10:00:00']);
+        $x['companies'][1]['taxes'] = [
+            $tax('1'),
+            $tax('2', ['type' => 'inclusive', 'rate' => '2.0000']),
+            $tax('3', ['type' => 'normal', 'rate' => '0.6500']),
+            $tax('4', ['type' => 'normal', 'rate' => '1.5', 'enabled' => '0', 'updated_at' => '2026-03-01 09:00:00']),
+            $tax('5', ['deleted_at' => '2026-04-02 08:00:00']),
+            $tax('6', ['type' => 'fixed']),
+            $tax('7', ['type' => 'compound']),
+            $tax('8', ['rate' => '0.6550']),
+            $tax('9', ['created_at' => null]),
+            $tax('10', ['enabled' => '0', 'updated_at' => null]),
+            $tax('11', ['name' => "  Synthetic\tlong " . str_repeat('x', 200)]),
+            $tax('12', ['name' => ' ']),
+        ];
+        $ev = self::evidence()[0];
+        unset($ev['company']);
+        [$plain] = self::pagesOf($x, $ev, false);
+        [$built, $report] = self::pagesOf($x, $ev, true);
+        [$none] = self::pagesOf($x, null, true);
+        $this->assertArrayNotHasKey('tax_rules', $plain, 'derivation is opt-in');
+        $this->assertArrayNotHasKey('tax_rules', $none, 'no rule without declared company evidence');
+        // The raw tax rows (and every other source resource) are identical with and without the projections.
+        $this->assertSame($plain, array_intersect_key($built, $plain));
+        $this->assertSame('source_only', $built['taxes']['1']['kind']);
+
+        $rules = $built['tax_rules'];
+        $this->assertSame(['1', '2', '3', '4', '5', '11'], array_map('strval', array_keys($rules)));
+        $project = static fn(array $r): array => array_intersect_key($r['fields'], array_flip(['layout', 'code',
+            'label', 'country', 'tax_kind', 'rate_bps', 'inclusive', 'valid_from', 'valid_through', 'source_ref']));
+        $this->assertSame(['layout' => 'librefinance.neutral.tax_rule.v1', 'code' => 'AKT-1',
+            'label' => 'Synthetic tax 1', 'country' => 'BR', 'tax_kind' => 'withholding', 'rate_bps' => 300,
+            'inclusive' => false, 'valid_from' => '2026-01-05', 'source_ref' => 'synthetic-alpha:1:taxes:1'],
+            $project($rules['1']));
+        $this->assertSame(['master_data', 'active', [], []],
+            [$rules['1']['kind'], $rules['1']['state'], $rules['1']['money'], $rules['1']['references']]);
+        // An Akaunting "inclusive" tax is the ISS withheld by the customer: a withholding, never inclusive.
+        $this->assertSame(['withholding', 200, false, 'inclusive'], [$rules['2']['fields']['tax_kind'],
+            $rules['2']['fields']['rate_bps'], $rules['2']['fields']['inclusive'],
+            $rules['2']['fields']['evidence']['source_type']]);
+        $this->assertSame(['sales', 65, false], [$rules['3']['fields']['tax_kind'], $rules['3']['fields']['rate_bps'],
+            $rules['3']['fields']['inclusive']]);
+        $this->assertSame([150, '2026-03-01', 'updated_at_of_disabled_tax', false], [$rules['4']['fields']['rate_bps'],
+            $rules['4']['fields']['valid_through'], $rules['4']['fields']['evidence']['valid_through_source'],
+            $rules['4']['fields']['evidence']['source_enabled']]);
+        $this->assertSame(['active', '2026-04-02', 'deleted_at'], [$rules['5']['state'],
+            $rules['5']['fields']['valid_through'], $rules['5']['fields']['evidence']['valid_through_source']]);
+        $this->assertArrayNotHasKey('valid_through', $rules['1']['fields']);
+        $this->assertSame('Synthetic long ' . str_repeat('x', 135), $rules['11']['fields']['label']);
+        $this->assertSame(['tax_type_unsupported' => 2, 'rate_not_whole_basis_points' => 1,
+            'valid_from_unqualified' => 1, 'disabled_end_unknown' => 1, 'label_unqualified' => 1],
+            $report['derivedWithheld']['tax_rules']);
+        // Every emitted rule qualifies against the core tax rule layout, with no reason.
+        $layout = \OCA\LibreFinance\Import\Interchange\NeutralRecordLayout::all()['tax_rules'];
+        $entries = [];
+        foreach ($rules as $id => $rule) {
+            $this->assertSame([], array_diff(array_keys($rule['fields']),
+                [...array_keys($layout['fields']), 'layout', 'evidence']));
+            $entries['synthetic-alpha:1/tax_rules/' . $id] = ['workspaceId' => 'synthetic-alpha:1',
+                'resource' => 'tax_rules', 'id' => (string)$id, 'version' => $rule['version'],
+                'sha256' => str_repeat('0', 64), 'state' => $rule['state'], 'record' => $rule];
+        }
+        $qualified = (new \OCA\LibreFinance\Import\Interchange\NeutralRecordLayoutValidator())->qualify($entries,
+            ['synthetic-alpha:1/tax_rules' => 'complete'], []);
+        $this->assertSame([count($rules), 0], [$qualified['qualified'], $qualified['unqualified']],
+            json_encode(array_column($qualified['items'], 'reasons', 'id')));
+        // Stable across runs: same source, same versions.
+        [$again] = self::pagesOf($x, $ev, true);
+        $this->assertSame($built['tax_rules'], $again['tax_rules']);
+    }
+
+    public function testTaxRuleProjectionLeavesDocumentsLinesAndItemsByteIdentical(): void {
+        $x = self::withheldInvoice();
+        $x['companies'][1]['taxes'][] = self::row('taxes', ['id' => '13', 'name' => 'Synthetic F', 'type' => 'fixed',
+            'rate' => '1']);
+        foreach ($x['companies'][1]['taxes'] as &$taxRow) {
+            $taxRow['created_at'] = '2026-01-02 03:04:05';
+        }
+        unset($taxRow);
+        $ev = self::evidence()[0];
+        unset($ev['company']);
+        [$built] = self::pagesOf($x, $ev, true);
+        $this->assertSame(['11', '12'], array_map('strval', array_keys($built['tax_rules'])));
+        unset($built['tax_rules']);
+        // Digest of the same staged capture before tax rules were projected: every other resource, including
+        // invoices, invoice lines, items, settlements and the raw taxes, is unchanged byte for byte.
+        $this->assertSame('bdcbddd415240debaeb4364003789fad561c7c780a46c03bd9c62b9251dcea9b',
+            hash('sha256', json_encode($built, JSON_THROW_ON_ERROR)));
+        $whole = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
+        $this->assertSame('4f5602d8b1d0fe3e98083666ba29bca2868f5eb21517dc1b1bf3328993da0164',
+            hash('sha256', $whole['manifest'] . json_encode($whole['chunks'])));
+    }
 }
