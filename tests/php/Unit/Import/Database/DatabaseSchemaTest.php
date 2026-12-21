@@ -141,4 +141,10 @@ final class DatabaseSchemaTest extends TestCase {
             $this->assertSame([], preg_grep('/password|secret|token|credential/', DatabaseSchema::columns($table)));
         }
     }
+
+    public function testOnlyDocumentNotesHaveTheLargerValueLimit(): void {
+        $this->assertSame(DatabaseSchema::MAX_NOTES_BYTES, DatabaseSchema::valueLimit('documents', 'notes'));
+        $this->assertSame(DatabaseSchema::MAX_VALUE_BYTES, DatabaseSchema::valueLimit('documents', 'document_number'));
+        $this->assertSame(DatabaseSchema::MAX_VALUE_BYTES, DatabaseSchema::valueLimit('contacts', 'notes'));
+    }
 }

@@ -2669,6 +2669,10 @@ final class AkauntingDatabaseBundleConverter {
             // Exact original, distinct from the native number (normalized or derived). Equal text is not repeated.
             $canonical['source_number'] = $sourceNumber;
         }
+        $notes = self::documentNotes($row['notes'] ?? null);
+        if ($notes !== null) {
+            $canonical['notes'] = $notes;
+        }
         if ($ev['region'] !== '') {
             $canonical['region'] = $ev['region'];
         }
@@ -3269,6 +3273,30 @@ final class AkauntingDatabaseBundleConverter {
      * The exact original document number as evidence for `source_number`: valid UTF-8, at most 80 bytes, no
      * control characters and at least one visible character. Null (refusal) otherwise; never trimmed or altered.
      */
+    /**
+     * The document's free-text notes as written, line breaks normalized to "\n" (tabs kept), for the neutral
+     * `notes` field. The extractor sends notes whole up to MAX_NOTES_BYTES; observed evidence still keeps
+     * values over 4096 bytes only as length and digest. Null when the source has none, when the server
+     * withheld the value or when the text is not valid UTF-8, holds other control characters,
+     * is blank or exceeds 10000 characters: notes are never truncated or rewritten.
+     */
+    private static function documentNotes(mixed $raw): ?string {
+        if (!is_string($raw) || str_starts_with($raw, DatabaseSchema::OMITTED_MARKER)
+            || strlen($raw) > DatabaseSchema::MAX_NOTES_BYTES) {
+            return null;
+        }
+        if (str_starts_with($raw, DatabaseSchema::LITERAL_MARKER)) {
+            $raw = substr($raw, strlen(DatabaseSchema::LITERAL_MARKER));
+        }
+        $text = str_replace(["\r\n", "\r"], "\n", $raw);
+        if (preg_match('//u', $text) !== 1 || mb_strlen($text) > 10000
+            || preg_match('/[\x00-\x08\x0B-\x1F\x7F]/', $text) === 1
+            || preg_match('/[^\p{Z}\p{C}]/u', $text) !== 1) {
+            return null;
+        }
+        return $text;
+    }
+
     private static function sourceNumber(string $raw): ?string {
         if ($raw === '' || strlen($raw) > 80 || preg_match('//u', $raw) !== 1
             || preg_match('/[\p{Cc}]/u', $raw) === 1 || preg_match('/[^\p{Z}\p{C}]/u', $raw) !== 1) {
