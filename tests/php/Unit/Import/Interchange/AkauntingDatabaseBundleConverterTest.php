@@ -167,11 +167,13 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
     }
 
     /** @return array<string,mixed> the converted contact of a positive bill whose contact has these columns */
-    private static function contactWith(array $columns, array $evidence = []): array {
+    private static function contactWith(array $columns, ?array $evidence = []): array {
         $x = self::positive();
         $x['companies'][1]['contacts'][0] = array_replace($x['companies'][1]['contacts'][0], $columns);
-        return self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha',
-            self::evidence($evidence)), 'contacts')[0];
+        $converter = new AkauntingDatabaseBundleConverter();
+        $result = $evidence === null ? $converter->convert($x, 'synthetic-alpha')
+            : $converter->convert($x, 'synthetic-alpha', self::evidence($evidence));
+        return self::records($result, 'contacts')[0];
     }
 
     public function testContactAddressIsCarriedAsTheNeutralBillingAddress(): void {
@@ -210,9 +212,18 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame([], array_values(array_filter(array_keys($blank['fields']),
             static fn(string $k): bool => str_starts_with($k, 'billing_'))));
         // An empty or invalid country with another part present is the declared company country, else BR.
-        $this->assertSame('BR', self::contactWith(['city' => 'Cidade Exemplo', 'country' => ''])['fields']['billing_country']);
-        $this->assertSame('BR', self::contactWith(['city' => 'Cidade Exemplo', 'country' => 'Brasil'])['fields']['billing_country']);
         $this->assertSame('PT', self::contactWith(['city' => 'Lisboa'], ['country' => 'PT'])['fields']['billing_country']);
+        $this->assertSame('PT', self::contactWith(['city' => 'Lisboa', 'country' => 'Portugal'], ['country' => 'PT'])
+            ['fields']['billing_country']);
+        foreach (['', 'Brasil'] as $country) {
+            $undeclared = self::contactWith(['city' => 'Cidade Exemplo', 'country' => $country], null);
+            $this->assertSame('librefinance.neutral.contact.v1', $undeclared['fields']['layout']);
+            $this->assertSame('BR', $undeclared['fields']['billing_country'], 'no declared company country');
+        }
+        // Unicode whitespace runs collapse to one space and are trimmed at the ends.
+        $spaced = self::contactWith(['city' => "\u{00A0}A\u{00A0}\u{00A0}B\u{2003}", 'address' => "Rua\u{00A0}\u{00A0}X\u{2028}Sala 1"]);
+        $this->assertSame('A B', $spaced['fields']['billing_city']);
+        $this->assertSame('Rua X, Sala 1', $spaced['fields']['billing_line1']);
         $this->assertSame('US', self::contactWith(['zip_code' => '00000', 'country' => 'us'], ['country' => 'PT'])
             ['fields']['billing_country']);
     }
@@ -236,15 +247,24 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
     }
 
     public function testContactAddressDoesNotChangeTheSameNameMerge(): void {
-        $x = self::positive();
-        $x['companies'][1]['contacts'][] = self::row('contacts', ['id' => '2', 'name' => 'Acme', 'type' => 'customer',
-            'address' => 'Rua Sintética, 1', 'city' => 'Cidade Exemplo']);
-        $withAddress = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
-        $x['companies'][1]['contacts'][1] = self::row('contacts', ['id' => '2', 'name' => 'Acme', 'type' => 'customer']);
-        $without = (new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence());
-        $layouts = static fn(array $r): array => array_map(static fn(array $c): array => [$c['id'],
-            $c['fields']['layout'] ?? null, $c['fields']['contact_kind'] ?? null], self::records($r, 'contacts'));
-        $this->assertSame($layouts($without), $layouts($withAddress));
+        // An employee named like exactly one live vendor is the same person: it aliases into that vendor,
+        // with or without an address on either contact.
+        $convert = static function (array $vendor, array $employee): array {
+            $x = self::positive();
+            $x['companies'][1]['contacts'][0] = array_replace($x['companies'][1]['contacts'][0], $vendor);
+            $x['companies'][1]['contacts'][] = self::row('contacts', ['id' => '2', 'name' => 'Acme', 'type' => 'employee']
+                + $employee);
+            return array_map(static fn(array $c): array => [$c['id'], $c['fields']['layout'] ?? null,
+                $c['fields']['contact_kind'] ?? null], self::records((new AkauntingDatabaseBundleConverter())
+                    ->convert($x, 'synthetic-alpha', self::evidence()), 'contacts'));
+        };
+        $without = $convert([], []);
+        $this->assertSame([null], array_values(array_map(static fn(array $c): ?string => $c[1],
+            array_filter($without, static fn(array $c): bool => $c[0] === '2'))), 'the employee is aliased');
+        $address = ['address' => 'Rua Sintética, 1', 'city' => 'Cidade Exemplo'];
+        $this->assertSame($without, $convert([], $address));
+        $this->assertSame($without, $convert($address, []));
+        $this->assertSame($without, $convert($address, ['address' => 'Outra Rua, 2', 'city' => 'Outra Cidade']));
     }
 
     public function testOversizeTextIsOmittedWithDigestNotTruncated(): void {
