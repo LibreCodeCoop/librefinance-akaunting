@@ -52,6 +52,8 @@ final class AkauntingDatabaseBundleConverter {
     private const DERIVED = ['movements', 'transfer_legs', 'historical_payments', 'statement_closings', 'tax_rules'];
     /** Additive projections of the optional Field Studio module, declared only when the source has it. */
     private const CUSTOM_FIELD_RESOURCES = ['custom_field_definitions', 'custom_field_values'];
+    /** ISO 3166-1 alpha-2 codes, the same allowlist the core contact profile validates against. */
+    private const ISO_COUNTRIES = 'AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW';
     /** Master resources whose rows soft-deleted at the source are imported as archived history. */
     private const ARCHIVED_WHEN_DELETED = ['contacts', 'categories', 'items', 'bills', 'invoices'];
     /**
@@ -2235,7 +2237,79 @@ final class AkauntingDatabaseBundleConverter {
             }
             $canonical['tax_id'] = $tax;
         }
-        return [$canonical, []];
+        // Profile data only: the billing address never withholds a contact and takes no part in its identity
+        // or in the same-name merge (contactRoles), so a contact qualifies exactly as before.
+        return [$canonical + self::billingAddress($row, $context['evidence']['country'] ?? null), []];
+    }
+
+    /**
+     * The neutral billing address of an Akaunting contact (address, city, state, zip_code, country). Each part
+     * is carried only when it fits the contact layout; an unusable part is simply left out (the original stays
+     * in fields.observed). The free-text address is one line: line-break runs become ", ", other whitespace
+     * runs one space; over 255 characters it is split once at a separator into line1 and line2, and an address
+     * that still does not fit is not carried. The country is the ISO code when the source has a valid one,
+     * otherwise, only when another part is present, the declared company country (else BR).
+     *
+     * @return array<string,string>
+     */
+    private static function billingAddress(array $row, mixed $declaredCountry): array {
+        $part = static function (string $column, int $max) use ($row): ?string {
+            $v = $row[$column] ?? null;
+            if (!is_string($v) || str_starts_with($v, DatabaseSchema::OMITTED_MARKER)) {
+                return null;
+            }
+            if (str_starts_with($v, DatabaseSchema::LITERAL_MARKER)) {
+                $v = substr($v, strlen(DatabaseSchema::LITERAL_MARKER));
+            }
+            if (preg_match('//u', $v) !== 1) {
+                return null;
+            }
+            $v = preg_replace('/[ \t]*(?:\r\n|\r|\n)\s*/u', ', ', $v) ?? '';
+            $v = trim(preg_replace('/[ \t]+/u', ' ', $v) ?? '', ' ,');
+            if ($v === '' || preg_match('/[\x00-\x1F\x7F]/', $v) === 1
+                || preg_match('/[^\p{Z}\p{C}]/u', $v) !== 1 || mb_strlen($v) > $max) {
+                return null;
+            }
+            return $v;
+        };
+        $out = [];
+        $address = $part('address', 510);
+        if ($address !== null) {
+            if (mb_strlen($address) <= 255) {
+                $out['billing_line1'] = $address;
+            } else {
+                // Split at the last space that keeps line1 within 255 characters (a hard cut otherwise).
+                $head = mb_substr($address, 0, 256);
+                $cut = (int)mb_strrpos($head, ' ');
+                $cut = $cut > 0 ? $cut : 255;
+                $line1 = rtrim(mb_substr($address, 0, $cut), ' ,');
+                $line2 = trim(mb_substr($address, $cut), ' ,');
+                if ($line1 !== '' && $line2 !== '' && mb_strlen($line1) <= 255 && mb_strlen($line2) <= 255) {
+                    $out['billing_line1'] = $line1;
+                    $out['billing_line2'] = $line2;
+                }
+            }
+        }
+        foreach (['city' => ['billing_city', 120], 'state' => ['billing_region', 120],
+            'zip_code' => ['billing_postal_code', 32]] as $column => [$field, $max]) {
+            $value = $part($column, $max);
+            if ($value !== null) {
+                $out[$field] = $value;
+            }
+        }
+        $country = strtoupper($part('country', 2) ?? '');
+        if (self::isoCountry($country)) {
+            $out['billing_country'] = $country;
+        } elseif ($out !== []) {
+            $out['billing_country'] = is_string($declaredCountry) && self::isoCountry($declaredCountry)
+                ? $declaredCountry : 'BR';
+        }
+        return $out;
+    }
+
+    /** ISO 3166-1 alpha-2 code the core contact profile accepts (an unknown code would withhold the contact). */
+    private static function isoCountry(string $code): bool {
+        return preg_match('/^[A-Z]{2}$/D', $code) === 1 && in_array($code, explode(' ', self::ISO_COUNTRIES), true);
     }
 
     /**
