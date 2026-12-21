@@ -132,11 +132,30 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $this->assertSame(1, $result['report']['unresolvedReferences']);
     }
 
+    public function testDocumentNotesAreCarriedOverSeveralLinesWithLineFeeds(): void {
+        $x = self::positive();
+        $x['companies'][1]['documents'][0]['notes'] = "Cooperado: Teste, CPF: 00000000191, Valor: R$ 10,00\r\n"
+            . "\tCooperado: Outro, CPF: 00000000272; Valor: 5,00\rfim ";
+        $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()), 'bills')[0];
+        $this->assertSame("Cooperado: Teste, CPF: 00000000191, Valor: R$ 10,00\n"
+            . "\tCooperado: Outro, CPF: 00000000272; Valor: 5,00\nfim ", $bill['fields']['notes']);
+        $plain = self::positive();
+        $plain['companies'][1]['documents'][0]['notes'] = null;
+        $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($plain, 'synthetic-alpha', self::evidence()), 'bills')[0];
+        $this->assertArrayNotHasKey('notes', $bill['fields'], 'a document without notes keeps its previous shape');
+        foreach (["   \r\n ", "a\x07b"] as $unusable) {
+            $plain['companies'][1]['documents'][0]['notes'] = $unusable;
+            $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($plain, 'synthetic-alpha', self::evidence()), 'bills')[0];
+            $this->assertArrayNotHasKey('notes', $bill['fields']);
+        }
+    }
+
     public function testOversizeTextIsOmittedWithDigestNotTruncated(): void {
         $x = self::sample();
         $long = str_repeat('a', 5000);
         $x['companies'][1]['documents'][0]['notes'] = $long;
         $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha'), 'bills')[0];
+        $this->assertArrayNotHasKey('notes', $bill['fields'], 'omitted notes are never carried');
         $this->assertArrayNotHasKey('notes', $bill['fields']['observed']);
         $this->assertSame('omitted_length_5000_sha256_' . hash('sha256', $long), $bill['fields']['absent']['notes']);
     }
