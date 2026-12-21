@@ -2245,8 +2245,8 @@ final class AkauntingDatabaseBundleConverter {
     /**
      * The neutral billing address of an Akaunting contact (address, city, state, zip_code, country). Each part
      * is carried only when it fits the contact layout; an unusable part is simply left out (the original stays
-     * in fields.observed). The free-text address is one line: line-break runs become ", ", other whitespace
-     * runs one space; over 255 characters it is split once at a separator into line1 and line2, and an address
+     * in fields.observed). The free-text address is one line: line-break runs become ", ", other Unicode
+     * whitespace runs one space; over 255 characters it is split once at a separator into line1 and line2, and an address
      * that still does not fit is not carried. The country is the ISO code when the source has a valid one,
      * otherwise, only when another part is present, the declared company country (else BR).
      *
@@ -2264,8 +2264,10 @@ final class AkauntingDatabaseBundleConverter {
             if (preg_match('//u', $v) !== 1) {
                 return null;
             }
-            $v = preg_replace('/[ \t]*(?:\r\n|\r|\n)\s*/u', ', ', $v) ?? '';
-            $v = trim(preg_replace('/[ \t]+/u', ' ', $v) ?? '', ' ,');
+            // Line-break runs become ", "; any other run of Unicode whitespace or separators one space.
+            $v = preg_replace('/[\h\p{Z}]*(?:\r\n|\r|\n|\x{2028}|\x{2029})[\s\p{Z}]*/u', ', ', $v) ?? '';
+            $v = preg_replace('/[\h\p{Z}]+/u', ' ', $v) ?? '';
+            $v = preg_replace('/^[\s\p{Z},]+|[\s\p{Z},]+$/u', '', $v) ?? '';
             if ($v === '' || preg_match('/[\x00-\x1F\x7F]/', $v) === 1
                 || preg_match('/[^\p{Z}\p{C}]/u', $v) !== 1 || mb_strlen($v) > $max) {
                 return null;
