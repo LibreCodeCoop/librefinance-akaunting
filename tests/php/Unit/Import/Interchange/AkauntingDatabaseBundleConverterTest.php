@@ -150,12 +150,26 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         }
     }
 
+    public function testLongDocumentNotesAreCarriedWholeWhileEvidenceKeepsTheirDigest(): void {
+        $x = self::positive();
+        $long = str_repeat('Cooperado: Teste, CPF: 00000000191, Valor: R$ 10,00' . "\n", 90);
+        $x['companies'][1]['documents'][0]['notes'] = $long;
+        $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()), 'bills')[0];
+        $this->assertSame($long, $bill['fields']['notes'], 'notes over 4096 bytes and up to 10000 characters are carried whole');
+        $this->assertArrayNotHasKey('notes', $bill['fields']['observed']);
+        $this->assertSame('omitted_length_' . strlen($long) . '_sha256_' . hash('sha256', $long), $bill['fields']['absent']['notes']);
+        foreach ([str_repeat('a', 10001), "\0lfa-omitted:50000:" . str_repeat('0', 64)] as $withheld) {
+            $x['companies'][1]['documents'][0]['notes'] = $withheld;
+            $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()), 'bills')[0];
+            $this->assertArrayNotHasKey('notes', $bill['fields'], 'over-long or withheld notes are never carried');
+        }
+    }
+
     public function testOversizeTextIsOmittedWithDigestNotTruncated(): void {
         $x = self::sample();
         $long = str_repeat('a', 5000);
         $x['companies'][1]['documents'][0]['notes'] = $long;
         $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha'), 'bills')[0];
-        $this->assertArrayNotHasKey('notes', $bill['fields'], 'omitted notes are never carried');
         $this->assertArrayNotHasKey('notes', $bill['fields']['observed']);
         $this->assertSame('omitted_length_5000_sha256_' . hash('sha256', $long), $bill['fields']['absent']['notes']);
     }

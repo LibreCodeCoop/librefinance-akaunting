@@ -254,9 +254,9 @@ final class AkauntingDatabaseExtractor {
     /** The same explicit, size-bounded source projection for sequential and dependency reads. */
     private function projection(string $table): string {
         $list = DatabaseSchema::columns($table);
-        return implode(', ', array_map(static function (string $c): string {
+        return implode(', ', array_map(static function (string $c) use ($table): string {
             $cast = 'CAST(`' . $c . '` AS CHAR CHARACTER SET utf8mb4)';
-            return 'IF(LENGTH(' . $cast . ') > ' . DatabaseSchema::MAX_VALUE_BYTES
+            return 'IF(LENGTH(' . $cast . ') > ' . DatabaseSchema::valueLimit($table, $c)
                 . ", CONCAT(CHAR(0 USING utf8mb4), 'lfa-omitted:', LENGTH(" . $cast . "), ':', SHA2(" . $cast
                 // Compare the actual first byte: Unicode collations can equate an empty string with NUL.
                 . ', 256)), IF(LEFT(CAST(' . $cast . " AS BINARY), 1) = X'00', CONCAT(CHAR(0 USING utf8mb4), "

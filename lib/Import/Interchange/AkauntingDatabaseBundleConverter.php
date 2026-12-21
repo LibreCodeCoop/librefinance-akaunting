@@ -3275,13 +3275,14 @@ final class AkauntingDatabaseBundleConverter {
      */
     /**
      * The document's free-text notes as written, line breaks normalized to "\n" (tabs kept), for the neutral
-     * `notes` field. Null when the source has none, when the value is over-long (over the extractor's
-     * value limit: its length and digest stay in fields.absent) or when the text is not valid UTF-8, holds other control characters,
+     * `notes` field. The extractor sends notes whole up to MAX_NOTES_BYTES; observed evidence still keeps
+     * values over 4096 bytes only as length and digest. Null when the source has none, when the server
+     * withheld the value or when the text is not valid UTF-8, holds other control characters,
      * is blank or exceeds 10000 characters: notes are never truncated or rewritten.
      */
     private static function documentNotes(mixed $raw): ?string {
         if (!is_string($raw) || str_starts_with($raw, DatabaseSchema::OMITTED_MARKER)
-            || strlen($raw) > DatabaseSchema::MAX_VALUE_BYTES) {
+            || strlen($raw) > DatabaseSchema::MAX_NOTES_BYTES) {
             return null;
         }
         if (str_starts_with($raw, DatabaseSchema::LITERAL_MARKER)) {

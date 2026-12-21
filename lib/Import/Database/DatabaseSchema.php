@@ -30,6 +30,8 @@ final class DatabaseSchema {
     public const PAGE = 100;
     /** Text values longer than this are never transferred: the server returns a length and SHA-256 marker. */
     public const MAX_VALUE_BYTES = 4096;
+    /** Document notes are carried whole up to this many bytes (10000 characters of up to 4 bytes). */
+    public const MAX_NOTES_BYTES = 40000;
     /** Input value bytes buffered by the legacy single-envelope collector only. */
     public const MAX_BYTES = 8388608;
     /** Prefix of the server-built marker standing in for an over-long value (starts with a NUL byte). */
@@ -301,5 +303,10 @@ final class DatabaseSchema {
     /** True when the stored type is a binary float, whose decimal intent the schema cannot prove. */
     public static function isBinaryFloat(string $columnType): bool {
         return str_starts_with(strtolower($columnType), 'double') || str_starts_with(strtolower($columnType), 'float');
+    }
+
+    /** Largest text value of a column that the server transfers; longer values come back as a length and digest. */
+    public static function valueLimit(string $table, string $column): int {
+        return $table === 'documents' && $column === 'notes' ? self::MAX_NOTES_BYTES : self::MAX_VALUE_BYTES;
     }
 }
