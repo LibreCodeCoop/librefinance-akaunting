@@ -224,6 +224,12 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
         $spaced = self::contactWith(['city' => "\u{00A0}A\u{00A0}\u{00A0}B\u{2003}", 'address' => "Rua\u{00A0}\u{00A0}X\u{2028}Sala 1"]);
         $this->assertSame('A B', $spaced['fields']['billing_city']);
         $this->assertSame('Rua X, Sala 1', $spaced['fields']['billing_line1']);
+        // A Unicode (C1) control character leaves the part out; the raw value stays observed.
+        $c1 = self::contactWith(['city' => "A\u{009B}B", 'state' => 'SP']);
+        $this->assertSame('librefinance.neutral.contact.v1', $c1['fields']['layout']);
+        $this->assertArrayNotHasKey('billing_city', $c1['fields']);
+        $this->assertSame('SP', $c1['fields']['billing_region']);
+        $this->assertSame("A\u{009B}B", $c1['fields']['observed']['city']);
         $this->assertSame('US', self::contactWith(['zip_code' => '00000', 'country' => 'us'], ['country' => 'PT'])
             ['fields']['billing_country']);
     }

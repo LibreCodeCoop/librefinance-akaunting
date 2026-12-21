@@ -2268,7 +2268,7 @@ final class AkauntingDatabaseBundleConverter {
             $v = preg_replace('/[\h\p{Z}]*(?:\r\n|\r|\n|\x{2028}|\x{2029})[\s\p{Z}]*/u', ', ', $v) ?? '';
             $v = preg_replace('/[\h\p{Z}]+/u', ' ', $v) ?? '';
             $v = preg_replace('/^[\s\p{Z},]+|[\s\p{Z},]+$/u', '', $v) ?? '';
-            if ($v === '' || preg_match('/[\x00-\x1F\x7F]/', $v) === 1
+            if ($v === '' || preg_match('/\p{Cc}/u', $v) === 1
                 || preg_match('/[^\p{Z}\p{C}]/u', $v) !== 1 || mb_strlen($v) > $max) {
                 return null;
             }
