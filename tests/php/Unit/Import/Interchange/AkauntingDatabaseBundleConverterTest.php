@@ -8,6 +8,7 @@ declare(strict_types=1);
 namespace OCA\LibreFinanceAkaunting\Tests\Unit\Import\Interchange;
 
 use DomainException;
+use OCA\LibreFinance\Import\Interchange\NeutralRecordLayoutValidator;
 use OCA\LibreFinanceAkaunting\Import\Database\DatabaseSchema;
 use OCA\LibreFinanceAkaunting\Import\Interchange\AkauntingDatabaseBundleConverter;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -163,6 +164,113 @@ final class AkauntingDatabaseBundleConverterTest extends TestCase {
             $bill = self::records((new AkauntingDatabaseBundleConverter())->convert($x, 'synthetic-alpha', self::evidence()), 'bills')[0];
             $this->assertArrayNotHasKey('notes', $bill['fields'], 'over-long or withheld notes are never carried');
         }
+    }
+
+    /** @return array<string,mixed> the converted contact of a positive bill whose contact has these columns */
+    private static function contactWith(array $columns, ?array $evidence = []): array {
+        $x = self::positive();
+        $x['companies'][1]['contacts'][0] = array_replace($x['companies'][1]['contacts'][0], $columns);
+        $converter = new AkauntingDatabaseBundleConverter();
+        $result = $evidence === null ? $converter->convert($x, 'synthetic-alpha')
+            : $converter->convert($x, 'synthetic-alpha', self::evidence($evidence));
+        return self::records($result, 'contacts')[0];
+    }
+
+    public function testContactAddressIsCarriedAsTheNeutralBillingAddress(): void {
+        $contact = self::contactWith(['address' => "Rua Sintética, 100\r\n  Sala 2 \n\n Bloco\tB ",
+            'city' => ' Cidade Exemplo ', 'state' => 'SP', 'zip_code' => '00000-000', 'country' => 'br']);
+        $this->assertSame('librefinance.neutral.contact.v1', $contact['fields']['layout']);
+        $this->assertSame('Rua Sintética, 100, Sala 2, Bloco B', $contact['fields']['billing_line1']);
+        $this->assertArrayNotHasKey('billing_line2', $contact['fields']);
+        $this->assertSame('Cidade Exemplo', $contact['fields']['billing_city']);
+        $this->assertSame('SP', $contact['fields']['billing_region']);
+        $this->assertSame('00000-000', $contact['fields']['billing_postal_code']);
+        $this->assertSame('BR', $contact['fields']['billing_country']);
+        // The raw columns stay verbatim evidence.
+        $this->assertSame("Rua Sintética, 100\r\n  Sala 2 \n\n Bloco\tB ", $contact['fields']['observed']['address']);
+        // The neutral contact layout of the core accepts every carried part.
+        $entries = ['synthetic-alpha:1/contacts/1' => ['workspaceId' => 'synthetic-alpha:1', 'resource' => 'contacts',
+            'id' => '1', 'version' => $contact['version'], 'sha256' => hash('sha256', json_encode($contact)),
+            'state' => $contact['state'], 'record' => $contact]];
+        $qualified = (new NeutralRecordLayoutValidator())->qualify($entries,
+            ['synthetic-alpha:1/contacts' => 'complete'], []);
+        $this->assertTrue($qualified['items'][0]['qualified'], implode(',', $qualified['items'][0]['reasons']));
+        $this->assertSame('Rua Sintética, 100, Sala 2, Bloco B', $qualified['items'][0]['values']['billing_line1']);
+    }
+
+    public function testContactAddressPartsAreOmittedNotInventedAndNeverWithholdTheContact(): void {
+        $plain = self::contactWith([]);
+        $this->assertSame('librefinance.neutral.contact.v1', $plain['fields']['layout']);
+        foreach (['billing_line1', 'billing_line2', 'billing_city', 'billing_region', 'billing_postal_code',
+            'billing_country'] as $field) {
+            $this->assertArrayNotHasKey($field, $plain['fields'], 'a contact without an address keeps its shape');
+        }
+        // Blank and unusable parts are left out; the country is not invented without another part.
+        $blank = self::contactWith(['address' => " \r\n ", 'city' => '', 'state' => "S\x07P",
+            'zip_code' => str_repeat('9', 33), 'country' => 'ZZ']);
+        $this->assertSame('librefinance.neutral.contact.v1', $blank['fields']['layout']);
+        $this->assertSame([], array_values(array_filter(array_keys($blank['fields']),
+            static fn(string $k): bool => str_starts_with($k, 'billing_'))));
+        // An empty or invalid country with another part present is the declared company country, else BR.
+        $this->assertSame('PT', self::contactWith(['city' => 'Lisboa'], ['country' => 'PT'])['fields']['billing_country']);
+        $this->assertSame('PT', self::contactWith(['city' => 'Lisboa', 'country' => 'Portugal'], ['country' => 'PT'])
+            ['fields']['billing_country']);
+        foreach (['', 'Brasil'] as $country) {
+            $undeclared = self::contactWith(['city' => 'Cidade Exemplo', 'country' => $country], null);
+            $this->assertSame('librefinance.neutral.contact.v1', $undeclared['fields']['layout']);
+            $this->assertSame('BR', $undeclared['fields']['billing_country'], 'no declared company country');
+        }
+        // Unicode whitespace runs collapse to one space and are trimmed at the ends.
+        $spaced = self::contactWith(['city' => "\u{00A0}A\u{00A0}\u{00A0}B\u{2003}", 'address' => "Rua\u{00A0}\u{00A0}X\u{2028}Sala 1"]);
+        $this->assertSame('A B', $spaced['fields']['billing_city']);
+        $this->assertSame('Rua X, Sala 1', $spaced['fields']['billing_line1']);
+        // A Unicode (C1) control character leaves the part out; the raw value stays observed.
+        $c1 = self::contactWith(['city' => "A\u{009B}B", 'state' => 'SP']);
+        $this->assertSame('librefinance.neutral.contact.v1', $c1['fields']['layout']);
+        $this->assertArrayNotHasKey('billing_city', $c1['fields']);
+        $this->assertSame('SP', $c1['fields']['billing_region']);
+        $this->assertSame("A\u{009B}B", $c1['fields']['observed']['city']);
+        $this->assertSame('US', self::contactWith(['zip_code' => '00000', 'country' => 'us'], ['country' => 'PT'])
+            ['fields']['billing_country']);
+    }
+
+    public function testLongContactAddressIsSplitIntoTwoLinesOrNotCarried(): void {
+        $first = str_repeat('a', 200) . ' ' . str_repeat('b', 60);
+        $contact = self::contactWith(['address' => $first . "\n" . str_repeat('c', 100)]);
+        $this->assertSame(str_repeat('a', 200), $contact['fields']['billing_line1']);
+        $this->assertSame(str_repeat('b', 60) . ', ' . str_repeat('c', 100), $contact['fields']['billing_line2']);
+        // No separator: a hard cut at 255 characters.
+        $contact = self::contactWith(['address' => str_repeat('x', 300)]);
+        $this->assertSame(str_repeat('x', 255), $contact['fields']['billing_line1']);
+        $this->assertSame(str_repeat('x', 45), $contact['fields']['billing_line2']);
+        // Longer than two lines: neither line is carried, the contact still qualifies, the rest stays.
+        $contact = self::contactWith(['address' => str_repeat('word ', 120), 'city' => 'Cidade Exemplo']);
+        $this->assertSame('librefinance.neutral.contact.v1', $contact['fields']['layout']);
+        $this->assertArrayNotHasKey('billing_line1', $contact['fields']);
+        $this->assertArrayNotHasKey('billing_line2', $contact['fields']);
+        $this->assertSame('Cidade Exemplo', $contact['fields']['billing_city']);
+        $this->assertSame(str_repeat('word ', 120), $contact['fields']['observed']['address']);
+    }
+
+    public function testContactAddressDoesNotChangeTheSameNameMerge(): void {
+        // An employee named like exactly one live vendor is the same person: it aliases into that vendor,
+        // with or without an address on either contact.
+        $convert = static function (array $vendor, array $employee): array {
+            $x = self::positive();
+            $x['companies'][1]['contacts'][0] = array_replace($x['companies'][1]['contacts'][0], $vendor);
+            $x['companies'][1]['contacts'][] = self::row('contacts', ['id' => '2', 'name' => 'Acme', 'type' => 'employee']
+                + $employee);
+            return array_map(static fn(array $c): array => [$c['id'], $c['fields']['layout'] ?? null,
+                $c['fields']['contact_kind'] ?? null], self::records((new AkauntingDatabaseBundleConverter())
+                    ->convert($x, 'synthetic-alpha', self::evidence()), 'contacts'));
+        };
+        $without = $convert([], []);
+        $this->assertSame([null], array_values(array_map(static fn(array $c): ?string => $c[1],
+            array_filter($without, static fn(array $c): bool => $c[0] === '2'))), 'the employee is aliased');
+        $address = ['address' => 'Rua Sintética, 1', 'city' => 'Cidade Exemplo'];
+        $this->assertSame($without, $convert([], $address));
+        $this->assertSame($without, $convert($address, []));
+        $this->assertSame($without, $convert($address, ['address' => 'Outra Rua, 2', 'city' => 'Outra Cidade']));
     }
 
     public function testOversizeTextIsOmittedWithDigestNotTruncated(): void {
